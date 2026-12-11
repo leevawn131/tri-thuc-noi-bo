@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import os
 import time
@@ -5,6 +6,7 @@ import uuid
 from docx import Document as DocxDocument
 import httpx
 from PIL import Image, ImageDraw, ImageFont
+from pypdf import PdfReader, PdfWriter
 import pytest
 
 GATEWAY_URL = os.getenv("KNOWDESK_GATEWAY_URL", "http://localhost:8000").rstrip("/")
@@ -53,6 +55,43 @@ def make_ocr_pdf_bytes(lines: list[str]) -> bytes:
     buf = BytesIO()
     img.save(buf, format="PDF", resolution=200.0)
     return buf.getvalue()
+
+
+def _make_single_text_pdf_bytes(text_line: str) -> bytes:
+    safe_text = text_line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT\n/F1 14 Tf\n50 720 Td\n({safe_text}) Tj\nET\n".encode("latin-1")
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("latin-1") + stream + b"endstream\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    out = BytesIO()
+    out.write(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(out.tell())
+        out.write(obj)
+    xref_pos = out.tell()
+    out.write(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("latin-1"))
+    for off in offsets[1:]:
+        out.write(f"{off:010d} 00000 n \n".encode("latin-1"))
+    out.write(
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1")
+    )
+    return out.getvalue()
+
+
+def make_mixed_pdf_bytes(text_page_line: str, scan_page_lines: list[str]) -> bytes:
+    text_pdf = PdfReader(BytesIO(_make_single_text_pdf_bytes(text_page_line)))
+    scan_pdf = PdfReader(BytesIO(make_ocr_pdf_bytes(scan_page_lines)))
+    writer = PdfWriter()
+    writer.append(text_pdf)
+    writer.append(scan_pdf)
+    out = BytesIO()
+    writer.write(out)
+    return out.getvalue()
 
 
 def poll_document_indexed(client: httpx.Client, headers: dict, doc_id: str, timeout_s: float = 90.0) -> dict:
@@ -404,6 +443,134 @@ def test_full_end_to_end_rag_pipeline():
                 seen_convs.add(conv_id)
                 client.delete(f"{API_URL}/conversations/{conv_id}", headers=hdrs)
 
+            for doc_id in created_doc_ids:
+                del_resp = client.delete(f"{API_URL}/documents/{doc_id}", headers=admin_headers)
+                assert del_resp.status_code == 200
+
+
+def test_mixed_pdf_auto_per_page_ocr_and_force_reprocess():
+    with httpx.Client(timeout=130.0) as client:
+        admin_auth = login(client, "minh.anh@knowdesk.vn", "Admin@123")
+        admin_headers = {"Authorization": f"Bearer {admin_auth['accessToken']}"}
+
+        mixed_pdf = make_mixed_pdf_bytes(
+            "Page 1 Digital Policy: Enterprise hotline operates from 08:00 to 21:00 daily including weekends.",
+            [
+                "PHỤ LỤC BẢN SCAN TRANG 2",
+                "Chi nhánh Miền Trung hỗ trợ bảo hành trực tiếp",
+                "tại số 88 Nguyễn Văn Linh với mã ưu tiên VIP2026.",
+            ],
+        )
+
+        created_doc_ids: list[str] = []
+        try:
+            up_resp = client.post(
+                f"{API_URL}/documents/upload",
+                headers=admin_headers,
+                data={
+                    "title": "E2E Tài liệu PDF hỗn hợp 2 trang.pdf",
+                    "category": "Bảo hành",
+                    "access_scope": "ALL",
+                    "needs_ocr": "false",
+                },
+                files={"file": ("mixed-policy.pdf", mixed_pdf, "application/pdf")},
+            )
+            assert up_resp.status_code == 201, up_resp.text
+            doc_id = up_resp.json()["id"]
+            created_doc_ids.append(doc_id)
+
+            ready = poll_document_indexed(client, admin_headers, doc_id)
+            assert ready["ocrUsed"] is True
+            combined = " ".join(s["content"] for s in ready["sections"])
+            assert "08:00" in combined, f"Page 1 text layer missing: {ready['sections']}"
+            assert "VIP2026" in combined or "88" in combined, f"Page 2 OCR text missing: {ready['sections']}"
+            assert any(
+                "1/2 trang PDF cần OCR (trang 2)" in lg["message"]
+                for lg in ready["processingLogs"]
+            ), f"Expected per-page OCR log summary, got: {ready['processingLogs']}"
+
+            reprocess_resp = client.post(
+                f"{API_URL}/documents/{doc_id}/reprocess",
+                headers=admin_headers,
+                json={"forceOcr": True},
+            )
+            assert reprocess_resp.status_code == 200, reprocess_resp.text
+            assert reprocess_resp.json()["needsOcr"] is True
+
+            forced = poll_document_indexed(client, admin_headers, doc_id)
+            assert forced["ocrUsed"] is True
+            assert any(
+                "ép chạy OCR toàn bộ 2/2 trang PDF" in lg["message"]
+                for lg in forced["processingLogs"]
+            ), f"Expected forced full OCR log, got: {forced['processingLogs']}"
+        finally:
+            for doc_id in created_doc_ids:
+                del_resp = client.delete(f"{API_URL}/documents/{doc_id}", headers=admin_headers)
+                assert del_resp.status_code == 200
+
+
+def test_multi_file_concurrent_upload_and_processing():
+    with httpx.Client(timeout=130.0) as client:
+        admin_auth = login(client, "minh.anh@knowdesk.vn", "Admin@123")
+        admin_headers = {"Authorization": f"Bearer {admin_auth['accessToken']}"}
+
+    batch_specs = [
+        (
+            "E2E Batch File 1.txt",
+            "batch-1.txt",
+            "1. Quy định đồng phục\nNhân viên CSKH mặc áo polo công ty từ thứ Hai đến thứ Sáu.".encode("utf-8"),
+            "text/plain",
+            False,
+        ),
+        (
+            "E2E Batch File 2.docx",
+            "batch-2.docx",
+            make_docx_bytes(
+                "Quy trình tiếp nhận cuộc gọi",
+                ["Tổng đài viên tiếp nhận cuộc gọi trong vòng 3 hồi chuông."],
+            ),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            False,
+        ),
+        (
+            "E2E Batch File 3 scan.pdf",
+            "batch-3.pdf",
+            make_ocr_pdf_bytes(["THÔNG BÁO BẢO TRÌ", "Hệ thống bảo trì định kỳ lúc 23:00 Chủ nhật."]),
+            "application/pdf",
+            True,
+        ),
+    ]
+
+    def _upload_one(spec):
+        title, fname, content, mime, _ = spec
+        with httpx.Client(timeout=60.0) as worker_client:
+            resp = worker_client.post(
+                f"{API_URL}/documents/upload",
+                headers=admin_headers,
+                data={
+                    "title": title,
+                    "category": "Kịch bản tư vấn",
+                    "access_scope": "ALL",
+                    "needs_ocr": "false",
+                },
+                files={"file": (fname, content, mime)},
+            )
+            assert resp.status_code == 201, f"Batch upload failed for {fname}: {resp.text}"
+            return resp.json()["id"]
+
+    created_doc_ids: list[str] = []
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            created_doc_ids = list(pool.map(_upload_one, batch_specs))
+
+        assert len(created_doc_ids) == 3
+        with httpx.Client(timeout=130.0) as client:
+            for doc_id, (_, _, _, _, expected_ocr) in zip(created_doc_ids, batch_specs):
+                ready = poll_document_indexed(client, admin_headers, doc_id)
+                assert ready["ocrUsed"] is expected_ocr
+                assert len(ready["sections"]) >= 1
+    finally:
+        with httpx.Client(timeout=60.0) as client:
             for doc_id in created_doc_ids:
                 del_resp = client.delete(f"{API_URL}/documents/{doc_id}", headers=admin_headers)
                 assert del_resp.status_code == 200

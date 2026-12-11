@@ -4,33 +4,28 @@
 
 ### 1.1. Kiểm thử Frontend (Lint & Production Build)
 - `cd frontend && npm run lint`: **PASS** — `0` lỗi, `0` cảnh báo (ESLint 9 + React/Hooks plugins).
-- `cd frontend && npm run build`: **PASS** — `116` modules transformed, đóng gói thành công `dist/` trong `1.16s`.
+- `cd frontend && npm run build`: **PASS** — `116` modules transformed, đóng gói thành công `dist/` trong `1.10s`.
 - Giao diện container `knowdesk-frontend` (`http://localhost:5173`): xác nhận chạy với `VITE_USE_MOCK_API=false`, `VITE_API_BASE_URL=http://localhost:8000/api`, kiểm tra CORS `Access-Control-Allow-Origin: http://localhost:5173` với API Gateway thành công.
 
-### 1.2. Kiểm thử Unit Test các Backend Microservices (26/26 PASSED)
+### 1.2. Kiểm thử Unit Test các Backend Microservices (31/31 PASSED)
 | Service | Số lượng test | Kết quả | Nội dung kiểm thử chính |
 |---|---|---|---|
 | `identity-service` | 3 | **3/3 PASSED** | Hash/verify `bcrypt`, tạo/giải mã JWT, chặn user `INACTIVE` (`403`), chặn trùng email (`409`) |
-| `ocr-service` | 3 | **3/3 PASSED** | Tiền xử lý grayscale, từ chối định dạng sai, nhận dạng ảnh OCR |
+| `ocr-service` | 5 | **5/5 PASSED** | Tiền xử lý grayscale, từ chối định dạng sai, nhận dạng ảnh OCR, parse/gom dải trang (`_parse_page_numbers`, `_group_contiguous_pages`), OCR chọn lọc theo trang PDF |
 | `embedding-service` | 1 | **1/1 PASSED** | Sinh embedding đa ngữ và theo dõi số chiều vector |
 | `retrieval-service` | 4 | **4/4 PASSED** | Phân quyền `allowed_scopes`, UUIDv5 idempotent chống trùng vector, lọc RBAC trong Qdrant, báo lỗi `409` khi lệch chiều |
-| `document-service` | 2 | **2/2 PASSED** | Quyền truy cập/chỉnh sửa theo vai trò, chặn tệp không hợp lệ khi upload |
-| `processing-service` | 4 | **4/4 PASSED** | Làm sạch văn bản giữ dấu tiếng Việt, chunking giữ tiêu đề, trích xuất `.txt`, `.docx`, `.xlsx` |
+| `document-service` | 3 | **3/3 PASSED** | Quyền truy cập/chỉnh sửa theo vai trò, chặn tệp không hợp lệ khi upload, xử lý lại với `forceOcr` (`True`/`False`) |
+| `processing-service` | 6 | **6/6 PASSED** | Làm sạch văn bản giữ dấu tiếng Việt, chunking giữ tiêu đề, trích xuất `.txt`/`.docx`/`.xlsx`, phát hiện chữ lỗi font/scan từng trang (`_looks_garbled_text`, `_page_needs_ocr`), PDF hỗn hợp chỉ OCR trang cần thiết |
 | `ai-qa-service` | 5 | **5/5 PASSED** | Xóa `<think>`, lọc tương đối chunks (`filter_relevant_chunks`), nhận diện từ chối suy đoán, tách citations không trùng |
 | `conversation-service` | 2 | **2/2 PASSED** | Cô lập dữ liệu chéo giữa các user (`403`), lưu feedback `up`/`down` |
 | `api-gateway` | 2 | **2/2 PASSED** | Định tuyến upstream chính xác, loại bỏ header giả mạo (`X-Internal-Token`, `X-User-*`) |
 
 ### 1.3. Kiểm thử Tích hợp End-to-End thực tế (`tests/e2e/test_full_rag_pipeline.py`)
-- **Kết quả:** **1/1 PASSED (14.84s)** trên hệ thống 14 container thực tế + Ollama `qwen2.5:3b`.
+- **Kết quả:** **3/3 PASSED (18.51s)** trên hệ thống 14 container thực tế + Ollama `qwen2.5:3b` (`PROCESSING_MAX_CONCURRENCY=2`).
 - Các luồng đã kiểm chứng tự động:
-  1. `GET /health` qua API Gateway: tất cả 8 microservices `ok` và Ollama `qwen2.5:3b` `reachable: true`.
-  2. Đăng nhập `ADMIN` / `EMPLOYEE`, sai mật khẩu (`401`), tài khoản bị khóa (`403`), kiểm tra `/api/auth/me`, chặn nhân viên truy cập `/api/users` (`403`), tạo và khóa tài khoản mới.
-  3. Upload `.docx` (`ocrUsed=False`), `.txt`, ảnh `.png` (`needs_ocr=True`, `ocrUsed=True`), PDF scan không text layer (`needs_ocr=False`, tự động phát hiện `< 30` ký tự/trang và gọi OCR -> `ocrUsed=True`), và tài liệu `ADMIN_ONLY`.
-  4. Nhân viên đặt câu hỏi cho tài liệu `.docx` và `.png` OCR -> `grounded=True`, câu trả lời tiếng Việt đúng số liệu từ Ollama `qwen2.5:3b`, kèm nguồn trích dẫn.
-  5. Kiểm thử phân quyền RAG: `ADMIN` truy xuất được tài liệu `ADMIN_ONLY`; `EMPLOYEE` hỏi cùng câu hỏi nhận từ chối suy đoán (`grounded=False`, `citations=[]`, không rò rỉ dữ liệu hạn chế).
-  6. Câu hỏi ngoài phạm vi (`"Giá vàng SJC thế giới..."`) -> từ chối suy đoán (`grounded=False`, `citations=[]`).
-  7. Chỉnh sửa nội dung section (`14 ngày` -> `30 ngày`) -> tái lập chỉ mục Qdrant -> hỏi lại trả về thông tin cập nhật `30`.
-  8. Hội thoại (`GET /api/conversations`), tiếp tục hội thoại (`conversation_id`), đánh giá `up`, cô lập hội thoại giữa các user (`403`), thống kê `/api/metrics`, và xóa tài liệu/vector dọn sạch dữ liệu.
+  1. `test_full_end_to_end_rag_pipeline`: `GET /health` qua API Gateway (`ok`, Ollama `qwen2.5:3b` `reachable: true`); đăng nhập/RBAC/khóa tài khoản; upload `.docx`, `.txt`, `.png` OCR, PDF scan không text layer (tự động nhận diện OCR -> `ocrUsed=True`), `ADMIN_ONLY`; hỏi đáp RAG có trích dẫn; phân quyền RAG và từ chối suy đoán; chỉnh sửa section + tái lập chỉ mục Qdrant; hội thoại + feedback + cô lập `403`; `/api/metrics`; xóa dọn dữ liệu.
+  2. `test_mixed_pdf_auto_per_page_ocr_and_force_reprocess`: upload PDF hỗn hợp 2 trang (trang 1 text layer + trang 2 bản scan) -> hệ thống tự động phát hiện `1/2 trang PDF cần OCR (trang 2)`, giữ nguyên nội dung trang 1 + nhận dạng OCR trang 2; kiểm thử `POST /api/documents/{id}/reprocess` với `{ "forceOcr": true }` ép chạy OCR toàn bộ `2/2` trang và ghi log tương ứng.
+  3. `test_multi_file_concurrent_upload_and_processing`: tải đồng thời 3 tệp (`.txt`, `.docx`, `.pdf` scan) qua `POST /api/documents/upload` (`ThreadPoolExecutor(max_workers=3)`) -> tất cả vào hàng đợi RabbitMQ, `processing-service` (`concurrency=2`) xử lý song song và đạt `INDEXED` đúng cờ `ocrUsed`, sau đó dọn sạch tài liệu & vector.
 
 ### 1.4. Kiểm tra Docker Compose & Nạp Dữ liệu Demo
 - `docker compose config -q`: hợp lệ (exit code 0).
@@ -45,6 +40,10 @@
   4. **Hỏi đáp AI (`/chat`):** Gửi câu hỏi `"Thời gian bảo hành thiết bị gia dụng là bao lâu?"` → Ollama `qwen2.5:3b` trả lời tiếng Việt có căn cứ kèm 3 thẻ nguồn trích dẫn; mở modal xem nguyên văn trích dẫn hoạt động bình thường; đánh giá *Hữu ích* (`200 OK`); mở ngăn kéo `Lịch sử` xác nhận đã lưu và đã xóa hội thoại thử nghiệm sau khi kiểm tra.
   5. **Quản lý người dùng (`/users`) & Cài đặt (`/settings`):** `/users` tải danh sách 14 người dùng thực từ PostgreSQL; `/settings` tải cấu hình AI thực từ backend và hiển thị rõ Google Drive, Notion, Website ở trạng thái **Chưa khả dụng / Chưa hỗ trợ**.
   6. **Phân quyền RBAC Nhân viên (`thu.ha@knowdesk.vn`):** Đăng xuất (`POST /api/auth/logout` -> `200 OK`) và đăng nhập tài khoản Nhân viên phòng Bán hàng (`thu.ha@knowdesk.vn`); thanh điều hướng ẩn các mục quản trị và chỉ hiển thị **Hỏi đáp AI**; gửi câu hỏi thuộc tài liệu `ADMIN_ONLY` (*"Hạn mức phê duyệt hoàn tiền ngoại lệ của Trưởng nhóm là bao nhiêu?"*) → AI trả lời trạng thái chưa có thông tin trong tài liệu được phép tra cứu, `citations` rỗng và không lộ con số `2.000.000`. Đã xóa hội thoại thử nghiệm của nhân viên sau khi kiểm tra.
+- **Kiểm thử bổ sung bản nâng cấp Upload nhiều file & Tự động OCR trên Chrome 9222:**
+  - Modal **Tải tài liệu mới** (bản build mới): xác nhận **đã bỏ hoàn toàn checkbox "Tài liệu bản scan / chụp ảnh"**, hiển thị hộp thông tin *Tự động nhận diện bản scan & OCR thông minh*, hỗ trợ chọn cộng dồn tối đa 20 tệp/lần; DevTools sạch (`71/71` network requests `200`/`304`, `0` console error/warning/form-field issue).
+  - Trang chi tiết (`/documents/:id`): xác nhận hiển thị 2 nút dự phòng **Xử lý lại (ép OCR)** và **Xử lý lại tự động** trong thẻ *Thông tin chung*.
+  - *Giới hạn môi trường MCP:* Thao tác gán file OS trực tiếp vào `<input type="file">` qua `chrome_devtools/upload_file` bị chặn bởi giới hạn `workspaceRoots` của MCP server nên phần đẩy đồng thời nhiều tệp + PDF hỗn hợp đã được kiểm chứng thực tế qua API Gateway trong `test_multi_file_concurrent_upload_and_processing` và `test_mixed_pdf_auto_per_page_ocr_and_force_reprocess`.
 
 ---
 

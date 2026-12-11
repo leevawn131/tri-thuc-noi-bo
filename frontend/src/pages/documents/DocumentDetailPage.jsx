@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useKnowledge } from '../../contexts/KnowledgeContext.jsx';
 import { ACCESS_SCOPES, DOCUMENT_CATEGORIES } from '../../services/mockData.js';
@@ -11,7 +11,8 @@ import { IS_MOCK_MODE } from '../../services/apiClient.js';
 export function DocumentDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { documents, getDocumentDetail, updateDocument, deleteDocument } = useKnowledge();
+  const { documents, getDocumentDetail, updateDocument, reprocessDocument, deleteDocument } =
+    useKnowledge();
 
   const doc = documents.find((d) => d.id === id);
 
@@ -20,8 +21,10 @@ export function DocumentDetailPage() {
   const [sections, setSections] = useState(doc?.sections || []);
   const [loadingDetail, setLoadingDetail] = useState(!IS_MOCK_MODE);
   const [saving, setSaving] = useState(false);
+  const [reprocessing, setReprocessing] = useState(false);
   const [banner, setBanner] = useState(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const prevDocStatusRef = useRef({ id: null, status: null });
 
   useEffect(() => {
     if (IS_MOCK_MODE) return undefined;
@@ -48,6 +51,19 @@ export function DocumentDetailPage() {
       setSections(doc.sections || []);
     }
   }, [doc]);
+
+  useEffect(() => {
+    if (IS_MOCK_MODE || !doc) return;
+    const prev = prevDocStatusRef.current;
+    if (
+      prev.id === doc.id &&
+      (prev.status === 'PENDING' || prev.status === 'PROCESSING') &&
+      (doc.status === 'INDEXED' || doc.status === 'FAILED')
+    ) {
+      getDocumentDetail(doc.id).catch(() => {});
+    }
+    prevDocStatusRef.current = { id: doc.id, status: doc.status };
+  }, [doc, getDocumentDetail]);
 
   if (loadingDetail && !doc) {
     return (
@@ -134,6 +150,34 @@ export function DocumentDetailPage() {
       state: { prefillQuestion: `Quy định chi tiết về "${firstHeading}" như thế nào?` },
     });
   }
+
+  async function handleReprocess(forceOcr) {
+    setReprocessing(true);
+    setBanner(null);
+    try {
+      await reprocessDocument(doc.id, { forceOcr });
+      setBanner({
+        tone: 'info',
+        message: forceOcr
+          ? 'Đã xếp hàng xử lý lại toàn bộ trang bằng OCR. Nội dung sẽ tự cập nhật khi hoàn tất.'
+          : 'Đã xếp hàng xử lý lại tài liệu theo cơ chế tự động nhận diện OCR.',
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err.message || 'Không thể yêu cầu xử lý lại tài liệu.',
+      });
+    } finally {
+      setReprocessing(false);
+    }
+  }
+
+  const lowerFilename = (doc.originalFilename || doc.title || '').toLowerCase();
+  const canForceOcr =
+    lowerFilename.endsWith('.pdf') ||
+    ['.png', '.jpg', '.jpeg'].some((ext) => lowerFilename.endsWith(ext)) ||
+    doc.status === 'FAILED';
+  const isProcessingDoc = doc.status === 'PENDING' || doc.status === 'PROCESSING';
 
   return (
     <main className="flex-1 max-w-6xl w-full mx-auto px-gutter-lg py-gutter-xl flex flex-col gap-gutter-lg">
@@ -342,6 +386,31 @@ export function DocumentDetailPage() {
                 </span>
               </div>
             </div>
+
+            {!IS_MOCK_MODE && (
+              <div className="flex flex-wrap items-center gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant">
+                {canForceOcr && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon="document_scanner"
+                    disabled={reprocessing || isProcessingDoc}
+                    onClick={() => handleReprocess(true)}
+                  >
+                    Xử lý lại (ép OCR)
+                  </Button>
+                )}
+                <Button
+                  variant="subtle"
+                  size="sm"
+                  icon="refresh"
+                  disabled={reprocessing || isProcessingDoc}
+                  onClick={() => handleReprocess(false)}
+                >
+                  Xử lý lại tự động
+                </Button>
+              </div>
+            )}
           </article>
 
           {/* Processing Logs (when available from Backend) */}

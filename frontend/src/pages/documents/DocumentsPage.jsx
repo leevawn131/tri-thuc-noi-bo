@@ -28,7 +28,7 @@ export function DocumentsPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState('Tất cả');
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [droppedFile, setDroppedFile] = useState(null);
+  const [droppedFiles, setDroppedFiles] = useState([]);
   const [isDragging, setIsDragging] = useState(false);
   const [docToDelete, setDocToDelete] = useState(null);
   const [banner, setBanner] = useState(null);
@@ -64,12 +64,29 @@ export function DocumentsPage() {
     return <StatusBadge tone="failed">Lỗi xử lý</StatusBadge>;
   }
 
-  async function handleUpload(payload) {
-    const created = await uploadDocument(payload);
-    setDroppedFile(null);
+  function handleBatchComplete({ successCount, failedCount = 0, titles = [] }) {
+    setDroppedFiles([]);
+    if (successCount <= 0) return;
+
+    if (failedCount === 0 && successCount === 1 && titles[0]) {
+      setBanner({
+        tone: 'success',
+        message: `Đã tiếp nhận "${titles[0]}". Hệ thống đang tự động đọc nội dung (bao gồm OCR nếu cần) và lập chỉ mục.`,
+      });
+      return;
+    }
+
+    if (failedCount === 0) {
+      setBanner({
+        tone: 'success',
+        message: `Đã tiếp nhận ${successCount} tài liệu vào hàng đợi. Hệ thống đang tự động đọc nội dung và lập chỉ mục.`,
+      });
+      return;
+    }
+
     setBanner({
-      tone: 'success',
-      message: `Đã tiếp nhận "${created.title}". Hệ thống đang đọc nội dung và sẽ hoàn tất trong giây lát.`,
+      tone: 'info',
+      message: `Đã tiếp nhận ${successCount} tài liệu hợp lệ vào hàng đợi (${failedCount} tệp chưa tải xong).`,
     });
   }
 
@@ -110,9 +127,9 @@ export function DocumentsPage() {
   function handleDrop(e) {
     e.preventDefault();
     setIsDragging(false);
-    const firstFile = e.dataTransfer?.files?.[0];
-    if (firstFile) {
-      setDroppedFile(firstFile);
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length > 0) {
+      setDroppedFiles(files);
       setUploadOpen(true);
     }
   }
@@ -126,15 +143,15 @@ export function DocumentsPage() {
             Quản lý kho tài liệu
           </h1>
           <p className="font-body text-body-md text-light-on-surface-variant text-pretty">
-            Tải lên file Word, PDF, TXT hoặc Excel để trợ lý AI tự động đọc và trả lời chính xác
-            cho nhân viên.
+            Tải lên cùng lúc nhiều file Word, PDF, TXT, Excel hoặc ảnh chụp để trợ lý AI tự động
+            nhận diện OCR và trả lời chính xác cho nhân viên.
           </p>
         </div>
         <Button
           variant="primary"
           icon="upload_file"
           onClick={() => {
-            setDroppedFile(null);
+            setDroppedFiles([]);
             setUploadOpen(true);
           }}
         >
@@ -206,13 +223,13 @@ export function DocumentsPage() {
           role="button"
           tabIndex={0}
           onClick={() => {
-            setDroppedFile(null);
+            setDroppedFiles([]);
             setUploadOpen(true);
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              setDroppedFile(null);
+              setDroppedFiles([]);
               setUploadOpen(true);
             }
           }}
@@ -236,16 +253,16 @@ export function DocumentsPage() {
             </div>
             <div className="flex flex-col gap-gutter-xs">
               <p className="font-title text-title-md text-light-on-surface">
-                Kéo thả tài liệu vào đây để AI học ngay
+                Kéo thả nhiều tài liệu vào đây để AI học ngay
               </p>
               <p className="font-body text-body-md text-light-on-surface-variant">
-                Hỗ trợ file PDF, Word (.docx), TXT hoặc Excel (.xlsx) dung lượng tối đa 25MB. Tự
-                động hỗ trợ nhận dạng chữ ảnh (OCR) khi cần.
+                Chọn tối đa 20 tệp mỗi lần (PDF, Word, TXT, Excel hoặc ảnh, tối đa 25MB/tệp). AI tự
+                động phát hiện bản scan để nhận dạng chữ (OCR) khi cần.
               </p>
             </div>
           </div>
           <span className="font-label text-label-lg px-gutter-md py-gutter-sm rounded bg-light-surface-container-lowest border border-light-outline-variant text-light-primary shrink-0">
-            Chọn file từ máy
+            Chọn nhiều file
           </span>
         </div>
       </section>
@@ -328,7 +345,7 @@ export function DocumentsPage() {
             actionLabel={documents.length === 0 ? 'Tải tài liệu đầu tiên' : 'Xóa bộ lọc'}
             onAction={() => {
               if (documents.length === 0) {
-                setDroppedFile(null);
+                setDroppedFiles([]);
                 setUploadOpen(true);
               } else {
                 setSearchQuery('');
@@ -482,12 +499,13 @@ export function DocumentsPage() {
       {/* Upload Modal */}
       <UploadDocumentModal
         open={uploadOpen}
-        initialFile={droppedFile}
+        initialFiles={droppedFiles}
         onClose={() => {
           setUploadOpen(false);
-          setDroppedFile(null);
+          setDroppedFiles([]);
         }}
-        onSubmit={handleUpload}
+        onUploadFile={uploadDocument}
+        onBatchComplete={handleBatchComplete}
       />
 
       {/* Delete Confirmation Modal */}

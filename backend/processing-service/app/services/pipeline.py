@@ -100,23 +100,26 @@ async def process_document_event(document_id: str, mode: str = "full") -> None:
                     }
                 )
 
-                # 3. Extract text (+ conditional OCR)
-                sections, ocr_used = await extract_document_sections(
+                # 3. Extract text (+ automatic per-page OCR detection)
+                extraction = await extract_document_sections(
                     file_bytes,
                     doc["original_filename"],
                     doc["mime_type"],
                     bool(doc.get("needs_ocr")),
                 )
+                sections = extraction.sections
+                ocr_used = extraction.ocr_used
                 if not sections:
                     raise ValueError(
-                        "Không trích xuất được nội dung văn bản từ tài liệu. Hãy thử bật tùy chọn OCR nếu đây là file scan."
+                        "Không trích xuất được nội dung văn bản (kể cả sau khi kiểm tra OCR tự động). Hãy kiểm tra chất lượng tệp hoặc dùng nút Xử lý lại (ép OCR)."
                     )
                 source_label = "Tải lên trực tiếp (OCR)" if ocr_used else "Tải lên trực tiếp"
                 logs.append(
                     {
                         "stage": "OCR" if ocr_used else "EXTRACT",
                         "status": "COMPLETED",
-                        "message": (
+                        "message": extraction.summary
+                        or (
                             f"Đã nhận dạng OCR và trích xuất {len(sections)} mục nội dung."
                             if ocr_used
                             else f"Đã trích xuất {len(sections)} mục nội dung từ tệp văn bản."

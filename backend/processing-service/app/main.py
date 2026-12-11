@@ -32,39 +32,61 @@ async def _declare_queue(channel: aio_pika.abc.AbstractChannel) -> aio_pika.abc.
 async def _consume_loop() -> None:
     settings = get_settings()
     _consumer_state["running"] = True
+    concurrency = max(1, settings.processing_max_concurrency)
 
     while True:
         connection = None
+        semaphore = asyncio.Semaphore(concurrency)
+        in_flight: set[asyncio.Task] = set()
+
+        async def _handle_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
+            try:
+                event = json.loads(message.body.decode("utf-8"))
+                doc_id = event["document_id"]
+                mode = event.get("mode", "full")
+                await process_document_event(doc_id, mode=mode)
+                await message.ack()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error("Dead-lettering failed message: %s", exc)
+                await message.reject(requeue=False)
+            finally:
+                semaphore.release()
+
         try:
             connection = await aio_pika.connect_robust(settings.rabbitmq_url, timeout=10)
             channel = await connection.channel()
-            await channel.set_qos(prefetch_count=1)
+            await channel.set_qos(prefetch_count=concurrency)
             queue = await _declare_queue(channel)
             _consumer_state["connected"] = True
-            logger.info("Connected to RabbitMQ queue '%s'", settings.rabbitmq_queue_document_processing)
+            logger.info(
+                "Connected to RabbitMQ queue '%s' (concurrency=%d)",
+                settings.rabbitmq_queue_document_processing,
+                concurrency,
+            )
 
             async with queue.iterator() as queue_iter:
                 async for message in queue_iter:
-                    try:
-                        event = json.loads(message.body.decode("utf-8"))
-                        doc_id = event["document_id"]
-                        mode = event.get("mode", "full")
-                        await process_document_event(doc_id, mode=mode)
-                        await message.ack()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.error("Dead-lettering failed message: %s", exc)
-                        await message.reject(requeue=False)
+                    await semaphore.acquire()
+                    task = asyncio.create_task(_handle_message(message))
+                    in_flight.add(task)
+                    task.add_done_callback(in_flight.discard)
         except asyncio.CancelledError:
             _consumer_state["connected"] = False
             _consumer_state["running"] = False
+            for task in list(in_flight):
+                task.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
             if connection:
                 await connection.close()
             break
         except Exception as exc:
             _consumer_state["connected"] = False
             logger.warning("RabbitMQ consumer reconnecting in 3s: %s", exc)
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
             if connection:
                 try:
                     await connection.close()

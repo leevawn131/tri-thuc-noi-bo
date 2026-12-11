@@ -1,5 +1,5 @@
 from urllib.parse import quote
-from fastapi import APIRouter, Depends, File, Form, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, Response, UploadFile
 
 from app.api.dependencies import get_current_user, get_document_service, verify_internal_token
 from app.schemas.document import (
@@ -7,6 +7,7 @@ from app.schemas.document import (
     DocumentStatsResponse,
     InternalDocumentInfo,
     ProcessingResultUpdate,
+    ReprocessDocumentRequest,
     UpdateDocumentRequest,
 )
 from app.services.document_service import AuthUser, DocumentService
@@ -67,10 +68,13 @@ async def update_document(
 @router.post("/api/documents/{doc_id}/reprocess", response_model=DocumentResponse)
 async def reprocess_document(
     doc_id: str,
+    force_ocr: bool = False,
+    payload: ReprocessDocumentRequest | None = Body(default=None),
     current_user: AuthUser = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
 ):
-    return await service.reprocess_document(doc_id, current_user)
+    effective_force_ocr = force_ocr or (payload.forceOcr if payload else False)
+    return await service.reprocess_document(doc_id, current_user, force_ocr=effective_force_ocr)
 
 
 @router.delete("/api/documents/{doc_id}")

@@ -21,9 +21,9 @@ Tất cả request từ Frontend đi qua **API Gateway** tại `http://localhost
 |---|---|---|---|
 | `GET` | `/api/documents` | Authenticated | Danh sách tài liệu đã lọc theo `accessScope` của người dùng; hỗ trợ query `search`, `category`, `status`. |
 | `GET` | `/api/documents/{doc_id}` | Authenticated + Scope | Chi tiết tài liệu kèm `sections` và `processingLogs`. |
-| `POST` | `/api/documents/upload` | `ADMIN`, `KNOWLEDGE_MANAGER` (hoặc `all` nếu cấu hình cho phép) | Upload `multipart/form-data` (`file` ≤25MB, `title`, `category`, `access_scope`, `needs_ocr`). |
+| `POST` | `/api/documents/upload` | `ADMIN`, `KNOWLEDGE_MANAGER` (hoặc `all` nếu cấu hình cho phép) | Upload `multipart/form-data` (`file` ≤25MB, `title`, `category`, `access_scope`, `needs_ocr?` mặc định `false`). Frontend gửi song song tối đa 3 file/lần (tối đa 20 file/lô) qua endpoint này. |
 | `PUT` | `/api/documents/{doc_id}` | `ADMIN`, `KNOWLEDGE_MANAGER` | Cập nhật metadata / danh sách `sections` và kích hoạt tái lập chỉ mục Qdrant. |
-| `POST` | `/api/documents/{doc_id}/reprocess` | `ADMIN`, `KNOWLEDGE_MANAGER` | Đưa tài liệu vào hàng đợi xử lý lại toàn bộ từ file gốc MinIO. |
+| `POST` | `/api/documents/{doc_id}/reprocess` | `ADMIN`, `KNOWLEDGE_MANAGER` | Đưa tài liệu vào hàng đợi xử lý lại toàn bộ từ file gốc MinIO; hỗ trợ body `{ forceOcr?: boolean }` hoặc query `?force_ocr=true` để ép chạy OCR toàn bộ trang. |
 | `DELETE` | `/api/documents/{doc_id}` | `ADMIN`, `KNOWLEDGE_MANAGER` | Xóa vector Qdrant, file MinIO và metadata PostgreSQL. |
 
 ## 3. AI/QA Service & Conversation Service (qua API Gateway `/api/qa`, `/api/conversations`)
@@ -52,6 +52,10 @@ Tất cả request từ Frontend đi qua **API Gateway** tại `http://localhost
   "mode": "full"
 }
 ```
-- `mode = "full"`: Tải file từ MinIO, trích xuất văn bản (hoặc gọi OCR), chunking, embedding, lập chỉ mục Qdrant.
+- `mode = "full"`: Tải file từ MinIO, trích xuất văn bản (tự động kiểm tra từng trang PDF để gọi `ocr-service` với tham số `pages="2,4"` chỉ cho các trang scan/ít chữ/lỗi font khi `needs_ocr=false`, hoặc ép OCR toàn bộ trang khi `needs_ocr=true`), chunking, embedding, lập chỉ mục Qdrant. `processing-service` xử lý song song có kiểm soát theo `PROCESSING_MAX_CONCURRENCY` (mặc định `2`).
 - `mode = "reindex_sections"`: Đọc `document_sections` đã chỉnh sửa từ Document Service, tạo lại embedding và cập nhật Qdrant.
 - Lỗi không khắc phục được sau 3 lần thử sẽ chuyển sang trạng thái `FAILED` trên PostgreSQL và đẩy message sang hàng đợi `document.processing.dlq`.
+
+## 6. Endpoint nội bộ OCR Service (`ocr-service`)
+
+- `POST /internal/ocr/extract` (yêu cầu header `X-Internal-Token`): nhận `multipart/form-data` gồm `file` (PDF/ảnh) và form field tùy chọn `pages` (chuỗi số trang 1-based cách nhau bởi dấu phẩy, ví dụ `"2,4,5"`). Khi có `pages`, service chỉ chuyển đổi ảnh và chạy Tesseract đúng các trang đó rồi trả về mảng `pages` kèm đúng `page_number`.

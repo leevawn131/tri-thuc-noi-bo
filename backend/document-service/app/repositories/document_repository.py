@@ -232,16 +232,21 @@ class DocumentRepository:
             conn.commit()
         return self.get_document(doc_id)
 
-    def mark_for_reprocess(self, doc_id: str) -> dict[str, Any] | None:
+    def mark_for_reprocess(self, doc_id: str, *, force_ocr: bool = False) -> dict[str, Any] | None:
+        log_msg = (
+            "Yêu cầu xử lý lại toàn bộ tài liệu (ép chạy OCR toàn bộ trang)."
+            if force_ocr
+            else "Yêu cầu xử lý lại toàn bộ tài liệu (tự động nhận diện OCR)."
+        )
         with self.pool.connection() as conn:
             row = conn.execute(
                 """
                 UPDATE documents.documents
-                SET status = 'PENDING', error_message = NULL, updated_at = NOW()
+                SET status = 'PENDING', needs_ocr = %s, error_message = NULL, updated_at = NOW()
                 WHERE id::text = %s
                 RETURNING id::text AS id
                 """,
-                (doc_id,),
+                (force_ocr, doc_id),
             ).fetchone()
             if not row:
                 conn.rollback()
@@ -249,9 +254,9 @@ class DocumentRepository:
             conn.execute(
                 """
                 INSERT INTO documents.processing_logs (document_id, stage, status, message)
-                VALUES (%s::uuid, 'REPROCESS', 'QUEUED', 'Yêu cầu xử lý lại toàn bộ tài liệu.')
+                VALUES (%s::uuid, 'REPROCESS', 'QUEUED', %s)
                 """,
-                (doc_id,),
+                (doc_id, log_msg),
             )
             conn.commit()
         return self.get_document(doc_id)

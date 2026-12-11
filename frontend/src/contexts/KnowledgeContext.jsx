@@ -222,9 +222,24 @@ export function KnowledgeProvider({ children }) {
     return updated;
   }, []);
 
-  const reprocessDocument = useCallback(async (docId) => {
-    const updated = await documentService.reprocessDocument(docId);
-    if (!IS_MOCK_MODE && updated) {
+  const reprocessDocument = useCallback(async (docId, options = {}) => {
+    const updated = await documentService.reprocessDocument(docId, options);
+    if (IS_MOCK_MODE) {
+      setDocuments((prev) =>
+        prev.map((doc) =>
+          doc.id === docId
+            ? { ...doc, status: 'PENDING', ocrUsed: Boolean(options?.forceOcr || doc.ocrUsed) }
+            : doc
+        )
+      );
+      window.setTimeout(() => {
+        setDocuments((prev) =>
+          prev.map((doc) => (doc.id === docId ? { ...doc, status: 'INDEXED' } : doc))
+        );
+      }, 2000);
+      return updated;
+    }
+    if (updated) {
       setDocuments((prev) => prev.map((doc) => (doc.id === docId ? updated : doc)));
     }
     return updated;

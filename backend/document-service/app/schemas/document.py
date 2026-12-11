@@ -49,6 +49,10 @@ class UpdateDocumentRequest(BaseModel):
     sections: list[DocumentSectionDTO] | None = None
 
 
+class ReprocessDocumentRequest(BaseModel):
+    forceOcr: bool = False
+
+
 class ProcessingLogInput(BaseModel):
     stage: str
     status: str

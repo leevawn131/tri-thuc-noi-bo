@@ -1,8 +1,8 @@
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
 
 from app.core.config import get_settings
 from app.schemas.ocr import OcrExtractResponse
-from app.services.ocr_service import check_tesseract_available, extract_text_with_ocr
+from app.services.ocr_service import _parse_page_numbers, check_tesseract_available, extract_text_with_ocr
 
 app = FastAPI(title="KnowDesk AI — OCR Service", version="1.0.0")
 
@@ -34,12 +34,21 @@ def health():
     response_model=OcrExtractResponse,
     dependencies=[Depends(verify_internal_token)],
 )
-async def ocr_extract(file: UploadFile = File(...)):
+async def ocr_extract(
+    file: UploadFile = File(...),
+    pages: str | None = Form(default=None),
+):
     file_bytes = await file.read()
     if not file_bytes:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Tệp trống.")
     try:
-        return extract_text_with_ocr(file_bytes, file.filename or "upload.png", file.content_type)
+        page_numbers = _parse_page_numbers(pages)
+        return extract_text_with_ocr(
+            file_bytes,
+            file.filename or "upload.png",
+            file.content_type,
+            page_numbers=page_numbers,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     except Exception as exc:

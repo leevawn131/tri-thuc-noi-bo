@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     internal_service_token: str = "knowdesk-internal-service-token-change-me"
     chunk_max_chars: int = 700
     chunk_overlap_chars: int = 120
+    processing_max_concurrency: int = 2
 
     @property
     def rabbitmq_url(self) -> str:

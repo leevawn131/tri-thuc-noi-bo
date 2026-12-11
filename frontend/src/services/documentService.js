@@ -17,7 +17,11 @@ export const documentService = {
     return apiClient.get(`/documents/${docId}`);
   },
 
-  async uploadDocument({ title, category, accessScope, file, needsOcr }) {
+  async uploadDocument({ title, category, accessScope, file, needsOcr = false }) {
+    const lowerName = (file?.name || '').toLowerCase();
+    const isImageFile = ['.png', '.jpg', '.jpeg'].some((ext) => lowerName.endsWith(ext));
+    const effectiveOcr = Boolean(needsOcr || isImageFile);
+
     if (IS_MOCK_MODE) {
       await simulateLatency(350);
       const today = new Date();
@@ -29,15 +33,16 @@ export const documentService = {
         sizeKb >= 1024 ? `${(sizeKb / 1024).toFixed(1)} MB` : `${sizeKb} KB`;
 
       return {
-        id: `doc-${Date.now()}`,
+        id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         title: title.trim(),
+        originalFilename: file?.name || `${title.trim()}.pdf`,
         category,
         updatedAt: formattedDate,
         status: 'PROCESSING',
-        source: needsOcr ? 'Tải lên trực tiếp (OCR)' : 'Tải lên trực tiếp',
+        source: effectiveOcr ? 'Tải lên trực tiếp (OCR)' : 'Tải lên trực tiếp',
         accessScope: accessScope || 'ALL',
         fileSize: sizeLabel,
-        ocrUsed: Boolean(needsOcr),
+        ocrUsed: effectiveOcr,
         citationCount: 0,
         sections: [
           {
@@ -71,12 +76,12 @@ export const documentService = {
     return apiClient.put(`/documents/${docId}`, payload);
   },
 
-  async reprocessDocument(docId) {
+  async reprocessDocument(docId, { forceOcr = false } = {}) {
     if (IS_MOCK_MODE) {
       await simulateLatency(200);
-      return { id: docId, status: 'PENDING' };
+      return { id: docId, status: 'PENDING', ocrUsed: Boolean(forceOcr), needsOcr: Boolean(forceOcr) };
     }
-    return apiClient.post(`/documents/${docId}/reprocess`);
+    return apiClient.post(`/documents/${docId}/reprocess`, { forceOcr: Boolean(forceOcr) });
   },
 
   async deleteDocument(docId) {

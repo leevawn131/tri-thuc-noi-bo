@@ -280,14 +280,20 @@ class DocumentService:
             logs=self.repo.get_logs(doc_id),
         )
 
-    async def reprocess_document(self, doc_id: str, user: AuthUser) -> DocumentResponse:
+    async def reprocess_document(
+        self,
+        doc_id: str,
+        user: AuthUser,
+        *,
+        force_ocr: bool = False,
+    ) -> DocumentResponse:
         existing = self.repo.get_document(doc_id)
         if not existing:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy tài liệu.")
         if not can_manage_document(user, existing["access_scope"]):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bạn không có quyền xử lý lại tài liệu này.")
 
-        updated = self.repo.mark_for_reprocess(doc_id)
+        updated = self.repo.mark_for_reprocess(doc_id, force_ocr=force_ocr)
         assert updated is not None
         await rabbitmq_client.publish_processing_event(doc_id, mode="full")
         return to_document_response(

@@ -1,3 +1,5 @@
+import asyncio
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 import re
@@ -10,19 +12,84 @@ from app.core.config import get_settings
 from app.services.chunker import clean_text
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+_CID_PATTERN = re.compile(r"\(cid:\d+\)")
 
 
-async def _call_ocr_service(file_bytes: bytes, filename: str, mime_type: str) -> list[dict]:
+@dataclass
+class ExtractionResult:
+    sections: list[dict]
+    ocr_used: bool
+    ocr_pages: list[int] = field(default_factory=list)
+    total_pages: int = 1
+    summary: str = ""
+
+
+def _looks_garbled_text(text: str) -> bool:
+    if not text:
+        return False
+    if len(_CID_PATTERN.findall(text)) >= 2:
+        return True
+    if text.count("\ufffd") >= 2:
+        return True
+    non_space = [ch for ch in text if not ch.isspace()]
+    if not non_space:
+        return False
+    pua_or_ctrl = sum(
+        1
+        for ch in non_space
+        if (0xE000 <= ord(ch) <= 0xF8FF) or ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F)
+    )
+    if pua_or_ctrl / len(non_space) >= 0.10:
+        return True
+    if len(non_space) >= 20:
+        alnum_ratio = sum(1 for ch in non_space if ch.isalnum()) / len(non_space)
+        if alnum_ratio < 0.35:
+            return True
+    return False
+
+
+def _page_has_images(page) -> bool:
+    try:
+        return len(page.images) > 0
+    except Exception:
+        return False
+
+
+def _page_needs_ocr(cleaned_text: str, has_images: bool) -> bool:
+    if len(cleaned_text) < 50:
+        return True
+    if has_images and len(cleaned_text) < 200:
+        return True
+    return _looks_garbled_text(cleaned_text)
+
+
+def _inspect_pdf_pages(file_bytes: bytes) -> list[tuple[int, str, bool]]:
+    reader = PdfReader(BytesIO(file_bytes))
+    pages: list[tuple[int, str, bool]] = []
+    for idx, page in enumerate(reader.pages, start=1):
+        text = clean_text(page.extract_text() or "")
+        pages.append((idx, text, _page_has_images(page)))
+    return pages
+
+
+async def _call_ocr_service(
+    file_bytes: bytes,
+    filename: str,
+    mime_type: str,
+    page_numbers: list[int] | None = None,
+) -> list[dict]:
     settings = get_settings()
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    data = {"pages": ",".join(str(p) for p in page_numbers)} if page_numbers else None
+    async with httpx.AsyncClient(timeout=180.0) as client:
         resp = await client.post(
             f"{settings.ocr_service_url.rstrip('/')}/internal/ocr/extract",
             headers={"X-Internal-Token": settings.internal_service_token},
             files={"file": (filename, file_bytes, mime_type or "application/octet-stream")},
+            data=data,
         )
         resp.raise_for_status()
-        data = resp.json()
-        return data.get("pages") or []
+        payload = resp.json()
+        return payload.get("pages") or []
 
 
 def _split_heading_and_body(page_text: str, page_num: int) -> list[dict]:
@@ -178,42 +245,128 @@ async def extract_document_sections(
     filename: str,
     mime_type: str,
     needs_ocr: bool,
-) -> tuple[list[dict], bool]:
+) -> ExtractionResult:
     ext = Path(filename or "").suffix.lower()
 
     if ext in IMAGE_EXTENSIONS:
         ocr_pages = await _call_ocr_service(file_bytes, filename, mime_type)
         sections: list[dict] = []
+        page_nums: list[int] = []
         for p in ocr_pages:
-            sections.extend(_split_heading_and_body(p.get("text", ""), p.get("page_number", 1)))
-        return sections, True
+            page_num = int(p.get("page_number", 1))
+            page_nums.append(page_num)
+            sections.extend(_split_heading_and_body(p.get("text", ""), page_num))
+        return ExtractionResult(
+            sections=sections,
+            ocr_used=True,
+            ocr_pages=page_nums or [1],
+            total_pages=len(ocr_pages) or 1,
+            summary=f"Tệp hình ảnh: tự động nhận dạng OCR và trích xuất {len(sections)} mục nội dung.",
+        )
 
     if ext == ".txt":
-        return _extract_txt(file_bytes), False
+        sections = await asyncio.to_thread(_extract_txt, file_bytes)
+        return ExtractionResult(
+            sections=sections,
+            ocr_used=False,
+            total_pages=1,
+            summary=f"Đã trích xuất {len(sections)} mục nội dung từ tệp văn bản (.txt).",
+        )
 
     if ext == ".docx":
-        return _extract_docx(file_bytes), False
+        sections = await asyncio.to_thread(_extract_docx, file_bytes)
+        return ExtractionResult(
+            sections=sections,
+            ocr_used=False,
+            total_pages=1,
+            summary=f"Đã trích xuất {len(sections)} mục nội dung từ tệp Word (.docx).",
+        )
 
     if ext == ".xlsx":
-        return _extract_xlsx(file_bytes), False
+        sections = await asyncio.to_thread(_extract_xlsx, file_bytes)
+        return ExtractionResult(
+            sections=sections,
+            ocr_used=False,
+            total_pages=1,
+            summary=f"Đã trích xuất {len(sections)} trang tính từ tệp Excel (.xlsx).",
+        )
 
     if ext == ".pdf":
-        reader = PdfReader(BytesIO(file_bytes))
-        page_texts = [clean_text(page.extract_text() or "") for page in reader.pages]
-        total_chars = sum(len(t) for t in page_texts)
-        avg_chars = (total_chars / len(page_texts)) if page_texts else 0
+        inspected = await asyncio.to_thread(_inspect_pdf_pages, file_bytes)
+        total_pages = len(inspected)
+        if total_pages == 0:
+            return ExtractionResult(
+                sections=[],
+                ocr_used=False,
+                ocr_pages=[],
+                total_pages=0,
+                summary="Tệp PDF không có trang nào để trích xuất.",
+            )
 
-        # Conditional OCR: only call ocr-service when requested or PDF lacks a text layer
-        if needs_ocr or (len(page_texts) > 0 and avg_chars < 30):
-            ocr_pages = await _call_ocr_service(file_bytes, filename, "application/pdf")
+        if needs_ocr:
+            all_pages = [p for p, _, _ in inspected]
+            ocr_pages_data = await _call_ocr_service(
+                file_bytes,
+                filename,
+                "application/pdf",
+                page_numbers=all_pages,
+            )
             sections = []
-            for p in ocr_pages:
-                sections.extend(_split_heading_and_body(p.get("text", ""), p.get("page_number", 1)))
-            return sections, True
+            for p in ocr_pages_data:
+                sections.extend(_split_heading_and_body(p.get("text", ""), int(p.get("page_number", 1))))
+            return ExtractionResult(
+                sections=sections,
+                ocr_used=True,
+                ocr_pages=all_pages,
+                total_pages=total_pages,
+                summary=f"Đã ép chạy OCR toàn bộ {total_pages}/{total_pages} trang PDF ({len(sections)} mục nội dung).",
+            )
+
+        pages_to_ocr = [idx for idx, text, has_img in inspected if _page_needs_ocr(text, has_img)]
+        if pages_to_ocr:
+            ocr_pages_data = await _call_ocr_service(
+                file_bytes,
+                filename,
+                "application/pdf",
+                page_numbers=pages_to_ocr,
+            )
+            ocr_text_by_page = {
+                int(p.get("page_number", 0)): p.get("text", "") for p in ocr_pages_data
+            }
+            ocr_set = set(pages_to_ocr)
+            sections = []
+            for idx, pypdf_text, _ in inspected:
+                page_text = ocr_text_by_page.get(idx, "") if idx in ocr_set else pypdf_text
+                sections.extend(_split_heading_and_body(page_text, idx))
+
+            pages_label = ", ".join(str(p) for p in pages_to_ocr)
+            if len(pages_to_ocr) == total_pages:
+                summary = (
+                    f"Tự động phát hiện toàn bộ {total_pages}/{total_pages} trang PDF là bản scan/thiếu chữ "
+                    f"và đã chạy OCR ({len(sections)} mục nội dung)."
+                )
+            else:
+                summary = (
+                    f"Tự động phát hiện {len(pages_to_ocr)}/{total_pages} trang PDF cần OCR "
+                    f"(trang {pages_label}); các trang còn lại đọc trực tiếp lớp văn bản."
+                )
+            return ExtractionResult(
+                sections=sections,
+                ocr_used=True,
+                ocr_pages=pages_to_ocr,
+                total_pages=total_pages,
+                summary=summary,
+            )
 
         sections = []
-        for idx, page_text in enumerate(page_texts, start=1):
+        for idx, page_text, _ in inspected:
             sections.extend(_split_heading_and_body(page_text, idx))
-        return sections, False
+        return ExtractionResult(
+            sections=sections,
+            ocr_used=False,
+            ocr_pages=[],
+            total_pages=total_pages,
+            summary=f"Tự động kiểm tra {total_pages}/{total_pages} trang PDF có lớp văn bản chuẩn (không cần OCR).",
+        )
 
     raise ValueError(f"Định dạng tài liệu không được hỗ trợ xử lý: {ext or filename}")
