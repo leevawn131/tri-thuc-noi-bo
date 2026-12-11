@@ -1,0 +1,117 @@
+services:
+  # ============================================
+  # Infrastructure Services
+  # ============================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: knowdesk-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-knowdesk_ai}
+      POSTGRES_USER: ${POSTGRES_USER:-knowdesk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-knowdesk_password}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-knowdesk} -d ${POSTGRES_DB:-knowdesk_ai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - knowdesk-network
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: knowdesk-qdrant
+    restart: unless-stopped
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+      - "${QDRANT_GRPC_PORT:-6334}:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks:
+      - knowdesk-network
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: knowdesk-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-knowdesk}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-knowdesk_password}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    networks:
+      - knowdesk-network
+
+  minio:
+    image: minio/minio:latest
+    container_name: knowdesk-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-knowdesk_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-knowdesk_minio_password}
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - knowdesk-network
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: knowdesk-ollama
+    restart: unless-stopped
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - knowdesk-network
+
+  # ============================================
+  # Application Services (uncomment as implemented)
+  # ============================================
+  # frontend:
+  #   build: ./frontend
+  #   container_name: knowdesk-frontend
+  #   ports:
+  #     - "${FRONTEND_PORT:-5173}:5173"
+  #   env_file:
+  #     - .env
+  #   networks:
+  #     - knowdesk-network
+
+  # api-gateway:
+  #   build: ./backend/api-gateway
+  #   container_name: knowdesk-api-gateway
+  #   ports:
+  #     - "${API_GATEWAY_PORT:-8000}:8000"
+  #   env_file:
+  #     - .env
+  #   networks:
+  #     - knowdesk-network
+
+volumes:
+  postgres_data:
+  qdrant_data:
+  rabbitmq_data:
+  minio_data:
+  ollama_data:
+
+networks:
+  knowdesk-network:
+    driver: bridge
