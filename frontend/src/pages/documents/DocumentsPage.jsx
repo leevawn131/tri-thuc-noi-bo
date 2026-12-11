@@ -5,7 +5,8 @@ import { ACCESS_SCOPES, DOCUMENT_CATEGORIES } from '../../services/mockData.js';
 import Button from '../../components/Button.jsx';
 import StatusBadge from '../../components/StatusBadge.jsx';
 import Modal from '../../components/Modal.jsx';
-import { EmptyState, StatusBanner } from '../../components/StateFeedback.jsx';
+import { EmptyState, ErrorState, LoadingState, StatusBanner } from '../../components/StateFeedback.jsx';
+import { IS_MOCK_MODE } from '../../services/apiClient.js';
 import UploadDocumentModal from './UploadDocumentModal.jsx';
 
 function formatNumber(num) {
@@ -13,7 +14,16 @@ function formatNumber(num) {
 }
 
 export function DocumentsPage() {
-  const { documents, metrics, uploadDocument, deleteDocument } = useKnowledge();
+  const {
+    documents,
+    metrics,
+    loadingStates,
+    errorStates,
+    refreshDocuments,
+    uploadDocument,
+    reprocessDocument,
+    deleteDocument,
+  } = useKnowledge();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState('Tất cả');
@@ -41,14 +51,17 @@ export function DocumentsPage() {
     return ACCESS_SCOPES.find((s) => s.value === scopeValue)?.label || 'Toàn công ty';
   }
 
-  function renderStatusBadge(status) {
-    if (status === 'INDEXED') {
+  function renderStatusBadge(doc) {
+    if (doc.status === 'INDEXED') {
       return <StatusBadge tone="ready">AI đã học xong</StatusBadge>;
     }
-    if (status === 'PROCESSING') {
+    if (doc.status === 'PENDING') {
+      return <StatusBadge tone="processing">Đang chờ xử lý...</StatusBadge>;
+    }
+    if (doc.status === 'PROCESSING') {
       return <StatusBadge tone="processing">Đang đọc tài liệu...</StatusBadge>;
     }
-    return <StatusBadge tone="failed">Cần kiểm tra lại</StatusBadge>;
+    return <StatusBadge tone="failed">Lỗi xử lý</StatusBadge>;
   }
 
   async function handleUpload(payload) {
@@ -60,15 +73,38 @@ export function DocumentsPage() {
     });
   }
 
+  async function handleReprocess(doc) {
+    try {
+      await reprocessDocument(doc.id);
+      setBanner({
+        tone: 'info',
+        message: `Đã đưa tài liệu "${doc.title}" vào hàng đợi xử lý lại.`,
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err.message || 'Không thể yêu cầu xử lý lại tài liệu.',
+      });
+    }
+  }
+
   async function handleConfirmDelete() {
     if (!docToDelete) return;
     const title = docToDelete.title;
-    await deleteDocument(docToDelete.id);
-    setDocToDelete(null);
-    setBanner({
-      tone: 'info',
-      message: `Đã gỡ bỏ tài liệu "${title}" khỏi kho tri thức của trợ lý AI.`,
-    });
+    try {
+      await deleteDocument(docToDelete.id);
+      setDocToDelete(null);
+      setBanner({
+        tone: 'info',
+        message: `Đã gỡ bỏ tài liệu "${title}" khỏi kho tri thức của trợ lý AI.`,
+      });
+    } catch (err) {
+      setDocToDelete(null);
+      setBanner({
+        tone: 'error',
+        message: err.message || 'Không thể xóa tài liệu. Vui lòng thử lại.',
+      });
+    }
   }
 
   function handleDrop(e) {
@@ -130,7 +166,7 @@ export function DocumentsPage() {
             <span className="font-label text-label-sm text-light-secondary">
               {metrics.processingCount > 0
                 ? `${metrics.processingCount} tài liệu đang đọc`
-                : '+3 tài liệu tuần này'}
+                : `Tổng ${metrics.totalDocuments} tài liệu`}
             </span>
           </div>
         </article>
@@ -267,16 +303,37 @@ export function DocumentsPage() {
           </div>
         </div>
 
-        {/* Document Table or Empty State */}
-        {filteredDocuments.length === 0 ? (
+        {/* Document Table or State Views */}
+        {loadingStates.documents && documents.length === 0 ? (
+          <LoadingState message="Đang tải danh sách tài liệu..." />
+        ) : errorStates.documents && documents.length === 0 ? (
+          <ErrorState
+            title="Không thể tải danh sách tài liệu"
+            description={errorStates.documents}
+            onRetry={refreshDocuments}
+          />
+        ) : filteredDocuments.length === 0 ? (
           <EmptyState
-            icon="search_off"
-            title="Không tìm thấy tài liệu phù hợp"
-            description="Thử nhập từ khóa khác hoặc chọn lại mục “Tất cả” để xem toàn bộ kho tài liệu."
-            actionLabel="Xóa bộ lọc"
+            icon={documents.length === 0 ? 'upload_file' : 'search_off'}
+            title={
+              documents.length === 0
+                ? 'Kho tài liệu đang trống'
+                : 'Không tìm thấy tài liệu phù hợp'
+            }
+            description={
+              documents.length === 0
+                ? 'Hãy tải lên tài liệu PDF, Word, TXT hoặc Excel đầu tiên để trợ lý AI bắt đầu học.'
+                : 'Thử nhập từ khóa khác hoặc chọn lại mục “Tất cả” để xem toàn bộ kho tài liệu.'
+            }
+            actionLabel={documents.length === 0 ? 'Tải tài liệu đầu tiên' : 'Xóa bộ lọc'}
             onAction={() => {
-              setSearchQuery('');
-              setActiveCategory('Tất cả');
+              if (documents.length === 0) {
+                setDroppedFile(null);
+                setUploadOpen(true);
+              } else {
+                setSearchQuery('');
+                setActiveCategory('Tất cả');
+              }
             }}
           />
         ) : (
@@ -342,6 +399,11 @@ export function DocumentsPage() {
                               Đã nhận dạng chữ từ bản scan (OCR)
                             </span>
                           )}
+                          {doc.status === 'FAILED' && doc.errorMessage && (
+                            <span className="font-label text-label-sm text-light-error">
+                              {doc.errorMessage}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </td>
@@ -363,9 +425,25 @@ export function DocumentsPage() {
                         {doc.updatedAt}
                       </span>
                     </td>
-                    <td className="px-gutter-lg py-gutter-md">{renderStatusBadge(doc.status)}</td>
+                    <td className="px-gutter-lg py-gutter-md">{renderStatusBadge(doc)}</td>
                     <td className="px-gutter-lg py-gutter-md text-right">
                       <div className="inline-flex items-center gap-gutter-xs">
+                        {!IS_MOCK_MODE && (doc.status === 'FAILED' || doc.status === 'INDEXED') && (
+                          <button
+                            type="button"
+                            aria-label={`Xử lý lại tài liệu ${doc.title}`}
+                            title="Xử lý lại tài liệu"
+                            onClick={() => handleReprocess(doc)}
+                            className="w-9 h-9 rounded inline-flex items-center justify-center text-light-on-surface-variant hover:bg-light-surface-container hover:text-light-primary transition-colors duration-state-change"
+                          >
+                            <span
+                              className="material-symbols-outlined text-[18px]"
+                              aria-hidden="true"
+                            >
+                              refresh
+                            </span>
+                          </button>
+                        )}
                         <Link
                           to={`/documents/${doc.id}`}
                           aria-label={`Xem tài liệu ${doc.title}`}

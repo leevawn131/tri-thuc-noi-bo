@@ -1,12 +1,20 @@
 import { apiClient, IS_MOCK_MODE, simulateLatency } from './apiClient.js';
 
 export const documentService = {
-  async listDocuments() {
+  async listDocuments(params = {}) {
     if (IS_MOCK_MODE) {
       await simulateLatency(180);
       return null; // KnowledgeContext quản lý bản state demo
     }
-    return apiClient.get('/documents');
+    return apiClient.get('/documents', { params });
+  },
+
+  async getDocumentDetail(docId) {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(120);
+      return null;
+    }
+    return apiClient.get(`/documents/${docId}`);
   },
 
   async uploadDocument({ title, category, accessScope, file, needsOcr }) {
@@ -47,8 +55,10 @@ export const documentService = {
     formData.append('title', title);
     formData.append('category', category);
     formData.append('access_scope', accessScope || 'ALL');
+    formData.append('needs_ocr', String(Boolean(needsOcr)));
     if (file) formData.append('file', file);
     return apiClient.post('/documents/upload', formData, {
+      timeout: 60000,
       headers: { 'Content-Type': 'multipart/form-data' },
     });
   },
@@ -59,6 +69,14 @@ export const documentService = {
       return { id: docId, ...payload };
     }
     return apiClient.put(`/documents/${docId}`, payload);
+  },
+
+  async reprocessDocument(docId) {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(200);
+      return { id: docId, status: 'PENDING' };
+    }
+    return apiClient.post(`/documents/${docId}/reprocess`);
   },
 
   async deleteDocument(docId) {

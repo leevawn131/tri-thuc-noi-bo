@@ -115,6 +115,21 @@ function searchAccessibleSections(question, documents, user) {
 }
 
 export const chatService = {
+  async listConversations() {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(120);
+      return null;
+    }
+    return apiClient.get('/conversations');
+  },
+
+  async createConversation(title = 'Cuộc hỏi mới') {
+    if (IS_MOCK_MODE) {
+      return null;
+    }
+    return apiClient.post('/conversations', { title });
+  },
+
   async askQuestion({ question, conversationId, documents, user, settings }) {
     if (IS_MOCK_MODE) {
       await simulateLatency(480);
@@ -181,10 +196,14 @@ export const chatService = {
       };
     }
 
-    return apiClient.post('/qa/ask', {
-      question,
-      conversation_id: conversationId,
-    });
+    return apiClient.post(
+      '/qa/ask',
+      {
+        question,
+        conversation_id: conversationId,
+      },
+      { timeout: 130000 }
+    );
   },
 
   async submitFeedback({ conversationId, messageId, rating }) {

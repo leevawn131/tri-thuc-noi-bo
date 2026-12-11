@@ -3,7 +3,8 @@ import { useKnowledge } from '../../contexts/KnowledgeContext.jsx';
 import Button from '../../components/Button.jsx';
 import StatusBadge from '../../components/StatusBadge.jsx';
 import Modal from '../../components/Modal.jsx';
-import { EmptyState, StatusBanner } from '../../components/StateFeedback.jsx';
+import { EmptyState, ErrorState, LoadingState, StatusBanner } from '../../components/StateFeedback.jsx';
+import { IS_MOCK_MODE } from '../../services/apiClient.js';
 
 const ROLE_OPTIONS = [
   { value: 'ADMIN', label: 'Quản trị viên' },
@@ -14,13 +15,13 @@ const ROLE_OPTIONS = [
 const DEPARTMENT_OPTIONS = ['CSKH', 'Bán hàng', 'Vận hành', 'Nhân sự'];
 
 export function UsersPage() {
-  const { users, createUser, updateUser } = useKnowledge();
+  const { users, loadingStates, errorStates, reloadAll, createUser, updateUser } = useKnowledge();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState('ALL');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState(null);
-  const [banner, setBanner] = useState('');
+  const [banner, setBanner] = useState(null);
 
   const [form, setForm] = useState({
     fullName: '',
@@ -28,6 +29,7 @@ export function UsersPage() {
     title: '',
     role: 'EMPLOYEE',
     department: 'CSKH',
+    password: '',
   });
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -58,6 +60,7 @@ export function UsersPage() {
       title: '',
       role: 'EMPLOYEE',
       department: 'CSKH',
+      password: '',
     });
     setFormError('');
     setModalOpen(true);
@@ -71,6 +74,7 @@ export function UsersPage() {
       title: target.title,
       role: target.role,
       department: target.department,
+      password: '',
     });
     setFormError('');
     setModalOpen(true);
@@ -87,11 +91,21 @@ export function UsersPage() {
     setFormError('');
     try {
       if (editingUser) {
-        await updateUser(editingUser.id, form);
-        setBanner(`Đã cập nhật thông tin tài khoản "${form.fullName}".`);
+        const updatePayload = {
+          fullName: form.fullName,
+          email: form.email,
+          title: form.title,
+          role: form.role,
+          department: form.department,
+        };
+        if (form.password.trim()) {
+          updatePayload.password = form.password.trim();
+        }
+        await updateUser(editingUser.id, updatePayload);
+        setBanner({ tone: 'success', message: `Đã cập nhật thông tin tài khoản "${form.fullName}".` });
       } else {
         await createUser(form);
-        setBanner(`Đã thêm tài khoản mới cho "${form.fullName}".`);
+        setBanner({ tone: 'success', message: `Đã thêm tài khoản mới cho "${form.fullName}".` });
       }
       setModalOpen(false);
     } catch (err) {
@@ -103,12 +117,21 @@ export function UsersPage() {
 
   async function handleToggleStatus(target) {
     const nextStatus = target.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
-    await updateUser(target.id, { status: nextStatus });
-    setBanner(
-      nextStatus === 'ACTIVE'
-        ? `Đã kích hoạt lại tài khoản ${target.fullName}.`
-        : `Đã tạm khóa tài khoản ${target.fullName}.`
-    );
+    try {
+      await updateUser(target.id, { status: nextStatus });
+      setBanner({
+        tone: 'success',
+        message:
+          nextStatus === 'ACTIVE'
+            ? `Đã kích hoạt lại tài khoản ${target.fullName}.`
+            : `Đã tạm khóa tài khoản ${target.fullName}.`,
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err.message || 'Không thể thay đổi trạng thái tài khoản.',
+      });
+    }
   }
 
   return (
@@ -129,7 +152,7 @@ export function UsersPage() {
       </section>
 
       {banner && (
-        <StatusBanner tone="success" message={banner} onClose={() => setBanner('')} />
+        <StatusBanner tone={banner.tone} message={banner.message} onClose={() => setBanner(null)} />
       )}
 
       {/* Overview Metrics */}
@@ -222,7 +245,15 @@ export function UsersPage() {
           </div>
         </div>
 
-        {filteredUsers.length === 0 ? (
+        {loadingStates.users && users.length === 0 ? (
+          <LoadingState message="Đang tải danh sách người dùng..." />
+        ) : errorStates.users && users.length === 0 ? (
+          <ErrorState
+            title="Không thể tải danh sách người dùng"
+            description={errorStates.users}
+            onRetry={reloadAll}
+          />
+        ) : filteredUsers.length === 0 ? (
           <EmptyState
             icon="group_off"
             title="Không tìm thấy người dùng phù hợp"
@@ -379,6 +410,22 @@ export function UsersPage() {
               className="w-full rounded bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-2 focus:ring-light-primary/20 focus:outline-none"
             />
           </label>
+
+          {!IS_MOCK_MODE && (
+            <label className="flex flex-col gap-gutter-xs">
+              <span className="font-label text-label-md text-light-on-surface">
+                {editingUser ? 'Đặt mật khẩu mới (để trống nếu giữ nguyên)' : 'Mật khẩu khởi tạo'}
+              </span>
+              <input
+                type="password"
+                minLength={6}
+                value={form.password}
+                onChange={(e) => setForm((p) => ({ ...p, password: e.target.value }))}
+                placeholder={editingUser ? 'Để trống nếu không đổi' : 'Mặc định: Employee@123'}
+                className="w-full rounded bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-2 focus:ring-light-primary/20 focus:outline-none"
+              />
+            </label>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
             <label className="flex flex-col gap-gutter-xs">

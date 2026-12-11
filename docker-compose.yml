@@ -19,7 +19,7 @@ services:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-knowdesk} -d ${POSTGRES_DB:-knowdesk_ai}"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 10
     networks:
       - knowdesk-network
 
@@ -32,6 +32,17 @@ services:
       - "${QDRANT_GRPC_PORT:-6334}:6334"
     volumes:
       - qdrant_data:/qdrant/storage
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q 200",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     networks:
       - knowdesk-network
 
@@ -49,14 +60,14 @@ services:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 15s
-      timeout: 10s
-      retries: 5
+      interval: 10s
+      timeout: 5s
+      retries: 10
     networks:
       - knowdesk-network
 
   minio:
-    image: minio/minio:latest
+    image: cgr.dev/chainguard/minio:latest
     container_name: knowdesk-minio
     restart: unless-stopped
     command: server /data --console-address ":9001"
@@ -68,42 +79,297 @@ services:
       - "${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - minio_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /minio/health/live HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && IFS= read -r line <&3 && [[ \"$$line\" == *\"200\"* ]]",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     networks:
       - knowdesk-network
 
+  # Tùy chọn chạy Ollama trong container nếu máy host chưa cài Ollama:
+  # docker compose --profile ollama up -d
   ollama:
     image: ollama/ollama:latest
     container_name: knowdesk-ollama
+    profiles: ["ollama"]
     restart: unless-stopped
     ports:
-      - "${OLLAMA_PORT:-11434}:11434"
+      - "${OLLAMA_PORT:-11435}:11434"
     volumes:
       - ollama_data:/root/.ollama
     networks:
       - knowdesk-network
 
   # ============================================
-  # Application Services (uncomment as implemented)
+  # Backend Microservices
   # ============================================
-  # frontend:
-  #   build: ./frontend
-  #   container_name: knowdesk-frontend
-  #   ports:
-  #     - "${FRONTEND_PORT:-5173}:5173"
-  #   env_file:
-  #     - .env
-  #   networks:
-  #     - knowdesk-network
+  identity-service:
+    build: ./backend/identity-service
+    container_name: knowdesk-identity-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+    ports:
+      - "${IDENTITY_SERVICE_PORT:-8001}:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - knowdesk-network
 
-  # api-gateway:
-  #   build: ./backend/api-gateway
-  #   container_name: knowdesk-api-gateway
-  #   ports:
-  #     - "${API_GATEWAY_PORT:-8000}:8000"
-  #   env_file:
-  #     - .env
-  #   networks:
-  #     - knowdesk-network
+  ocr-service:
+    build: ./backend/ocr-service
+    container_name: knowdesk-ocr-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${OCR_SERVICE_PORT:-8004}:8004"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - knowdesk-network
+
+  embedding-service:
+    build: ./backend/embedding-service
+    container_name: knowdesk-embedding-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${EMBEDDING_SERVICE_PORT:-8005}:8005"
+    volumes:
+      - embedding_cache:/app/.cache/fastembed
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 15
+      start_period: 120s
+    networks:
+      - knowdesk-network
+
+  retrieval-service:
+    build: ./backend/retrieval-service
+    container_name: knowdesk-retrieval-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: 6333
+    ports:
+      - "${RETRIEVAL_SERVICE_PORT:-8006}:8006"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8006/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - knowdesk-network
+
+  document-service:
+    build: ./backend/document-service
+    container_name: knowdesk-document-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      MINIO_HOST: minio
+      MINIO_API_PORT: 9000
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+    ports:
+      - "${DOCUMENT_SERVICE_PORT:-8002}:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      identity-service:
+        condition: service_healthy
+      retrieval-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - knowdesk-network
+
+  processing-service:
+    build: ./backend/processing-service
+    container_name: knowdesk-processing-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+    ports:
+      - "${PROCESSING_SERVICE_PORT:-8003}:8003"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      document-service:
+        condition: service_healthy
+      ocr-service:
+        condition: service_healthy
+      embedding-service:
+        condition: service_healthy
+      retrieval-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - knowdesk-network
+
+  conversation-service:
+    build: ./backend/conversation-service
+    container_name: knowdesk-conversation-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+    ports:
+      - "${CONVERSATION_SERVICE_PORT:-8008}:8008"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8008/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - knowdesk-network
+
+  ai-qa-service:
+    build: ./backend/ai-qa-service
+    container_name: knowdesk-ai-qa-service
+    restart: unless-stopped
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${AI_QA_SERVICE_PORT:-8007}:8007"
+    depends_on:
+      identity-service:
+        condition: service_healthy
+      embedding-service:
+        condition: service_healthy
+      retrieval-service:
+        condition: service_healthy
+      conversation-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8007/health', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 10
+      start_period: 20s
+    networks:
+      - knowdesk-network
+
+  api-gateway:
+    build: ./backend/api-gateway
+    container_name: knowdesk-api-gateway
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${API_GATEWAY_PORT:-8000}:8000"
+    depends_on:
+      identity-service:
+        condition: service_healthy
+      document-service:
+        condition: service_healthy
+      processing-service:
+        condition: service_healthy
+      ocr-service:
+        condition: service_healthy
+      embedding-service:
+        condition: service_healthy
+      retrieval-service:
+        condition: service_healthy
+      ai-qa-service:
+        condition: service_healthy
+      conversation-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 10
+      start_period: 15s
+    networks:
+      - knowdesk-network
+
+  # ============================================
+  # Frontend Application
+  # ============================================
+  frontend:
+    build: ./frontend
+    container_name: knowdesk-frontend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000/api}
+      VITE_USE_MOCK_API: ${VITE_USE_MOCK_API:-false}
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:5173"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - knowdesk-network
 
 volumes:
   postgres_data:
@@ -111,6 +377,7 @@ volumes:
   rabbitmq_data:
   minio_data:
   ollama_data:
+  embedding_cache:
 
 networks:
   knowdesk-network:

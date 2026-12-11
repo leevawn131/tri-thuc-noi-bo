@@ -10,7 +10,7 @@ export function SettingsPage() {
 
   const [draft, setDraft] = useState(settings);
   const [saving, setSaving] = useState(false);
-  const [savedBanner, setSavedBanner] = useState('');
+  const [banner, setBanner] = useState(null);
   const [syncingState, setSyncingState] = useState({});
 
   useEffect(() => {
@@ -40,19 +40,30 @@ export function SettingsPage() {
       window.setTimeout(() => {
         setSyncingState((prev) => ({ ...prev, [sourceId]: null }));
       }, 1600);
-    } catch {
+    } catch (err) {
       setSyncingState((prev) => ({ ...prev, [sourceId]: null }));
+      setBanner({
+        tone: 'error',
+        message: err.message || 'Không thể đồng bộ nguồn dữ liệu.',
+      });
     }
   }
 
   async function handleSave() {
     setSaving(true);
+    setBanner(null);
     try {
       await saveSettings(draft);
-      setSavedBanner(
-        'Đã lưu cài đặt hệ thống. Các thay đổi áp dụng ngay cho toàn bộ nhân viên.'
-      );
-      window.setTimeout(() => setSavedBanner(''), 3500);
+      setBanner({
+        tone: 'success',
+        message: 'Đã lưu cài đặt hệ thống. Các thay đổi áp dụng ngay cho toàn bộ nhân viên.',
+      });
+      window.setTimeout(() => setBanner(null), 3500);
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err.message || 'Không thể lưu cài đặt hệ thống.',
+      });
     } finally {
       setSaving(false);
     }
@@ -75,8 +86,8 @@ export function SettingsPage() {
         </Button>
       </section>
 
-      {savedBanner && (
-        <StatusBanner tone="success" message={savedBanner} onClose={() => setSavedBanner('')} />
+      {banner && (
+        <StatusBanner tone={banner.tone} message={banner.message} onClose={() => setBanner(null)} />
       )}
 
       {/* Section 1: Data Sources */}
@@ -146,7 +157,11 @@ export function SettingsPage() {
                 </div>
 
                 <div className="flex items-center gap-gutter-md shrink-0">
-                  {src.connected ? (
+                  {src.available === false ? (
+                    <span className="font-label text-label-sm px-gutter-md py-gutter-xs rounded bg-light-surface-container-low text-light-outline border border-light-outline-variant">
+                      Chưa hỗ trợ
+                    </span>
+                  ) : src.connected ? (
                     <>
                       <button
                         type="button"

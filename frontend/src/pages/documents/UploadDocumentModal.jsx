@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Modal from '../../components/Modal.jsx';
 import Button from '../../components/Button.jsx';
 import { ACCESS_SCOPES, DOCUMENT_CATEGORIES } from '../../services/mockData.js';
+import { IS_MOCK_MODE } from '../../services/apiClient.js';
 
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
-const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.doc', '.txt', '.xlsx'];
+const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.xlsx', '.png', '.jpg', '.jpeg'];
 
 export function UploadDocumentModal({ open, onClose, onSubmit, initialFile }) {
   const [title, setTitle] = useState('');
@@ -15,21 +16,12 @@ export function UploadDocumentModal({ open, onClose, onSubmit, initialFile }) {
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    if (open) {
-      setError('');
-      if (initialFile) {
-        validateAndAttachFile(initialFile);
-      }
-    }
-  }, [open, initialFile]);
-
-  function validateAndAttachFile(selected) {
+  const validateAndAttachFile = useCallback((selected) => {
     if (!selected) return;
     const lowerName = selected.name.toLowerCase();
     const validExt = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
     if (!validExt) {
-      setError('Chỉ hỗ trợ các định dạng PDF, Word (.docx), TXT hoặc Excel (.xlsx).');
+      setError('Chỉ hỗ trợ các định dạng PDF, Word (.docx), TXT, Excel (.xlsx) hoặc ảnh PNG/JPG.');
       return;
     }
     if (selected.size > MAX_FILE_SIZE_BYTES) {
@@ -38,10 +30,17 @@ export function UploadDocumentModal({ open, onClose, onSubmit, initialFile }) {
     }
     setError('');
     setFile(selected);
-    if (!title.trim()) {
-      setTitle(selected.name);
+    setTitle((curr) => (curr.trim() ? curr : selected.name));
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      setError('');
+      if (initialFile) {
+        validateAndAttachFile(initialFile);
+      }
     }
-  }
+  }, [open, initialFile, validateAndAttachFile]);
 
   function handleResetAndClose() {
     setTitle('');
@@ -55,6 +54,10 @@ export function UploadDocumentModal({ open, onClose, onSubmit, initialFile }) {
 
   async function handleFormSubmit(e) {
     e.preventDefault();
+    if (!IS_MOCK_MODE && !file) {
+      setError('Vui lòng chọn tệp tài liệu từ máy để tải lên hệ thống.');
+      return;
+    }
     if (!title.trim()) {
       setError('Vui lòng nhập tên tài liệu để nhân viên dễ tìm kiếm.');
       return;
@@ -93,11 +96,13 @@ export function UploadDocumentModal({ open, onClose, onSubmit, initialFile }) {
 
         <label className="flex flex-col gap-gutter-xs">
           <span className="font-label text-label-md text-light-on-surface">
-            Chọn tệp từ máy tính (không bắt buộc khi thử nhanh)
+            {IS_MOCK_MODE
+              ? 'Chọn tệp từ máy tính (không bắt buộc khi thử nhanh)'
+              : 'Chọn tệp tài liệu (tối đa 25MB)'}
           </span>
           <input
             type="file"
-            accept=".pdf,.docx,.doc,.txt,.xlsx"
+            accept=".pdf,.docx,.txt,.xlsx,.png,.jpg,.jpeg"
             onChange={(e) => validateAndAttachFile(e.target.files?.[0])}
             className="w-full rounded bg-light-surface-container-low border border-light-outline-variant px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface file:mr-gutter-md file:py-1 file:px-3 file:rounded file:border-0 file:bg-light-surface-container-lowest file:text-light-primary file:font-label file:text-label-sm hover:file:bg-light-surface-container cursor-pointer"
           />

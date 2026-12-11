@@ -5,21 +5,41 @@ import { ACCESS_SCOPES, DOCUMENT_CATEGORIES } from '../../services/mockData.js';
 import Button from '../../components/Button.jsx';
 import StatusBadge from '../../components/StatusBadge.jsx';
 import Modal from '../../components/Modal.jsx';
-import { EmptyState, StatusBanner } from '../../components/StateFeedback.jsx';
+import { EmptyState, LoadingState, StatusBanner } from '../../components/StateFeedback.jsx';
+import { IS_MOCK_MODE } from '../../services/apiClient.js';
 
 export function DocumentDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { documents, updateDocument, deleteDocument } = useKnowledge();
+  const { documents, getDocumentDetail, updateDocument, deleteDocument } = useKnowledge();
 
   const doc = documents.find((d) => d.id === id);
 
   const [category, setCategory] = useState(doc?.category || DOCUMENT_CATEGORIES[0]);
   const [accessScope, setAccessScope] = useState(doc?.accessScope || 'ALL');
   const [sections, setSections] = useState(doc?.sections || []);
+  const [loadingDetail, setLoadingDetail] = useState(!IS_MOCK_MODE);
   const [saving, setSaving] = useState(false);
-  const [savedBanner, setSavedBanner] = useState('');
+  const [banner, setBanner] = useState(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+
+  useEffect(() => {
+    if (IS_MOCK_MODE) return undefined;
+    let active = true;
+    setLoadingDetail(true);
+    getDocumentDetail(id)
+      .catch((err) => {
+        if (active) {
+          setBanner({ tone: 'error', message: err.message || 'Không thể tải chi tiết tài liệu.' });
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingDetail(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [id, getDocumentDetail]);
 
   useEffect(() => {
     if (doc) {
@@ -28,6 +48,14 @@ export function DocumentDetailPage() {
       setSections(doc.sections || []);
     }
   }, [doc]);
+
+  if (loadingDetail && !doc) {
+    return (
+      <main className="flex-1 max-w-4xl w-full mx-auto px-gutter-lg py-gutter-xl">
+        <LoadingState message="Đang tải nội dung chi tiết tài liệu..." />
+      </main>
+    );
+  }
 
   if (!doc) {
     return (
@@ -68,20 +96,36 @@ export function DocumentDetailPage() {
 
   async function handleSave() {
     setSaving(true);
+    setBanner(null);
     try {
       await updateDocument(doc.id, { category, accessScope, sections });
-      setSavedBanner(
-        'Đã lưu nội dung mới. Trợ lý AI sẽ trả lời theo bản cập nhật này ngay lập tức.'
-      );
-      window.setTimeout(() => setSavedBanner(''), 3500);
+      setBanner({
+        tone: 'success',
+        message:
+          'Đã lưu nội dung mới. Trợ lý AI sẽ cập nhật chỉ mục tìm kiếm theo bản mới ngay lập tức.',
+      });
+      window.setTimeout(() => setBanner(null), 4000);
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err.message || 'Không thể lưu thay đổi tài liệu.',
+      });
     } finally {
       setSaving(false);
     }
   }
 
   async function handleDelete() {
-    await deleteDocument(doc.id);
-    navigate('/documents');
+    try {
+      await deleteDocument(doc.id);
+      navigate('/documents');
+    } catch (err) {
+      setConfirmDeleteOpen(false);
+      setBanner({
+        tone: 'error',
+        message: err.message || 'Không thể xóa tài liệu.',
+      });
+    }
   }
 
   function handleTryAsk() {
@@ -113,8 +157,20 @@ export function DocumentDetailPage() {
               <h1 className="font-display text-headline-lg text-light-on-surface text-balance">
                 {doc.title}
               </h1>
-              <StatusBadge tone={doc.status === 'INDEXED' ? 'ready' : 'processing'}>
-                {doc.status === 'INDEXED' ? 'AI đã học xong' : 'Đang đọc tài liệu...'}
+              <StatusBadge
+                tone={
+                  doc.status === 'INDEXED'
+                    ? 'ready'
+                    : doc.status === 'FAILED'
+                      ? 'failed'
+                      : 'processing'
+                }
+              >
+                {doc.status === 'INDEXED'
+                  ? 'AI đã học xong'
+                  : doc.status === 'FAILED'
+                    ? 'Lỗi xử lý'
+                    : 'Đang đọc tài liệu...'}
               </StatusBadge>
             </div>
             <p className="font-body text-body-md text-light-on-surface-variant">
@@ -134,8 +190,8 @@ export function DocumentDetailPage() {
         </div>
       </section>
 
-      {savedBanner && (
-        <StatusBanner tone="success" message={savedBanner} onClose={() => setSavedBanner('')} />
+      {banner && (
+        <StatusBanner tone={banner.tone} message={banner.message} onClose={() => setBanner(null)} />
       )}
 
       {/* Two-Column Content + Metadata (Exact Stitch 8 + 4 Grid) */}
@@ -287,6 +343,29 @@ export function DocumentDetailPage() {
               </div>
             </div>
           </article>
+
+          {/* Processing Logs (when available from Backend) */}
+          {doc.processingLogs?.length > 0 && (
+            <article className="bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-sm">
+              <h3 className="font-title text-title-md text-light-on-surface">Nhật ký xử lý</h3>
+              <ul className="flex flex-col gap-gutter-xs">
+                {doc.processingLogs.slice(0, 6).map((lg) => (
+                  <li
+                    key={lg.id}
+                    className="rounded bg-light-surface-container-low px-gutter-sm py-gutter-xs flex flex-col gap-0.5"
+                  >
+                    <div className="flex items-center justify-between gap-gutter-xs">
+                      <span className="font-mono text-mono-sm text-light-primary">{lg.stage}</span>
+                      <span className="font-mono text-mono-sm text-light-outline">{lg.createdAt}</span>
+                    </div>
+                    <span className="font-body text-label-sm text-light-on-surface-variant">
+                      {lg.message}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </article>
+          )}
 
           {/* Isolated Danger Zone */}
           <article className="bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-sm">

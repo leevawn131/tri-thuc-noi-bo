@@ -1,46 +1,69 @@
 import { apiClient, IS_MOCK_MODE, simulateLatency } from './apiClient.js';
 
-const ROLE_LABELS = {
-  ADMIN: 'Quản trị viên',
-  KNOWLEDGE_MANAGER: 'Quản lý tri thức',
-  EMPLOYEE: 'Nhân viên',
-};
-
-function buildInitials(name) {
-  const parts = (name || '').trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return 'ND';
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
-}
-
 export const userService = {
-  async createUser({ fullName, email, title, role, department }) {
+  async listUsers() {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(150);
+      return null;
+    }
+    return apiClient.get('/users');
+  },
+
+  async createUser({ fullName, email, title, role, department, password }) {
     if (IS_MOCK_MODE) {
       await simulateLatency(240);
+      const roleLabels = {
+        ADMIN: 'Quản trị viên',
+        KNOWLEDGE_MANAGER: 'Quản lý tri thức',
+        EMPLOYEE: 'Nhân viên',
+      };
+      const parts = (fullName || '').trim().split(/\s+/).filter(Boolean);
+      const initials =
+        parts.length === 0
+          ? 'ND'
+          : parts.length === 1
+            ? parts[0].slice(0, 2).toUpperCase()
+            : `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
       return {
         id: `usr-${Date.now()}`,
         fullName: fullName.trim(),
-        initials: buildInitials(fullName),
+        initials,
         email: email.trim().toLowerCase(),
-        title: title.trim() || ROLE_LABELS[role] || 'Nhân viên',
+        title: title.trim() || roleLabels[role] || 'Nhân viên',
         role,
-        roleLabel: ROLE_LABELS[role] || 'Nhân viên',
+        roleLabel: roleLabels[role] || 'Nhân viên',
         department,
         status: 'ACTIVE',
         lastActive: 'Vừa tạo',
       };
     }
-    return apiClient.post('/users', { fullName, email, title, role, department });
+
+    const body = { fullName, email, title, role, department };
+    if (password && password.trim()) {
+      body.password = password.trim();
+    }
+    return apiClient.post('/users', body);
   },
 
   async updateUser(userId, updates) {
     if (IS_MOCK_MODE) {
       await simulateLatency(200);
+      const roleLabels = {
+        ADMIN: 'Quản trị viên',
+        KNOWLEDGE_MANAGER: 'Quản lý tri thức',
+        EMPLOYEE: 'Nhân viên',
+      };
+      const parts = (updates.fullName || '').trim().split(/\s+/).filter(Boolean);
+      const initials = updates.fullName
+        ? parts.length <= 1
+          ? (parts[0] || 'ND').slice(0, 2).toUpperCase()
+          : `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase()
+        : undefined;
       return {
         id: userId,
         ...updates,
-        roleLabel: updates.role ? ROLE_LABELS[updates.role] : undefined,
-        initials: updates.fullName ? buildInitials(updates.fullName) : undefined,
+        roleLabel: updates.role ? roleLabels[updates.role] : undefined,
+        initials,
       };
     }
     return apiClient.put(`/users/${userId}`, updates);

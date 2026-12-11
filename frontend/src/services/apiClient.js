@@ -24,7 +24,7 @@ export function setStoredToken(token) {
 
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 15000,
+  timeout: 30000,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -41,10 +41,19 @@ apiClient.interceptors.request.use((config) => {
 apiClient.interceptors.response.use(
   (response) => response.data,
   (error) => {
+    if (error.response?.status === 401 && !IS_MOCK_MODE) {
+      const reqUrl = String(error.config?.url || '');
+      if (!reqUrl.includes('/auth/login')) {
+        setStoredToken(null);
+        window.dispatchEvent(new CustomEvent('knowdesk:unauthorized'));
+      }
+    }
+    const detail = error.response?.data?.detail;
     const message =
-      error.response?.data?.detail ||
-      error.response?.data?.message ||
-      'Không thể kết nối đến máy chủ. Vui lòng thử lại sau ít phút.';
+      typeof detail === 'string'
+        ? detail
+        : error.response?.data?.message ||
+          'Không thể kết nối đến máy chủ. Vui lòng thử lại sau ít phút.';
     return Promise.reject(new Error(message));
   }
 );

@@ -1,6 +1,14 @@
 import { apiClient, IS_MOCK_MODE, simulateLatency } from './apiClient.js';
 
 export const settingsService = {
+  async getSettings() {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(150);
+      return null;
+    }
+    return apiClient.get('/settings');
+  },
+
   async saveSettings(settings) {
     if (IS_MOCK_MODE) {
       await simulateLatency(260);

@@ -5,12 +5,18 @@ import { IS_MOCK_MODE } from '../../services/apiClient.js';
 import Button from '../../components/Button.jsx';
 import { StatusBanner } from '../../components/StateFeedback.jsx';
 
+const DEMO_PASSWORDS = {
+  'minh.anh@knowdesk.vn': 'Admin@123',
+  'lan.phuong@knowdesk.vn': 'Manager@123',
+  'hoang.nam@knowdesk.vn': 'Employee@123',
+};
+
 export function LoginPage() {
   const { login, demoAccounts } = useAuth();
   const navigate = useNavigate();
 
-  const [email, setEmail] = useState('minh.anh@knowdesk.vn');
-  const [password, setPassword] = useState('demo123456');
+  const [email, setEmail] = useState(IS_MOCK_MODE ? 'minh.anh@knowdesk.vn' : '');
+  const [password, setPassword] = useState(IS_MOCK_MODE ? 'demo123456' : '');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -29,12 +35,15 @@ export function LoginPage() {
   }
 
   async function handleDemoLogin(accountEmail) {
+    const demoPassword = IS_MOCK_MODE
+      ? 'demo123456'
+      : DEMO_PASSWORDS[accountEmail] || 'Employee@123';
     setEmail(accountEmail);
-    setPassword('demo123456');
+    setPassword(demoPassword);
     setLoading(true);
     setError('');
     try {
-      await login({ email: accountEmail, password: 'demo123456' });
+      await login({ email: accountEmail, password: demoPassword });
       navigate('/chat', { replace: true });
     } catch (err) {
       setError(err.message);
@@ -103,37 +112,42 @@ export function LoginPage() {
             </Button>
           </form>
 
-          {IS_MOCK_MODE && (
-            <div className="pt-gutter-md border-t border-light-outline-variant flex flex-col gap-gutter-sm">
-              <span className="font-label text-label-sm text-light-outline">
-                Đăng nhập nhanh (Chế độ demo phân quyền):
-              </span>
-              <div className="flex flex-col gap-gutter-xs">
-                {demoAccounts.map((acc) => (
-                  <button
-                    key={acc.id}
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleDemoLogin(acc.email)}
-                    className="w-full text-left px-gutter-md py-gutter-sm rounded bg-light-surface-container-low border border-light-outline-variant hover:border-light-primary flex items-center justify-between gap-gutter-sm transition-colors duration-state-change"
-                  >
-                    <div className="flex flex-col">
-                      <span className="font-label text-label-md text-light-on-surface">
-                        {acc.fullName} — {acc.roleLabel}
-                      </span>
-                      <span className="font-mono text-mono-sm text-light-outline">{acc.email}</span>
-                    </div>
-                    <span
-                      className="material-symbols-outlined text-[18px] text-light-primary"
-                      aria-hidden="true"
-                    >
-                      arrow_forward
+          <div className="pt-gutter-md border-t border-light-outline-variant flex flex-col gap-gutter-sm">
+            <span className="font-label text-label-sm text-light-outline">
+              {IS_MOCK_MODE
+                ? 'Đăng nhập nhanh (Chế độ demo phân quyền):'
+                : 'Tài khoản mẫu đồ án (bấm để đăng nhập kiểm thử):'}
+            </span>
+            <div className="flex flex-col gap-gutter-xs">
+              {demoAccounts.map((acc) => (
+                <button
+                  key={acc.id}
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleDemoLogin(acc.email)}
+                  className="w-full text-left px-gutter-md py-gutter-sm rounded bg-light-surface-container-low border border-light-outline-variant hover:border-light-primary flex items-center justify-between gap-gutter-sm transition-colors duration-state-change"
+                >
+                  <div className="flex flex-col">
+                    <span className="font-label text-label-md text-light-on-surface">
+                      {acc.fullName} — {acc.roleLabel}
                     </span>
-                  </button>
-                ))}
-              </div>
+                    <span className="font-mono text-mono-sm text-light-outline">
+                      {acc.email}
+                      {!IS_MOCK_MODE && DEMO_PASSWORDS[acc.email]
+                        ? ` · ${DEMO_PASSWORDS[acc.email]}`
+                        : ''}
+                    </span>
+                  </div>
+                  <span
+                    className="material-symbols-outlined text-[18px] text-light-primary"
+                    aria-hidden="true"
+                  >
+                    arrow_forward
+                  </span>
+                </button>
+              ))}
             </div>
-          )}
+          </div>
         </section>
       </div>
     </div>

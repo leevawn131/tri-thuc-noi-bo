@@ -8,10 +8,19 @@ import DocumentsPage from '../pages/documents/DocumentsPage.jsx';
 import DocumentDetailPage from '../pages/documents/DocumentDetailPage.jsx';
 import SettingsPage from '../pages/dashboard/SettingsPage.jsx';
 import UsersPage from '../pages/users/UsersPage.jsx';
-import { EmptyState } from '../components/StateFeedback.jsx';
+import { EmptyState, LoadingState } from '../components/StateFeedback.jsx';
 
 function RequireAuth({ children }) {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, authLoading } = useAuth();
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-light-surface flex items-center justify-center px-gutter-lg">
+        <div className="w-full max-w-md">
+          <LoadingState message="Đang khôi phục phiên đăng nhập..." />
+        </div>
+      </div>
+    );
+  }
   if (!isAuthenticated) {
     return <Navigate to="/login" replace />;
   }

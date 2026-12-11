@@ -5,7 +5,8 @@ import { useKnowledge } from '../../contexts/KnowledgeContext.jsx';
 import { QUICK_SUGGESTIONS } from '../../services/mockData.js';
 import Button from '../../components/Button.jsx';
 import StatusBadge from '../../components/StatusBadge.jsx';
-import { StatusBanner } from '../../components/StateFeedback.jsx';
+import { LoadingState, StatusBanner } from '../../components/StateFeedback.jsx';
+import { IS_MOCK_MODE } from '../../services/apiClient.js';
 import SourceExcerptModal from './SourceExcerptModal.jsx';
 import ConversationHistoryDrawer from './ConversationHistoryDrawer.jsx';
 
@@ -19,6 +20,8 @@ export function ChatPage() {
     askQuestion,
     rateMessage,
     deleteConversation,
+    loadingStates,
+    errorStates,
   } = useKnowledge();
 
   const location = useLocation();
@@ -32,20 +35,17 @@ export function ChatPage() {
   const inputRef = useRef(null);
   const bottomAnchorRef = useRef(null);
 
-  // Lọc hội thoại thuộc về người dùng hiện tại (hoặc hiển thị demo cho Admin)
+  // Lọc hội thoại thuộc về người dùng hiện tại (trong Real API, Backend đã cô lập theo JWT)
   const visibleConversations = useMemo(() => {
     if (!user) return [];
-    if (user.role === 'ADMIN') return conversations;
+    if (!IS_MOCK_MODE || user.role === 'ADMIN') return conversations;
     const own = conversations.filter((c) => c.userId === user.id || c.id === activeConversationId);
     return own.length > 0 ? own : conversations.slice(0, 1);
   }, [conversations, user, activeConversationId]);
 
   const activeConversation = useMemo(() => {
-    return (
-      visibleConversations.find((c) => c.id === activeConversationId) ||
-      visibleConversations[0] ||
-      null
-    );
+    if (!activeConversationId) return null;
+    return visibleConversations.find((c) => c.id === activeConversationId) || null;
   }, [visibleConversations, activeConversationId]);
 
   useEffect(() => {
@@ -83,11 +83,15 @@ export function ChatPage() {
     inputRef.current?.focus();
   }
 
-  function handleNewChat() {
-    startNewConversation(user?.id);
-    setQuestion('');
+  async function handleNewChat() {
     setErrorMsg('');
-    inputRef.current?.focus();
+    try {
+      await startNewConversation(user?.id);
+      setQuestion('');
+      inputRef.current?.focus();
+    } catch (err) {
+      setErrorMsg(err.message || 'Không thể tạo cuộc hỏi mới.');
+    }
   }
 
   async function handleCopyAnswer(msg) {
@@ -162,13 +166,19 @@ export function ChatPage() {
           </div>
         </section>
 
-        {errorMsg && (
-          <StatusBanner tone="error" message={errorMsg} onClose={() => setErrorMsg('')} />
+        {(errorMsg || errorStates.conversations) && (
+          <StatusBanner
+            tone="error"
+            message={errorMsg || errorStates.conversations}
+            onClose={() => setErrorMsg('')}
+          />
         )}
 
         {/* Conversation Thread */}
         <section aria-label="Nội dung hỏi đáp" className="flex flex-col gap-gutter-lg">
-          {messages.length === 0 ? (
+          {loadingStates.conversations && conversations.length === 0 ? (
+            <LoadingState message="Đang tải lịch sử hội thoại..." />
+          ) : messages.length === 0 ? (
             <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-gutter-xl flex flex-col gap-gutter-md">
               <div className="flex items-center gap-gutter-sm">
                 <div className="w-10 h-10 rounded-full bg-light-surface-container text-light-primary flex items-center justify-center">
