@@ -14,7 +14,7 @@ function RequireAuth({ children }) {
   const { isAuthenticated, authLoading } = useAuth();
   if (authLoading) {
     return (
-      <div className="min-h-screen bg-light-surface flex items-center justify-center px-gutter-lg">
+      <div className="min-h-[100dvh] bg-[#F7F8FC] dark:bg-[#0B0F19] app-ambient-canvas flex items-center justify-center px-6">
         <div className="w-full max-w-md">
           <LoadingState message="Đang khôi phục phiên đăng nhập..." />
         </div>
@@ -31,7 +31,7 @@ function RequirePermission({ allowed, children }) {
   const navigate = useNavigate();
   if (!allowed) {
     return (
-      <main className="flex-1 max-w-4xl w-full mx-auto px-gutter-lg py-gutter-xl">
+      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <EmptyState
           icon="lock"
           title="Bạn chưa có quyền truy cập mục này"

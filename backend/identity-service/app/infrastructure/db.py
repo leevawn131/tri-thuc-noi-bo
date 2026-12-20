@@ -8,11 +8,11 @@ from app.core.security import build_initials, hash_password
 _pool: ConnectionPool | None = None
 
 SEED_DEMO_USERS = [
-    ("minh.anh@knowdesk.vn", "Admin@123", "Minh Anh", "Trưởng nhóm CSKH", "ADMIN", "CSKH", "ACTIVE"),
-    ("lan.phuong@knowdesk.vn", "Manager@123", "Lan Phương", "Quản lý tri thức", "KNOWLEDGE_MANAGER", "CSKH", "ACTIVE"),
-    ("hoang.nam@knowdesk.vn", "Employee@123", "Hoàng Nam", "Nhân viên CSKH", "EMPLOYEE", "CSKH", "ACTIVE"),
-    ("thu.ha@knowdesk.vn", "Employee@123", "Thu Hà", "Chuyên viên tư vấn", "EMPLOYEE", "Bán hàng", "ACTIVE"),
-    ("quoc.bao@knowdesk.vn", "Employee@123", "Quốc Bảo", "Nhân viên kho vận", "EMPLOYEE", "Vận hành", "INACTIVE"),
+    ("minh.anh@knowdesk.vn", "Admin@123", "Minh Anh", "Quản trị hệ thống ĐH Vinh", "ADMIN", "Ban Giám hiệu", "ACTIVE"),
+    ("lan.phuong@knowdesk.vn", "Manager@123", "Lan Phương", "Chuyên viên quản lý tri thức", "KNOWLEDGE_MANAGER", "Phòng Đào tạo", "ACTIVE"),
+    ("hoang.nam@knowdesk.vn", "Employee@123", "Hoàng Nam", "Chuyên viên đào tạo", "EMPLOYEE", "Phòng Đào tạo", "ACTIVE"),
+    ("thu.ha@knowdesk.vn", "Employee@123", "Thu Hà", "Chuyên viên công tác HSSV", "EMPLOYEE", "Phòng CT HSSV", "ACTIVE"),
+    ("quoc.bao@knowdesk.vn", "Employee@123", "Quốc Bảo", "Chuyên viên tài chính", "EMPLOYEE", "Phòng KH-TC", "INACTIVE"),
 ]
 
 

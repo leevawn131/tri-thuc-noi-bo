@@ -1,10 +1,13 @@
 import asyncio
 import logging
+from pathlib import Path
+from typing import Any
 import httpx
 
 from app.core.config import get_settings
 from app.services.chunker import build_chunks_from_sections
 from app.services.extractor import extract_document_sections
+from app.services.metadata_extractor import extract_document_metadata_with_ai
 
 logger = logging.getLogger("processing-service")
 
@@ -33,6 +36,95 @@ async def _request_with_retry(
     raise last_exc
 
 
+async def _fetch_rag_processing_config(
+    client: httpx.AsyncClient,
+    settings: Any,
+    headers: dict[str, str],
+) -> tuple[int, int, int | None]:
+    default_max = settings.chunk_max_chars
+    default_overlap = settings.chunk_overlap_chars
+    try:
+        resp = await client.get(
+            f"{settings.identity_service_url.rstrip('/')}/internal/settings",
+            headers=headers,
+            timeout=5.0,
+        )
+        if resp.status_code != 200:
+            return default_max, default_overlap, None
+        rag_cfg = resp.json().get("ragConfig") or {}
+        chunk_max = max(200, min(3000, int(rag_cfg.get("chunkMaxChars", default_max))))
+        overlap_cap = min(1000, chunk_max - 50)
+        chunk_overlap = max(0, min(overlap_cap, int(rag_cfg.get("chunkOverlapChars", default_overlap))))
+        ocr_dpi: int | None = None
+        if rag_cfg.get("ocrPdfDpi") is not None:
+            ocr_dpi = max(100, min(400, int(rag_cfg["ocrPdfDpi"])))
+        return chunk_max, chunk_overlap, ocr_dpi
+    except Exception:
+        return default_max, default_overlap, None
+
+
+def _should_replace_title(current_title: str, original_filename: str, extracted_title: str | None) -> bool:
+    candidate = (extracted_title or "").strip()
+    if not candidate:
+        return False
+    cur = (current_title or "").strip().lower()
+    orig = (original_filename or "").strip().lower()
+    stem = Path(original_filename or "").stem.strip().lower()
+    stem_spaced = stem.replace("_", " ").strip()
+    return cur in {"", orig, stem, stem_spaced}
+
+
+def _build_metadata_section(title: str, doc_type: str, meta: dict[str, Any]) -> dict[str, Any] | None:
+    has_rich_meta = any(
+        meta.get(k)
+        for k in (
+            "document_code",
+            "summary",
+            "issuing_body",
+            "issued_date",
+            "effective_from",
+            "effective_to",
+            "validity_note",
+            "signer",
+            "recipients",
+        )
+    )
+    if not has_rich_meta:
+        return None
+
+    lines = [f"Tiêu đề: {title}", f"Loại văn bản: {doc_type}"]
+    if meta.get("document_code"):
+        lines.append(f"Mã văn bản: {meta['document_code']}")
+    if meta.get("issuing_body"):
+        lines.append(f"Đơn vị ban hành: {meta['issuing_body']}")
+    if meta.get("issued_date"):
+        lines.append(f"Ngày ban hành: {meta['issued_date']}")
+    if meta.get("effective_from") or meta.get("effective_to") or meta.get("validity_note"):
+        period_parts = []
+        if meta.get("effective_from") and meta.get("effective_to"):
+            period_parts.append(f"{meta['effective_from']} đến {meta['effective_to']}")
+        elif meta.get("effective_from"):
+            period_parts.append(f"Từ {meta['effective_from']}")
+        elif meta.get("effective_to"):
+            period_parts.append(f"Đến {meta['effective_to']}")
+        if meta.get("validity_note"):
+            period_parts.append(str(meta["validity_note"]))
+        lines.append(f"Thời hạn & hiệu lực: {' — '.join(period_parts)}")
+    if meta.get("signer"):
+        lines.append(f"Người ký: {meta['signer']}")
+    if meta.get("recipients"):
+        lines.append(f"Nơi nhận / Đối tượng áp dụng: {meta['recipients']}")
+    if meta.get("summary"):
+        lines.append(f"Tóm tắt: {meta['summary']}")
+
+    return {
+        "id": None,
+        "location": "Thông tin văn bản",
+        "heading": f"Hồ sơ & tóm tắt — {title}",
+        "content": "\n".join(lines),
+    }
+
+
 async def process_document_event(document_id: str, mode: str = "full") -> None:
     settings = get_settings()
     headers = {"X-Internal-Token": settings.internal_service_token}
@@ -49,6 +141,9 @@ async def process_document_event(document_id: str, mode: str = "full") -> None:
             headers=headers,
         )
         doc = doc_resp.json()
+        chunk_max_chars, chunk_overlap_chars, ocr_pdf_dpi = await _fetch_rag_processing_config(
+            client, settings, headers
+        )
 
         # Mark PROCESSING immediately
         await _request_with_retry(
@@ -70,6 +165,9 @@ async def process_document_event(document_id: str, mode: str = "full") -> None:
 
         ocr_used = False
         source_label: str | None = None
+        extracted_meta: dict[str, Any] | None = None
+        resolved_title = doc["title"]
+        resolved_type = doc.get("document_type") or doc.get("category") or "Khác"
 
         try:
             if mode == "reindex_sections":
@@ -83,6 +181,17 @@ async def process_document_event(document_id: str, mode: str = "full") -> None:
                         "message": f"Sử dụng {len(sections)} mục nội dung đã chỉnh sửa.",
                     }
                 )
+                meta_source = {
+                    "document_code": doc.get("document_code"),
+                    "summary": doc.get("summary"),
+                    "issuing_body": doc.get("issuing_body"),
+                    "issued_date": doc.get("issued_date"),
+                    "effective_from": doc.get("effective_from"),
+                    "effective_to": doc.get("effective_to"),
+                    "validity_note": doc.get("validity_note"),
+                    "signer": doc.get("signer"),
+                    "recipients": doc.get("recipients"),
+                }
             else:
                 # 2. Download original file from document-service (MinIO)
                 dl_resp = await _request_with_retry(
@@ -100,12 +209,13 @@ async def process_document_event(document_id: str, mode: str = "full") -> None:
                     }
                 )
 
-                # 3. Extract text (+ automatic per-page OCR detection)
+                # 3. Extract text (+ automatic per-page OCR & stamped header OCR)
                 extraction = await extract_document_sections(
                     file_bytes,
                     doc["original_filename"],
                     doc["mime_type"],
                     bool(doc.get("needs_ocr")),
+                    pdf_dpi=ocr_pdf_dpi,
                 )
                 sections = extraction.sections
                 ocr_used = extraction.ocr_used
@@ -127,11 +237,42 @@ async def process_document_event(document_id: str, mode: str = "full") -> None:
                     }
                 )
 
-            # 4. Semantic chunking
+                # 3b. Extract metadata, auto-classify type & generate summary via Ollama + rules
+                full_text = "\n\n".join(
+                    f"{sec.get('heading', '')}\n{sec.get('content', '')}" for sec in sections
+                )
+                extracted_meta, used_llm = await extract_document_metadata_with_ai(
+                    full_text,
+                    sections,
+                    doc["original_filename"],
+                    header_ocr_text=extraction.header_ocr_text,
+                    ollama_base_url=settings.ollama_base_url,
+                    ollama_model=settings.ollama_llm_model,
+                    timeout_seconds=min(60.0, float(settings.ollama_timeout_seconds)),
+                )
+                if _should_replace_title(
+                    doc["title"], doc["original_filename"], extracted_meta.get("title")
+                ):
+                    resolved_title = extracted_meta["title"]
+                resolved_type = extracted_meta.get("document_type") or "Khác"
+                meta_source = extracted_meta
+                code_note = f", mã {extracted_meta['document_code']}" if extracted_meta.get("document_code") else ""
+                method_note = f"AI ({settings.ollama_llm_model})" if used_llm else "quy tắc tiếng Việt"
+                logs.append(
+                    {
+                        "stage": "METADATA",
+                        "status": "COMPLETED",
+                        "message": f"Đã tự động phân loại “{resolved_type}”{code_note} và tạo tóm tắt bằng {method_note}.",
+                    }
+                )
+
+            # 4. Semantic chunking (include metadata & summary section for Qdrant recall)
+            meta_section = _build_metadata_section(resolved_title, resolved_type, meta_source)
+            chunk_sections = [meta_section, *sections] if meta_section else sections
             chunks = build_chunks_from_sections(
-                sections,
-                max_chars=settings.chunk_max_chars,
-                overlap_chars=settings.chunk_overlap_chars,
+                chunk_sections,
+                max_chars=chunk_max_chars,
+                overlap_chars=chunk_overlap_chars,
             )
             if not chunks:
                 raise ValueError("Không tạo được đoạn văn bản (chunks) hợp lệ để lập chỉ mục.")
@@ -139,7 +280,10 @@ async def process_document_event(document_id: str, mode: str = "full") -> None:
                 {
                     "stage": "CHUNKING",
                     "status": "COMPLETED",
-                    "message": f"Đã chia thành {len(chunks)} đoạn ngữ nghĩa.",
+                    "message": (
+                        f"Đã chia thành {len(chunks)} đoạn ngữ nghĩa "
+                        f"(tối đa {chunk_max_chars} ký tự, gối đầu {chunk_overlap_chars} ký tự)."
+                    ),
                 }
             )
 
@@ -184,8 +328,8 @@ async def process_document_event(document_id: str, mode: str = "full") -> None:
                 headers=headers,
                 json={
                     "document_id": document_id,
-                    "title": doc["title"],
-                    "category": doc["category"],
+                    "title": resolved_title,
+                    "category": resolved_type,
                     "access_scope": doc["access_scope"],
                     "chunks": index_chunks,
                 },
@@ -198,7 +342,7 @@ async def process_document_event(document_id: str, mode: str = "full") -> None:
                 }
             )
 
-            # 7. Persist INDEXED status & extracted sections
+            # 7. Persist INDEXED status, extracted metadata & sections
             payload: dict = {
                 "status": "INDEXED",
                 "error_message": None,
@@ -208,6 +352,23 @@ async def process_document_event(document_id: str, mode: str = "full") -> None:
                 payload["ocr_used"] = ocr_used
                 payload["source"] = source_label
                 payload["sections"] = sections
+                if extracted_meta is not None:
+                    payload.update(
+                        {
+                            "title": resolved_title,
+                            "document_type": resolved_type,
+                            "category": resolved_type,
+                            "document_code": extracted_meta.get("document_code"),
+                            "summary": extracted_meta.get("summary"),
+                            "issuing_body": extracted_meta.get("issuing_body"),
+                            "issued_date": extracted_meta.get("issued_date"),
+                            "effective_from": extracted_meta.get("effective_from"),
+                            "effective_to": extracted_meta.get("effective_to"),
+                            "validity_note": extracted_meta.get("validity_note"),
+                            "signer": extracted_meta.get("signer"),
+                            "recipients": extracted_meta.get("recipients"),
+                        }
+                    )
 
             await _request_with_retry(
                 client,

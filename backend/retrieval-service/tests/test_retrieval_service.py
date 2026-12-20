@@ -54,10 +54,26 @@ class FakeQdrantClient:
 
 
 def test_allowed_scopes_rbac():
-    assert compute_allowed_scopes("ADMIN", "CSKH") == ["ALL", "CSKH", "ADMIN_ONLY"]
-    assert compute_allowed_scopes("KNOWLEDGE_MANAGER", "Bán hàng") == ["ALL", "CSKH"]
-    assert compute_allowed_scopes("EMPLOYEE", "CSKH") == ["ALL", "CSKH"]
-    assert compute_allowed_scopes("EMPLOYEE", "Bán hàng") == ["ALL"]
+    assert compute_allowed_scopes("ADMIN", "Ban Giám hiệu") == [
+        "ALL",
+        "PHONG_DAO_TAO",
+        "PHONG_CT_HSSV",
+        "PHONG_KH_TC",
+        "KHOA_VIEN",
+        "ADMIN_ONLY",
+    ]
+    assert compute_allowed_scopes("KNOWLEDGE_MANAGER", "Phòng Đào tạo") == [
+        "ALL",
+        "PHONG_DAO_TAO",
+        "PHONG_CT_HSSV",
+        "PHONG_KH_TC",
+        "KHOA_VIEN",
+    ]
+    assert compute_allowed_scopes("EMPLOYEE", "Phòng Đào tạo") == ["ALL", "PHONG_DAO_TAO"]
+    assert compute_allowed_scopes("EMPLOYEE", "Phòng CT HSSV") == ["ALL", "PHONG_CT_HSSV"]
+    assert compute_allowed_scopes("EMPLOYEE", "Phòng KH-TC") == ["ALL", "PHONG_KH_TC"]
+    assert compute_allowed_scopes("EMPLOYEE", "Khoa / Viện") == ["ALL", "KHOA_VIEN"]
+    assert compute_allowed_scopes("EMPLOYEE", "Phòng HC-TH") == ["ALL"]
 
 
 def test_deterministic_point_id_prevents_duplicates():
@@ -88,12 +104,12 @@ def test_index_and_rbac_search_filtering():
     )
 
     emp_res = repo.search(
-        SearchRequest(query_vector=[0.1, 0.2, 0.3], user_role="EMPLOYEE", user_department="Bán hàng")
+        SearchRequest(query_vector=[0.1, 0.2, 0.3], user_role="EMPLOYEE", user_department="Phòng Đào tạo")
     )
     assert emp_res.results == []
 
     admin_res = repo.search(
-        SearchRequest(query_vector=[0.1, 0.2, 0.3], user_role="ADMIN", user_department="CSKH")
+        SearchRequest(query_vector=[0.1, 0.2, 0.3], user_role="ADMIN", user_department="Ban Giám hiệu")
     )
     assert len(admin_res.results) == 1
     assert admin_res.results[0].doc_title == "KPI Admin"

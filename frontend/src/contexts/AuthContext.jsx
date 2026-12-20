@@ -6,7 +6,7 @@ import { getStoredToken, IS_MOCK_MODE, setStoredToken } from '../services/apiCli
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
-  // Trong chế độ demo, đăng nhập sẵn tài khoản Trưởng nhóm CSKH để xem ngay giao diện chính,
+  // Trong chế độ demo, đăng nhập sẵn tài khoản Quản trị hệ thống ĐH Vinh để xem ngay giao diện chính,
   // đồng thời vẫn cho phép đăng xuất để kiểm tra màn hình /login và đổi vai trò nhanh.
   const [user, setUser] = useState(() => (IS_MOCK_MODE ? DEMO_USERS[0] : null));
   const [authLoading, setAuthLoading] = useState(() => !IS_MOCK_MODE && Boolean(getStoredToken()));

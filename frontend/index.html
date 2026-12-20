@@ -2,17 +2,30 @@
 <html lang="vi">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>KnowDesk AI — Trợ lý tri thức nội bộ</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>KnowDesk AI — Trường Đại học Vinh</title>
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230037B0'/%3E%3Cpath d='M8 10.5C8 9.67 8.67 9 9.5 9h5c1.1 0 2 .9 2 2v12c-.6-.6-1.45-1-2.4-1H9.5c-.83 0-1.5-.67-1.5-1.5v-10zm16 0c0-.83-.67-1.5-1.5-1.5h-5c-1.1 0-2 .9-2 2v12c.6-.6 1.45-1 2.4-1h4.6c.83 0 1.5-.67 1.5-1.5v-10z' fill='%23FFFFFF'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%232563EB'/%3E%3Cstop offset='100%25' stop-color='%234338CA'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='36' height='36' rx='10' fill='url(%23g)'/%3E%3Cpath d='M9 12c0-.9.7-1.6 1.6-1.6h4.8c1.3 0 2.6.9 2.6 2.2v12.8c-.7-.7-1.7-1.1-2.8-1.1h-4.6c-.9 0-1.6-.7-1.6-1.6V12zm18 0c0-.9-.7-1.6-1.6-1.6h-4.8c-1.3 0-2.6.9-2.6 2.2v12.8c.7-.7 1.7-1.1 2.8-1.1h4.6c.9 0 1.6-.7 1.6-1.6V12z' fill='%23FFFFFF'/%3E%3C/svg%3E"
     />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('knowdesk_theme');
+          if (saved === 'dark') {
+            document.documentElement.classList.add('dark');
+            document.documentElement.style.colorScheme = 'dark';
+          } else {
+            document.documentElement.style.colorScheme = 'light';
+          }
+        } catch (e) {}
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Lora:wght@600&family=Be+Vietnam+Pro:wght@400;500;600&family=JetBrains+Mono:wght@500&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
     <link
@@ -20,7 +33,7 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-light-surface text-light-on-surface font-body antialiased">
+  <body class="bg-[#F7F8FC] text-slate-900 dark:bg-[#0B0F19] dark:text-slate-100 font-body antialiased selection:bg-blue-600/20 selection:text-blue-700 dark:selection:text-blue-300">
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

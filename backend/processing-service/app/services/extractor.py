@@ -6,7 +6,8 @@ import re
 from docx import Document as DocxDocument
 import httpx
 from openpyxl import load_workbook
-from pypdf import PdfReader
+from pypdf import PageObject, PdfReader
+from pypdf.generic import NameObject
 
 from app.core.config import get_settings
 from app.services.chunker import clean_text
@@ -22,6 +23,162 @@ class ExtractionResult:
     ocr_pages: list[int] = field(default_factory=list)
     total_pages: int = 1
     summary: str = ""
+    header_ocr_text: str = ""
+
+
+def _header_has_missing_code(page1_text: str) -> bool:
+    head = (page1_text or "")[:900]
+    return bool(head and re.search(r"S[ốôo]\s*:\s*/", head, flags=re.IGNORECASE))
+
+
+def _header_has_blank_date(page1_text: str) -> bool:
+    head = (page1_text or "")[:900]
+    return bool(head and re.search(r"ng[àa]y\s+th[áa]ng\s+n[ăa]m", head, flags=re.IGNORECASE))
+
+
+def _header_has_missing_stamped_fields(page1_text: str) -> bool:
+    return _header_has_missing_code(page1_text) or _header_has_blank_date(page1_text)
+
+
+def _extract_form_xobject_text(form_xobj, page_w: float, page_h: float) -> str:
+    try:
+        stream = form_xobj
+        if not hasattr(stream, "get_data") and hasattr(stream, "values"):
+            for candidate in stream.values():
+                cand_obj = candidate.get_object() if hasattr(candidate, "get_object") else candidate
+                if hasattr(cand_obj, "get_data"):
+                    stream = cand_obj
+                    break
+        if not hasattr(stream, "get_data"):
+            return ""
+        temp = PageObject.create_blank_page(width=page_w, height=page_h)
+        temp[NameObject("/Contents")] = stream
+        if "/Resources" in stream:
+            temp[NameObject("/Resources")] = stream["/Resources"]
+        return clean_text(temp.extract_text() or "")
+    except Exception:
+        return ""
+
+
+def _extract_pdf_header_annotations(file_bytes: bytes, page1_text: str) -> str:
+    try:
+        reader = PdfReader(BytesIO(file_bytes))
+        if not reader.pages:
+            return ""
+        page = reader.pages[0]
+        annots = page.get("/Annots") or []
+        if not annots:
+            return ""
+
+        mediabox = page.mediabox
+        x_min = float(mediabox.left)
+        y_min = float(mediabox.bottom)
+        page_w = max(1.0, float(mediabox.right) - x_min)
+        page_h = max(1.0, float(mediabox.top) - y_min)
+
+        left_items: list[tuple[float, float, str]] = []
+        right_items: list[tuple[float, float, str]] = []
+        for raw_annot in annots:
+            obj = raw_annot.get_object() if hasattr(raw_annot, "get_object") else raw_annot
+            if not hasattr(obj, "get"):
+                continue
+            rect = obj.get("/Rect")
+            if not rect or len(rect) < 4:
+                continue
+            rx0, ry0, rx1, ry1 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+            y_top_rel = (max(ry0, ry1) - y_min) / page_h
+            if y_top_rel < 0.65:
+                continue
+
+            text = ""
+            ap = obj.get("/AP")
+            if ap is not None:
+                ap_obj = ap.get_object() if hasattr(ap, "get_object") else ap
+                if hasattr(ap_obj, "get") and "/N" in ap_obj:
+                    n_ref = ap_obj["/N"]
+                    n_obj = n_ref.get_object() if hasattr(n_ref, "get_object") else n_ref
+                    text = _extract_form_xobject_text(n_obj, page_w, page_h)
+            if not text:
+                for key in ("/Contents", "/V"):
+                    val = obj.get(key)
+                    val_obj = val.get_object() if hasattr(val, "get_object") else val
+                    if isinstance(val_obj, str):
+                        candidate = clean_text(val_obj)
+                        if candidate:
+                            text = candidate
+                            break
+            if not text or len(text) > 120:
+                continue
+
+            x_center = (rx0 + rx1) / 2.0
+            y_center = (ry0 + ry1) / 2.0
+            x_center_rel = (x_center - x_min) / page_w
+            sort_key = (-round(y_center / 15.0), x_center, text)
+            if x_center_rel < 0.50:
+                left_items.append(sort_key)
+            else:
+                right_items.append(sort_key)
+
+        if not left_items and not right_items:
+            return ""
+
+        left_items.sort()
+        right_items.sort()
+        left_tokens = [t for _, _, t in left_items]
+        right_tokens = [t for _, _, t in right_items]
+
+        head = (page1_text or "")[:1000]
+        lines_out: list[str] = []
+
+        left_joined = " ".join(left_tokens).strip()
+        m_full_code = re.search(
+            r"([0-9]{1,5}(?:[A-Za-z0-9._-]*)?\s*/\s*[A-ZĐÂĂÊÔƠƯ][A-ZĐÂĂÊÔƠƯ0-9._-]*(?:\s*-\s*[A-ZĐÂĂÊÔƠƯ0-9._-]+)*)",
+            left_joined,
+        )
+        if m_full_code:
+            lines_out.append(f"Số: {re.sub(r'\s+', '', m_full_code.group(1))}")
+        else:
+            m_suffix = re.search(
+                r"S[ốôo]\s*:\s*/([A-ZĐÂĂÊÔƠƯ0-9._-]+(?:\s*-\s*[A-ZĐÂĂÊÔƠƯ0-9._-]+)*)",
+                head,
+                flags=re.IGNORECASE,
+            )
+            if m_suffix and left_tokens:
+                suffix_clean = re.sub(r"\s+", "", m_suffix.group(1))
+                for tok in left_tokens:
+                    m_num = re.fullmatch(r"(?:S[ốôo]\s*[:.]?\s*)?([0-9]{1,5}(?:[A-Za-z0-9._-]*)?)", tok.strip())
+                    if m_num:
+                        lines_out.append(f"Số: {m_num.group(1)}/{suffix_clean}")
+                        break
+
+        right_joined = " ".join(right_tokens).strip()
+        if right_joined and (
+            re.search(r"ng[àa]y\s+\d{1,2}\s+th[áa]ng\s+\d{1,2}\s+n[ăa]m\s+\d{4}", right_joined, flags=re.IGNORECASE)
+            or re.search(r"\d{1,2}[/-]\d{1,2}[/-]\d{4}", right_joined)
+        ):
+            lines_out.append(right_joined)
+        elif right_tokens:
+            right_nums = [int(t) for t in right_tokens if t.strip().isdigit()]
+            m_year = re.search(r"ng[àa]y\s+th[áa]ng\s+n[ăa]m\s*(\d{4})", head, flags=re.IGNORECASE)
+            m_dm = re.search(r"ng[àa]y\s+th[áa]ng\s+(\d{1,2})\s*n[ăa]m\s*(\d{4})", head, flags=re.IGNORECASE)
+            if m_year and len(right_nums) >= 2 and 1 <= right_nums[0] <= 31 and 1 <= right_nums[1] <= 12:
+                lines_out.append(f"ngày {right_nums[0]:02d} tháng {right_nums[1]:02d} năm {int(m_year.group(1))}")
+            elif m_dm and len(right_nums) >= 1 and 1 <= right_nums[0] <= 31:
+                lines_out.append(
+                    f"ngày {right_nums[0]:02d} tháng {int(m_dm.group(1)):02d} năm {int(m_dm.group(2))}"
+                )
+            elif (
+                re.search(r"ng[àa]y\s+th[áa]ng\s+n[ăa]m(?!\s*\d{4})", head, flags=re.IGNORECASE)
+                and len(right_nums) >= 3
+                and 1 <= right_nums[0] <= 31
+                and 1 <= right_nums[1] <= 12
+                and 1900 <= right_nums[2] <= 2100
+            ):
+                lines_out.append(f"ngày {right_nums[0]:02d} tháng {right_nums[1]:02d} năm {right_nums[2]}")
+
+        return "\n".join(lines_out)
+    except Exception:
+        return ""
 
 
 def _looks_garbled_text(text: str) -> bool:
@@ -77,19 +234,68 @@ async def _call_ocr_service(
     filename: str,
     mime_type: str,
     page_numbers: list[int] | None = None,
+    pdf_dpi: int | None = None,
+    region: str | None = None,
 ) -> list[dict]:
     settings = get_settings()
-    data = {"pages": ",".join(str(p) for p in page_numbers)} if page_numbers else None
+    form_data: dict[str, str] = {}
+    if page_numbers:
+        form_data["pages"] = ",".join(str(p) for p in page_numbers)
+    if pdf_dpi is not None:
+        form_data["dpi"] = str(int(pdf_dpi))
+    if region is not None:
+        form_data["region"] = region
     async with httpx.AsyncClient(timeout=180.0) as client:
         resp = await client.post(
             f"{settings.ocr_service_url.rstrip('/')}/internal/ocr/extract",
             headers={"X-Internal-Token": settings.internal_service_token},
             files={"file": (filename, file_bytes, mime_type or "application/octet-stream")},
-            data=data,
+            data=form_data or None,
         )
         resp.raise_for_status()
         payload = resp.json()
         return payload.get("pages") or []
+
+
+async def _extract_stamped_header_text(
+    file_bytes: bytes,
+    filename: str,
+    page1_text: str,
+    ocr_extra: dict,
+) -> str:
+    annot_text = await asyncio.to_thread(_extract_pdf_header_annotations, file_bytes, page1_text)
+    missing_code = _header_has_missing_code(page1_text)
+    missing_date = _header_has_blank_date(page1_text)
+
+    code_resolved = (not missing_code) or bool(
+        re.search(r"S[ốôo]\s*:\s*[0-9]{1,5}[A-Za-z0-9._-]*/[A-ZĐÂĂÊÔƠƯ0-9._-]+", annot_text, flags=re.IGNORECASE)
+    )
+    date_resolved = (not missing_date) or bool(
+        re.search(
+            r"(?:ng[àa]y\s+\d{1,2}\s+th[áa]ng\s+\d{1,2}\s+n[ăa]m\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
+            annot_text,
+            flags=re.IGNORECASE,
+        )
+    )
+    if code_resolved and date_resolved:
+        return annot_text.strip()
+
+    ocr_hdr_text = ""
+    try:
+        hdr_pages = await _call_ocr_service(
+            file_bytes,
+            filename,
+            "application/pdf",
+            page_numbers=[1],
+            region="header",
+            **ocr_extra,
+        )
+        ocr_hdr_text = ((hdr_pages[0].get("text", "") if hdr_pages else "") or "").strip()
+    except Exception:
+        ocr_hdr_text = ""
+
+    parts = [part for part in (annot_text.strip(), ocr_hdr_text) if part]
+    return "\n".join(parts)
 
 
 def _split_heading_and_body(page_text: str, page_num: int) -> list[dict]:
@@ -245,16 +451,21 @@ async def extract_document_sections(
     filename: str,
     mime_type: str,
     needs_ocr: bool,
+    pdf_dpi: int | None = None,
 ) -> ExtractionResult:
     ext = Path(filename or "").suffix.lower()
+    ocr_extra = {"pdf_dpi": pdf_dpi} if pdf_dpi is not None else {}
 
     if ext in IMAGE_EXTENSIONS:
-        ocr_pages = await _call_ocr_service(file_bytes, filename, mime_type)
+        ocr_pages = await _call_ocr_service(file_bytes, filename, mime_type, **ocr_extra)
         sections: list[dict] = []
         page_nums: list[int] = []
+        header_ocr_chunks: list[str] = []
         for p in ocr_pages:
             page_num = int(p.get("page_number", 1))
             page_nums.append(page_num)
+            if page_num == 1:
+                header_ocr_chunks.append(p.get("text", ""))
             sections.extend(_split_heading_and_body(p.get("text", ""), page_num))
         return ExtractionResult(
             sections=sections,
@@ -262,6 +473,7 @@ async def extract_document_sections(
             ocr_pages=page_nums or [1],
             total_pages=len(ocr_pages) or 1,
             summary=f"Tệp hình ảnh: tự động nhận dạng OCR và trích xuất {len(sections)} mục nội dung.",
+            header_ocr_text="\n".join(header_ocr_chunks).strip(),
         )
 
     if ext == ".txt":
@@ -310,16 +522,22 @@ async def extract_document_sections(
                 filename,
                 "application/pdf",
                 page_numbers=all_pages,
+                **ocr_extra,
             )
             sections = []
+            header_ocr_text = ""
             for p in ocr_pages_data:
-                sections.extend(_split_heading_and_body(p.get("text", ""), int(p.get("page_number", 1))))
+                p_num = int(p.get("page_number", 1))
+                if p_num == 1 and not header_ocr_text:
+                    header_ocr_text = p.get("text", "") or ""
+                sections.extend(_split_heading_and_body(p.get("text", ""), p_num))
             return ExtractionResult(
                 sections=sections,
                 ocr_used=True,
                 ocr_pages=all_pages,
                 total_pages=total_pages,
                 summary=f"Đã ép chạy OCR toàn bộ {total_pages}/{total_pages} trang PDF ({len(sections)} mục nội dung).",
+                header_ocr_text=header_ocr_text.strip(),
             )
 
         pages_to_ocr = [idx for idx, text, has_img in inspected if _page_needs_ocr(text, has_img)]
@@ -329,6 +547,7 @@ async def extract_document_sections(
                 filename,
                 "application/pdf",
                 page_numbers=pages_to_ocr,
+                **ocr_extra,
             )
             ocr_text_by_page = {
                 int(p.get("page_number", 0)): p.get("text", "") for p in ocr_pages_data
@@ -338,6 +557,20 @@ async def extract_document_sections(
             for idx, pypdf_text, _ in inspected:
                 page_text = ocr_text_by_page.get(idx, "") if idx in ocr_set else pypdf_text
                 sections.extend(_split_heading_and_body(page_text, idx))
+
+            header_ocr_text = ocr_text_by_page.get(1, "")
+            if 1 not in ocr_set and _header_has_missing_stamped_fields(inspected[0][1]):
+                header_ocr_text = await _extract_stamped_header_text(
+                    file_bytes, filename, inspected[0][1], ocr_extra
+                )
+            elif 1 in ocr_set and _header_has_missing_stamped_fields(inspected[0][1]):
+                annot_text = await asyncio.to_thread(
+                    _extract_pdf_header_annotations, file_bytes, inspected[0][1]
+                )
+                if annot_text:
+                    header_ocr_text = "\n".join(
+                        part for part in (annot_text.strip(), header_ocr_text.strip()) if part
+                    )
 
             pages_label = ", ".join(str(p) for p in pages_to_ocr)
             if len(pages_to_ocr) == total_pages:
@@ -356,6 +589,13 @@ async def extract_document_sections(
                 ocr_pages=pages_to_ocr,
                 total_pages=total_pages,
                 summary=summary,
+                header_ocr_text=header_ocr_text.strip(),
+            )
+
+        header_ocr_text = ""
+        if _header_has_missing_stamped_fields(inspected[0][1]):
+            header_ocr_text = await _extract_stamped_header_text(
+                file_bytes, filename, inspected[0][1], ocr_extra
             )
 
         sections = []
@@ -367,6 +607,7 @@ async def extract_document_sections(
             ocr_pages=[],
             total_pages=total_pages,
             summary=f"Tự động kiểm tra {total_pages}/{total_pages} trang PDF có lớp văn bản chuẩn (không cần OCR).",
+            header_ocr_text=header_ocr_text.strip(),
         )
 
     raise ValueError(f"Định dạng tài liệu không được hỗ trợ xử lý: {ext or filename}")

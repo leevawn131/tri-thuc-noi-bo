@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Any
+import unicodedata
 import uuid
 from fastapi import HTTPException, UploadFile, status
 
@@ -16,8 +18,12 @@ from app.schemas.document import (
     ProcessingLogDTO,
     ProcessingResultUpdate,
     UpdateDocumentRequest,
+    VALID_ACCESS_SCOPES,
+    compute_validity,
     format_file_size,
+    format_iso_date,
     format_vn_date,
+    parse_iso_date,
 )
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".xlsx", ".png", ".jpg", ".jpeg"}
@@ -32,14 +38,49 @@ class AuthUser:
     department: str
 
 
+ALL_ADMIN_SCOPES: tuple[str, ...] = VALID_ACCESS_SCOPES
+MANAGER_SCOPES: tuple[str, ...] = (
+    "ALL",
+    "PHONG_DAO_TAO",
+    "PHONG_CT_HSSV",
+    "PHONG_KH_TC",
+    "KHOA_VIEN",
+)
+
+
+def _normalize_ascii_upper(value: str) -> str:
+    replaced = (value or "").replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFD", replaced)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", stripped).strip().upper()
+
+
+def department_to_scope(department: str) -> str | None:
+    norm = _normalize_ascii_upper(department)
+    if not norm:
+        return None
+    if "DAO TAO" in norm or norm == "PHONG_DAO_TAO":
+        return "PHONG_DAO_TAO"
+    if "HSSV" in norm or "CONG TAC" in norm or "SINH VIEN" in norm or norm == "PHONG_CT_HSSV":
+        return "PHONG_CT_HSSV"
+    if "KH-TC" in norm or "KH_TC" in norm or "TAI CHINH" in norm or "KE HOACH" in norm or norm == "PHONG_KH_TC":
+        return "PHONG_KH_TC"
+    if "KHOA" in norm or "VIEN" in norm or norm == "KHOA_VIEN":
+        return "KHOA_VIEN"
+    return None
+
+
 def compute_allowed_scopes(user: AuthUser) -> list[str]:
     role = user.role.upper()
-    dept = user.department.strip().upper()
     if role == "ADMIN":
-        return ["ALL", "CSKH", "ADMIN_ONLY"]
-    if role == "KNOWLEDGE_MANAGER" or dept == "CSKH":
-        return ["ALL", "CSKH"]
-    return ["ALL"]
+        return list(ALL_ADMIN_SCOPES)
+    if role == "KNOWLEDGE_MANAGER":
+        return list(MANAGER_SCOPES)
+    scopes = ["ALL"]
+    dept_scope = department_to_scope(user.department)
+    if dept_scope and dept_scope not in scopes:
+        scopes.append(dept_scope)
+    return scopes
 
 
 def can_manage_document(user: AuthUser, access_scope: str) -> bool:
@@ -50,16 +91,64 @@ def can_manage_document(user: AuthUser, access_scope: str) -> bool:
     return False
 
 
+def _clean_optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _parse_optional_date(value: Any, *, field_label: str, strict: bool = True):
+    try:
+        return parse_iso_date(value)
+    except ValueError:
+        if strict:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Định dạng ngày không hợp lệ cho “{field_label}”. Vui lòng dùng YYYY-MM-DD.",
+            )
+        return None
+
+
 def to_document_response(
     row: dict[str, Any],
     sections: list[dict[str, Any]] | None = None,
     logs: list[dict[str, Any]] | None = None,
 ) -> DocumentResponse:
+    doc_type = row.get("document_type") or row.get("category") or "Chưa phân loại"
+    v_status, v_label = compute_validity(
+        row.get("effective_from"),
+        row.get("effective_to"),
+        row.get("validity_note"),
+    )
+    resolved_sections = sections or []
+    section_count = (
+        int(row["section_count"])
+        if row.get("section_count") is not None
+        else len(resolved_sections)
+    )
+    content_preview = row.get("content_preview")
+    if content_preview is None and resolved_sections:
+        first_text = str(resolved_sections[0].get("content") or "").strip()
+        content_preview = first_text[:200] if first_text else None
+
     return DocumentResponse(
         id=row["id"],
         title=row["title"],
         originalFilename=row["original_filename"],
-        category=row["category"],
+        category=row.get("category") or doc_type,
+        documentCode=row.get("document_code"),
+        documentType=doc_type,
+        summary=row.get("summary"),
+        issuingBody=row.get("issuing_body"),
+        issuedDate=format_iso_date(row.get("issued_date")),
+        effectiveFrom=format_iso_date(row.get("effective_from")),
+        effectiveTo=format_iso_date(row.get("effective_to")),
+        validityNote=row.get("validity_note"),
+        validityStatus=v_status,
+        validityLabel=v_label,
+        signer=row.get("signer"),
+        recipients=row.get("recipients"),
         accessScope=row["access_scope"],
         status=row["status"],
         source=row["source"],
@@ -71,6 +160,8 @@ def to_document_response(
         errorMessage=row.get("error_message"),
         updatedAt=format_vn_date(row.get("updated_at")),
         createdAt=row["created_at"].isoformat() if row.get("created_at") else "",
+        sectionCount=section_count,
+        contentPreview=content_preview,
         sections=[
             DocumentSectionDTO(
                 id=s["id"],
@@ -105,6 +196,8 @@ class DocumentService:
         *,
         search: str | None = None,
         category: str | None = None,
+        document_type: str | None = None,
+        validity_status: str | None = None,
         doc_status: str | None = None,
     ) -> list[DocumentResponse]:
         allowed = compute_allowed_scopes(user)
@@ -112,9 +205,13 @@ class DocumentService:
             allowed_scopes=allowed,
             search=search,
             category=category,
+            document_type=document_type,
             status=doc_status,
         )
-        return [to_document_response(r) for r in rows]
+        items = [to_document_response(r) for r in rows]
+        if validity_status and validity_status != "ALL":
+            items = [item for item in items if item.validityStatus == validity_status]
+        return items
 
     def get_document_detail(self, doc_id: str, user: AuthUser) -> DocumentResponse:
         row = self.repo.get_document(doc_id)
@@ -139,7 +236,17 @@ class DocumentService:
         *,
         file: UploadFile,
         title: str,
-        category: str,
+        category: str = "",
+        document_type: str = "",
+        document_code: str = "",
+        summary: str = "",
+        issuing_body: str = "",
+        issued_date: str = "",
+        effective_from: str = "",
+        effective_to: str = "",
+        validity_note: str = "",
+        signer: str = "",
+        recipients: str = "",
         access_scope: str,
         needs_ocr: bool,
     ) -> DocumentResponse:
@@ -149,7 +256,7 @@ class DocumentService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Chỉ Quản trị viên hoặc Quản lý tri thức mới được phép tải tài liệu lên.",
             )
-        if access_scope not in {"ALL", "CSKH", "ADMIN_ONLY"}:
+        if access_scope not in set(VALID_ACCESS_SCOPES):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Phạm vi truy cập không hợp lệ.",
@@ -157,7 +264,7 @@ class DocumentService:
         if access_scope == "ADMIN_ONLY" and user.role != "ADMIN":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Chỉ Quản trị viên mới được phép tạo tài liệu phạm vi ADMIN_ONLY.",
+                detail="Chỉ Ban Giám hiệu / Quản trị viên mới được phép tạo tài liệu phạm vi ADMIN_ONLY.",
             )
 
         original_filename = Path(file.filename or "document.txt").name
@@ -185,6 +292,15 @@ class DocumentService:
         doc_id = str(uuid.uuid4())
         object_key = f"{doc_id}/source{ext}"
         clean_title = (title or "").strip() or original_filename
+        resolved_type = (document_type or "").strip() or (category or "").strip() or "Chưa phân loại"
+        parsed_issued = _parse_optional_date(issued_date, field_label="Ngày ban hành", strict=True)
+        parsed_eff_from = _parse_optional_date(effective_from, field_label="Hiệu lực từ ngày", strict=True)
+        parsed_eff_to = _parse_optional_date(effective_to, field_label="Hiệu lực đến ngày", strict=True)
+        if parsed_eff_from and parsed_eff_to and parsed_eff_from > parsed_eff_to:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Ngày bắt đầu hiệu lực phải nhỏ hơn hoặc bằng ngày hết hạn.",
+            )
         source_label = "Tải lên trực tiếp (OCR)" if (needs_ocr or ext in {".png", ".jpg", ".jpeg"}) else "Tải lên trực tiếp"
 
         minio_client.upload_bytes(
@@ -197,7 +313,17 @@ class DocumentService:
             doc_id=doc_id,
             title=clean_title,
             original_filename=original_filename,
-            category=(category or "").strip() or "Đổi trả & Hoàn tiền",
+            category=resolved_type,
+            document_type=resolved_type,
+            document_code=_clean_optional_text(document_code),
+            summary=_clean_optional_text(summary),
+            issuing_body=_clean_optional_text(issuing_body),
+            issued_date=parsed_issued,
+            effective_from=parsed_eff_from,
+            effective_to=parsed_eff_to,
+            validity_note=_clean_optional_text(validity_note),
+            signer=_clean_optional_text(signer),
+            recipients=_clean_optional_text(recipients),
             access_scope=access_scope,
             source=source_label,
             mime_type=file.content_type or "application/octet-stream",
@@ -244,19 +370,66 @@ class DocumentService:
         if payload.accessScope == "ADMIN_ONLY" and user.role != "ADMIN":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Chỉ Quản trị viên mới được đặt phạm vi ADMIN_ONLY.",
+                detail="Chỉ Ban Giám hiệu / Quản trị viên mới được đặt phạm vi ADMIN_ONLY.",
             )
+
+        fields_set = payload.model_fields_set
+        meta_kwargs: dict[str, Any] = {}
+
+        if payload.title is not None:
+            meta_kwargs["title"] = payload.title.strip()
+
+        resolved_type = _clean_optional_text(payload.documentType) or _clean_optional_text(payload.category)
+        if resolved_type is not None:
+            meta_kwargs["document_type"] = resolved_type
+            meta_kwargs["category"] = resolved_type
+
+        text_field_map = (
+            ("documentCode", "document_code"),
+            ("summary", "summary"),
+            ("issuingBody", "issuing_body"),
+            ("validityNote", "validity_note"),
+            ("signer", "signer"),
+            ("recipients", "recipients"),
+        )
+        for dto_key, db_col in text_field_map:
+            if dto_key in fields_set:
+                meta_kwargs[db_col] = _clean_optional_text(getattr(payload, dto_key))
+
+        if "issuedDate" in fields_set:
+            meta_kwargs["issued_date"] = _parse_optional_date(
+                payload.issuedDate, field_label="Ngày ban hành", strict=True
+            )
+
+        final_eff_from = (
+            _parse_optional_date(payload.effectiveFrom, field_label="Hiệu lực từ ngày", strict=True)
+            if "effectiveFrom" in fields_set
+            else parse_iso_date(existing.get("effective_from"))
+        )
+        final_eff_to = (
+            _parse_optional_date(payload.effectiveTo, field_label="Hiệu lực đến ngày", strict=True)
+            if "effectiveTo" in fields_set
+            else parse_iso_date(existing.get("effective_to"))
+        )
+        if final_eff_from and final_eff_to and final_eff_from > final_eff_to:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Ngày bắt đầu hiệu lực phải nhỏ hơn hoặc bằng ngày hết hạn.",
+            )
+        if "effectiveFrom" in fields_set:
+            meta_kwargs["effective_from"] = final_eff_from
+        if "effectiveTo" in fields_set:
+            meta_kwargs["effective_to"] = final_eff_to
 
         sections_data = (
             [sec.model_dump() for sec in payload.sections] if payload.sections is not None else None
         )
         updated = self.repo.update_document_and_sections(
             doc_id,
-            title=payload.title.strip() if payload.title else None,
-            category=payload.category.strip() if payload.category else None,
-            access_scope=payload.accessScope,
             sections=sections_data,
             new_status="PROCESSING",
+            **({"access_scope": payload.accessScope} if payload.accessScope is not None else {}),
+            **meta_kwargs,
         )
         assert updated is not None
 
@@ -330,11 +503,22 @@ class DocumentService:
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
         sections = self.repo.get_sections(doc_id)
+        doc_type = row.get("document_type") or row.get("category") or "Chưa phân loại"
         return InternalDocumentInfo(
             id=row["id"],
             title=row["title"],
             original_filename=row["original_filename"],
-            category=row["category"],
+            category=row.get("category") or doc_type,
+            document_code=row.get("document_code"),
+            document_type=doc_type,
+            summary=row.get("summary"),
+            issuing_body=row.get("issuing_body"),
+            issued_date=format_iso_date(row.get("issued_date")),
+            effective_from=format_iso_date(row.get("effective_from")),
+            effective_to=format_iso_date(row.get("effective_to")),
+            validity_note=row.get("validity_note"),
+            signer=row.get("signer"),
+            recipients=row.get("recipients"),
             access_scope=row["access_scope"],
             status=row["status"],
             mime_type=row["mime_type"],
@@ -360,14 +544,39 @@ class DocumentService:
         return data, row["original_filename"], row["mime_type"]
 
     def apply_processing_result(self, doc_id: str, payload: ProcessingResultUpdate) -> DocumentResponse:
+        fields_set = payload.model_fields_set
+        meta_kwargs: dict[str, Any] = {}
+
+        if "title" in fields_set and _clean_optional_text(payload.title):
+            meta_kwargs["title"] = _clean_optional_text(payload.title)
+
+        resolved_type = _clean_optional_text(payload.document_type) or _clean_optional_text(payload.category)
+        if ("document_type" in fields_set or "category" in fields_set) and resolved_type:
+            meta_kwargs["document_type"] = resolved_type
+            meta_kwargs["category"] = resolved_type
+
+        for key in ("document_code", "summary", "issuing_body", "validity_note", "signer", "recipients"):
+            if key in fields_set:
+                meta_kwargs[key] = _clean_optional_text(getattr(payload, key))
+
+        for date_key in ("issued_date", "effective_from", "effective_to"):
+            if date_key in fields_set:
+                meta_kwargs[date_key] = _parse_optional_date(
+                    getattr(payload, date_key), field_label=date_key, strict=False
+                )
+
+        if "ocr_used" in fields_set and payload.ocr_used is not None:
+            meta_kwargs["ocr_used"] = payload.ocr_used
+        if "source" in fields_set and payload.source is not None:
+            meta_kwargs["source"] = payload.source
+
         row = self.repo.apply_processing_result(
             doc_id,
             status=payload.status,
-            ocr_used=payload.ocr_used,
-            source=payload.source,
             error_message=payload.error_message,
             sections=[s.model_dump() for s in payload.sections] if payload.sections is not None else None,
             logs=[lg.model_dump() for lg in payload.logs],
+            **meta_kwargs,
         )
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")

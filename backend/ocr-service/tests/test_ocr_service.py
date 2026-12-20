@@ -6,6 +6,7 @@ from app.services.ocr_service import (
     _group_contiguous_pages,
     _parse_page_numbers,
     extract_text_with_ocr,
+    preprocess_header_image,
     preprocess_image,
 )
 
@@ -14,6 +15,17 @@ def test_preprocess_image_converts_to_grayscale():
     img = Image.new("RGB", (120, 40), color=(255, 255, 255))
     processed = preprocess_image(img)
     assert processed.mode == "L"
+
+
+def test_preprocess_header_image_darkens_blue_ink():
+    img = Image.new("RGB", (80, 40), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((10, 10, 30, 30), fill=(0, 102, 204))
+
+    processed = preprocess_header_image(img)
+    assert processed.mode == "L"
+    assert processed.getpixel((20, 20)) < 30
+    assert processed.getpixel((5, 5)) >= 240
 
 
 def test_unsupported_extension_raises():
@@ -71,3 +83,58 @@ def test_ocr_pdf_selective_pages(monkeypatch):
     assert [p.page_number for p in res.pages] == [2, 4]
     assert "Nội dung trang được chọn 1" in res.pages[0].text
     assert "Nội dung trang được chọn 2" in res.pages[1].text
+
+
+def test_ocr_pdf_uses_custom_pdf_dpi(monkeypatch):
+    seen_dpis: list[int] = []
+
+    def fake_convert(_pdf_bytes, dpi=200, first_page=None, last_page=None):
+        seen_dpis.append(dpi)
+        return [Image.new("RGB", (100, 40), color=(255, 255, 255))]
+
+    monkeypatch.setattr("app.services.ocr_service.convert_from_bytes", fake_convert)
+    monkeypatch.setattr(
+        "app.services.ocr_service.pytesseract.image_to_string",
+        lambda _img, lang="vie+eng": "Trang 300 DPI",
+    )
+
+    res = extract_text_with_ocr(b"%PDF-1.4 fake", "scan.pdf", "application/pdf", pdf_dpi=300)
+    assert seen_dpis == [300]
+    assert res.pages[0].text == "Trang 300 DPI"
+
+
+def test_ocr_header_region_upscales_dpi_and_splits_columns(monkeypatch):
+    seen_dpis: list[int] = []
+    seen_configs: list[str] = []
+
+    def fake_convert(_pdf_bytes, dpi=200, first_page=None, last_page=None):
+        seen_dpis.append(dpi)
+        return [Image.new("RGB", (1000, 1400), color=(255, 255, 255))]
+
+    def fake_tesseract(_img, lang="vie+eng", config=""):
+        seen_configs.append(config)
+        return "Số: 134 /KH-ĐHV" if len(seen_configs) == 1 else "Nghệ An, ngày 11 tháng 11 năm 2026"
+
+    monkeypatch.setattr("app.services.ocr_service.convert_from_bytes", fake_convert)
+    monkeypatch.setattr("app.services.ocr_service.pytesseract.image_to_string", fake_tesseract)
+
+    res = extract_text_with_ocr(
+        b"%PDF-1.4 fake",
+        "stamped.pdf",
+        "application/pdf",
+        page_numbers=[1],
+        pdf_dpi=200,
+        region="header",
+    )
+    assert seen_dpis == [300]
+    assert seen_configs == ["--psm 6", "--psm 6"]
+    assert "Số: 134 /KH-ĐHV" in res.pages[0].text
+    assert "ngày 11 tháng 11 năm 2026" in res.pages[0].text
+
+    with pytest.raises(ValueError):
+        extract_text_with_ocr(
+            b"%PDF-1.4 fake",
+            "stamped.pdf",
+            "application/pdf",
+            region="invalid",
+        )

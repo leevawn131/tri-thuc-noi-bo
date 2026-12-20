@@ -1,3 +1,5 @@
+import re
+import unicodedata
 import uuid
 from fastapi import HTTPException, status
 from qdrant_client import QdrantClient, models
@@ -12,14 +14,56 @@ from app.schemas.retrieval import (
 )
 
 
+ALL_ADMIN_SCOPES: tuple[str, ...] = (
+    "ALL",
+    "PHONG_DAO_TAO",
+    "PHONG_CT_HSSV",
+    "PHONG_KH_TC",
+    "KHOA_VIEN",
+    "ADMIN_ONLY",
+)
+MANAGER_SCOPES: tuple[str, ...] = (
+    "ALL",
+    "PHONG_DAO_TAO",
+    "PHONG_CT_HSSV",
+    "PHONG_KH_TC",
+    "KHOA_VIEN",
+)
+
+
+def _normalize_ascii_upper(value: str) -> str:
+    replaced = (value or "").replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFD", replaced)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", stripped).strip().upper()
+
+
+def department_to_scope(department: str) -> str | None:
+    norm = _normalize_ascii_upper(department)
+    if not norm:
+        return None
+    if "DAO TAO" in norm or norm == "PHONG_DAO_TAO":
+        return "PHONG_DAO_TAO"
+    if "HSSV" in norm or "CONG TAC" in norm or "SINH VIEN" in norm or norm == "PHONG_CT_HSSV":
+        return "PHONG_CT_HSSV"
+    if "KH-TC" in norm or "KH_TC" in norm or "TAI CHINH" in norm or "KE HOACH" in norm or norm == "PHONG_KH_TC":
+        return "PHONG_KH_TC"
+    if "KHOA" in norm or "VIEN" in norm or norm == "KHOA_VIEN":
+        return "KHOA_VIEN"
+    return None
+
+
 def compute_allowed_scopes(user_role: str, user_department: str) -> list[str]:
     role = (user_role or "").upper()
-    dept = (user_department or "").strip().upper()
     if role == "ADMIN":
-        return ["ALL", "CSKH", "ADMIN_ONLY"]
-    if role == "KNOWLEDGE_MANAGER" or dept == "CSKH":
-        return ["ALL", "CSKH"]
-    return ["ALL"]
+        return list(ALL_ADMIN_SCOPES)
+    if role == "KNOWLEDGE_MANAGER":
+        return list(MANAGER_SCOPES)
+    scopes = ["ALL"]
+    dept_scope = department_to_scope(user_department)
+    if dept_scope and dept_scope not in scopes:
+        scopes.append(dept_scope)
+    return scopes
 
 
 def deterministic_point_id(document_id: str, chunk_index: int) -> str:

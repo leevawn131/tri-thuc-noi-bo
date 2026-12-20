@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     rabbitmq_queue_document_processing: str = "document.processing"
 
     document_service_url: str = "http://document-service:8002"
+    identity_service_url: str = "http://identity-service:8001"
     ocr_service_url: str = "http://ocr-service:8004"
     embedding_service_url: str = "http://embedding-service:8005"
     retrieval_service_url: str = "http://retrieval-service:8006"
@@ -23,6 +24,9 @@ class Settings(BaseSettings):
     chunk_max_chars: int = 700
     chunk_overlap_chars: int = 120
     processing_max_concurrency: int = 2
+    ollama_base_url: str = "http://host.docker.internal:11435"
+    ollama_llm_model: str = "qwen2.5:3b"
+    ollama_timeout_seconds: float = 90.0
 
     @property
     def rabbitmq_url(self) -> str:

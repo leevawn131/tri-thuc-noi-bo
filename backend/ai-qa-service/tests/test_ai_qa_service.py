@@ -91,3 +91,31 @@ def test_build_rag_prompts_contains_context_and_question():
     assert "KHONG_TIM_THAY" in sys_p
     assert "Bảo hành bao lâu?" in user_p
     assert "24 tháng" in user_p
+
+
+def test_rag_config_custom_limits_for_chunks_citations_and_bullets():
+    chunks = [
+        {
+            "document_id": f"doc-{i}",
+            "doc_title": f"Doc{i}.pdf",
+            "location": f"Trang {i} · Mục 1",
+            "heading": f"Mục {i}",
+            "content": f"Nội dung {i}",
+            "score": round(0.90 - i * 0.05, 2),
+        }
+        for i in range(6)
+    ]
+    kept = filter_relevant_chunks(chunks, min_threshold=0.20, relative_ratio=0.50, max_chunks=4)
+    assert [c["document_id"] for c in kept] == ["doc-0", "doc-1", "doc-2", "doc-3"]
+
+    raw = "TOM_TAT: Tóm tắt ngắn.\n" + "\n".join(f"- Ý {i}" for i in range(1, 10))
+    res = parse_llm_answer(
+        raw,
+        kept,
+        always_show_citations=True,
+        strictness="strict",
+        max_citations=4,
+        max_bullets=8,
+    )
+    assert len(res["citations"]) == 4
+    assert len(res["bullets"]) == 8

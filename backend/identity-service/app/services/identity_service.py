@@ -10,6 +10,7 @@ from app.schemas.identity import (
     GovernanceSettings,
     InternalSettingsResponse,
     LoginResponse,
+    RagConfigSettings,
     SystemSettingsResponse,
     UpdateSettingsRequest,
     UpdateUserRequest,
@@ -21,13 +22,13 @@ from app.schemas.identity import (
 ROLE_LABELS = {
     "ADMIN": "Quản trị viên",
     "KNOWLEDGE_MANAGER": "Quản lý tri thức",
-    "EMPLOYEE": "Nhân viên",
+    "EMPLOYEE": "Cán bộ / Giảng viên",
 }
 
 EXTERNAL_CONNECTORS_STATUS = [
     DataSourceItem(
         id="src-gdrive",
-        name="Google Drive công ty",
+        name="Google Drive Trường ĐH Vinh",
         icon="cloud_done",
         available=False,
         connected=False,
@@ -37,25 +38,59 @@ EXTERNAL_CONNECTORS_STATUS = [
     ),
     DataSourceItem(
         id="src-notion",
-        name="Trang Notion nội bộ",
+        name="Cổng thông tin / Trang nội bộ ĐH Vinh",
         icon="article",
         available=False,
         connected=False,
         autoSync=False,
         statusLabel="Chưa khả dụng",
-        description="Tích hợp đồng bộ không gian Notion nội bộ chưa khả dụng trong phiên bản đồ án.",
+        description="Tích hợp đồng bộ tự động cổng thông tin nội bộ chưa khả dụng trong phiên bản đồ án.",
     ),
     DataSourceItem(
         id="src-web",
-        name="Website & Trung tâm trợ giúp",
+        name="Website Trường Đại học Vinh (vinhuni.edu.vn)",
         icon="language",
         available=False,
         connected=False,
         autoSync=False,
         statusLabel="Chưa khả dụng",
-        description="Thu thập nội dung tự động từ trang hỗ trợ công khai chưa khả dụng.",
+        description="Thu thập nội dung tự động từ trang thông tin công khai của nhà trường chưa khả dụng.",
     ),
 ]
+
+
+def _build_rag_config(row: dict[str, Any]) -> RagConfigSettings:
+    """Map database settings row to RagConfigSettings with safe defaults."""
+    return RagConfigSettings(
+        topK=int(row.get("retrieval_top_k", 5)),
+        scoreThreshold=float(row.get("retrieval_score_threshold", 0.30)),
+        relativeScoreRatio=float(row.get("relative_score_ratio", 0.72)),
+        maxContextChunks=int(row.get("max_context_chunks", 3)),
+        maxCitations=int(row.get("max_citations", 3)),
+        temperature=float(row.get("llm_temperature", 0.10)),
+        topP=float(row.get("llm_top_p", 0.90)),
+        numCtx=int(row.get("llm_num_ctx", 4096)),
+        maxBullets=int(row.get("max_bullets", 6)),
+        chunkMaxChars=int(row.get("chunk_max_chars", 700)),
+        chunkOverlapChars=int(row.get("chunk_overlap_chars", 120)),
+        ocrPdfDpi=int(row.get("ocr_pdf_dpi", 200)),
+    )
+
+
+def _to_system_settings_response(row: dict[str, Any]) -> SystemSettingsResponse:
+    return SystemSettingsResponse(
+        dataSources=EXTERNAL_CONNECTORS_STATUS,
+        aiBehavior=AIBehaviorSettings(
+            strictness=row["strictness"],
+            tone=row["tone"],
+            alwaysShowCitations=row["always_show_citations"],
+        ),
+        governance=GovernanceSettings(
+            uploadPermission=row["upload_permission"],
+            remindStaleDocuments=row["remind_stale_documents"],
+        ),
+        ragConfig=_build_rag_config(row),
+    )
 
 
 def to_user_response(row: dict[str, Any]) -> UserResponse:
@@ -130,7 +165,7 @@ class IdentityService:
                 detail="Email này đã tồn tại trong hệ thống.",
             )
         raw_password = payload.password or "Employee@123"
-        resolved_title = payload.title.strip() or ROLE_LABELS.get(payload.role, "Nhân viên")
+        resolved_title = payload.title.strip() or ROLE_LABELS.get(payload.role, "Cán bộ / Giảng viên")
         row = self.repo.create_user(
             email=payload.email,
             password_hash=hash_password(raw_password),
@@ -173,39 +208,34 @@ class IdentityService:
 
     def get_settings(self) -> SystemSettingsResponse:
         row = self.repo.get_settings()
-        return SystemSettingsResponse(
-            dataSources=EXTERNAL_CONNECTORS_STATUS,
-            aiBehavior=AIBehaviorSettings(
-                strictness=row["strictness"],
-                tone=row["tone"],
-                alwaysShowCitations=row["always_show_citations"],
-            ),
-            governance=GovernanceSettings(
-                uploadPermission=row["upload_permission"],
-                remindStaleDocuments=row["remind_stale_documents"],
-            ),
-        )
+        return _to_system_settings_response(row)
 
     def update_settings(self, payload: UpdateSettingsRequest) -> SystemSettingsResponse:
+        rag_cfg = (
+            payload.ragConfig
+            if payload.ragConfig is not None
+            else _build_rag_config(self.repo.get_settings())
+        )
         row = self.repo.update_settings(
             strictness=payload.aiBehavior.strictness,
             tone=payload.aiBehavior.tone,
             always_show_citations=payload.aiBehavior.alwaysShowCitations,
             upload_permission=payload.governance.uploadPermission,
             remind_stale_documents=payload.governance.remindStaleDocuments,
+            retrieval_top_k=rag_cfg.topK,
+            retrieval_score_threshold=rag_cfg.scoreThreshold,
+            relative_score_ratio=rag_cfg.relativeScoreRatio,
+            max_context_chunks=rag_cfg.maxContextChunks,
+            max_citations=rag_cfg.maxCitations,
+            llm_temperature=rag_cfg.temperature,
+            llm_top_p=rag_cfg.topP,
+            llm_num_ctx=rag_cfg.numCtx,
+            max_bullets=rag_cfg.maxBullets,
+            chunk_max_chars=rag_cfg.chunkMaxChars,
+            chunk_overlap_chars=rag_cfg.chunkOverlapChars,
+            ocr_pdf_dpi=rag_cfg.ocrPdfDpi,
         )
-        return SystemSettingsResponse(
-            dataSources=EXTERNAL_CONNECTORS_STATUS,
-            aiBehavior=AIBehaviorSettings(
-                strictness=row["strictness"],
-                tone=row["tone"],
-                alwaysShowCitations=row["always_show_citations"],
-            ),
-            governance=GovernanceSettings(
-                uploadPermission=row["upload_permission"],
-                remindStaleDocuments=row["remind_stale_documents"],
-            ),
-        )
+        return _to_system_settings_response(row)
 
     def get_internal_settings(self) -> InternalSettingsResponse:
         row = self.repo.get_settings()
@@ -219,6 +249,7 @@ class IdentityService:
                 uploadPermission=row["upload_permission"],
                 remindStaleDocuments=row["remind_stale_documents"],
             ),
+            ragConfig=_build_rag_config(row),
         )
 
     def get_stats(self) -> UserStatsResponse:

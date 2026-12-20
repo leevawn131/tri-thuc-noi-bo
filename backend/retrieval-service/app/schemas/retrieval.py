@@ -2,7 +2,14 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
-AccessScope = Literal["ALL", "CSKH", "ADMIN_ONLY"]
+AccessScope = Literal[
+    "ALL",
+    "PHONG_DAO_TAO",
+    "PHONG_CT_HSSV",
+    "PHONG_KH_TC",
+    "KHOA_VIEN",
+    "ADMIN_ONLY",
+]
 
 
 class ChunkVectorItem(BaseModel):

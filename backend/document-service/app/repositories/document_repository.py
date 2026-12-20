@@ -1,6 +1,62 @@
 from typing import Any
 from psycopg_pool import ConnectionPool
 
+_UNSET = object()
+
+DOCUMENT_SELECT_COLUMNS = """
+    d.id::text AS id,
+    d.title,
+    d.original_filename,
+    d.category,
+    d.document_code,
+    d.document_type,
+    d.summary,
+    d.issuing_body,
+    d.issued_date,
+    d.effective_from,
+    d.effective_to,
+    d.validity_note,
+    d.signer,
+    d.recipients,
+    d.access_scope,
+    d.status,
+    d.source,
+    d.mime_type,
+    d.file_size_bytes,
+    d.minio_bucket,
+    d.minio_object_key,
+    d.needs_ocr,
+    d.ocr_used,
+    d.citation_count,
+    d.error_message,
+    d.uploaded_by::text AS uploaded_by,
+    d.created_at,
+    d.updated_at,
+    (SELECT COUNT(*)::int FROM documents.document_sections s WHERE s.document_id = d.id) AS section_count,
+    (
+        SELECT LEFT(s.content, 200)
+        FROM documents.document_sections s
+        WHERE s.document_id = d.id
+        ORDER BY s.section_order ASC
+        LIMIT 1
+    ) AS content_preview
+"""
+
+_META_UPDATE_COLUMNS = (
+    "title",
+    "category",
+    "document_code",
+    "document_type",
+    "summary",
+    "issuing_body",
+    "issued_date",
+    "effective_from",
+    "effective_to",
+    "validity_note",
+    "signer",
+    "recipients",
+)
+
 
 class DocumentRepository:
     def __init__(self, pool: ConnectionPool):
@@ -12,6 +68,7 @@ class DocumentRepository:
         allowed_scopes: list[str],
         search: str | None = None,
         category: str | None = None,
+        document_type: str | None = None,
         status: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses = ["d.access_scope = ANY(%s)"]
@@ -19,35 +76,23 @@ class DocumentRepository:
 
         if search and search.strip():
             pattern = f"%{search.strip()}%"
-            clauses.append("(d.title ILIKE %s OR d.category ILIKE %s)")
-            params.extend([pattern, pattern])
-        if category and category != "Tất cả":
-            clauses.append("d.category = %s")
-            params.append(category)
+            clauses.append(
+                "(d.title ILIKE %s OR COALESCE(d.document_code, '') ILIKE %s "
+                "OR d.document_type ILIKE %s OR COALESCE(d.summary, '') ILIKE %s "
+                "OR COALESCE(d.issuing_body, '') ILIKE %s OR COALESCE(d.signer, '') ILIKE %s "
+                "OR COALESCE(d.recipients, '') ILIKE %s OR COALESCE(d.validity_note, '') ILIKE %s)"
+            )
+            params.extend([pattern] * 8)
+        effective_type = document_type or category
+        if effective_type and effective_type != "Tất cả":
+            clauses.append("(d.document_type = %s OR d.category = %s)")
+            params.extend([effective_type, effective_type])
         if status:
             clauses.append("d.status = %s")
             params.append(status)
 
         sql = f"""
-            SELECT
-                d.id::text AS id,
-                d.title,
-                d.original_filename,
-                d.category,
-                d.access_scope,
-                d.status,
-                d.source,
-                d.mime_type,
-                d.file_size_bytes,
-                d.minio_bucket,
-                d.minio_object_key,
-                d.needs_ocr,
-                d.ocr_used,
-                d.citation_count,
-                d.error_message,
-                d.uploaded_by::text AS uploaded_by,
-                d.created_at,
-                d.updated_at
+            SELECT {DOCUMENT_SELECT_COLUMNS}
             FROM documents.documents d
             WHERE {' AND '.join(clauses)}
             ORDER BY d.updated_at DESC, d.created_at DESC
@@ -58,28 +103,10 @@ class DocumentRepository:
     def get_document(self, doc_id: str) -> dict[str, Any] | None:
         with self.pool.connection() as conn:
             return conn.execute(
-                """
-                SELECT
-                    id::text AS id,
-                    title,
-                    original_filename,
-                    category,
-                    access_scope,
-                    status,
-                    source,
-                    mime_type,
-                    file_size_bytes,
-                    minio_bucket,
-                    minio_object_key,
-                    needs_ocr,
-                    ocr_used,
-                    citation_count,
-                    error_message,
-                    uploaded_by::text AS uploaded_by,
-                    created_at,
-                    updated_at
-                FROM documents.documents
-                WHERE id::text = %s
+                f"""
+                SELECT {DOCUMENT_SELECT_COLUMNS}
+                FROM documents.documents d
+                WHERE d.id::text = %s
                 """,
                 (doc_id,),
             ).fetchone()
@@ -125,6 +152,16 @@ class DocumentRepository:
         title: str,
         original_filename: str,
         category: str,
+        document_type: str = "Chưa phân loại",
+        document_code: str | None = None,
+        summary: str | None = None,
+        issuing_body: str | None = None,
+        issued_date: Any = None,
+        effective_from: Any = None,
+        effective_to: Any = None,
+        validity_note: str | None = None,
+        signer: str | None = None,
+        recipients: str | None = None,
         access_scope: str,
         source: str,
         mime_type: str,
@@ -135,23 +172,38 @@ class DocumentRepository:
         uploaded_by: str,
     ) -> dict[str, Any]:
         with self.pool.connection() as conn:
-            row = conn.execute(
+            conn.execute(
                 """
                 INSERT INTO documents.documents (
-                    id, title, original_filename, category, access_scope, status, source,
-                    mime_type, file_size_bytes, minio_bucket, minio_object_key, needs_ocr, uploaded_by
+                    id, title, original_filename, category, document_type,
+                    document_code, summary, issuing_body, issued_date,
+                    effective_from, effective_to, validity_note, signer, recipients,
+                    access_scope, status, source, mime_type, file_size_bytes,
+                    minio_bucket, minio_object_key, needs_ocr, uploaded_by
                 )
-                VALUES (%s::uuid, %s, %s, %s, %s, 'PENDING', %s, %s, %s, %s, %s, %s, %s::uuid)
-                RETURNING
-                    id::text AS id, title, original_filename, category, access_scope, status, source,
-                    mime_type, file_size_bytes, minio_bucket, minio_object_key, needs_ocr, ocr_used,
-                    citation_count, error_message, uploaded_by::text AS uploaded_by, created_at, updated_at
+                VALUES (
+                    %s::uuid, %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, 'PENDING', %s, %s, %s,
+                    %s, %s, %s, %s::uuid
+                )
                 """,
                 (
                     doc_id,
                     title,
                     original_filename,
                     category,
+                    document_type,
+                    document_code,
+                    summary,
+                    issuing_body,
+                    issued_date,
+                    effective_from,
+                    effective_to,
+                    validity_note,
+                    signer,
+                    recipients,
                     access_scope,
                     source,
                     mime_type,
@@ -161,7 +213,7 @@ class DocumentRepository:
                     needs_ocr,
                     uploaded_by,
                 ),
-            ).fetchone()
+            )
             conn.execute(
                 """
                 INSERT INTO documents.processing_logs (document_id, stage, status, message)
@@ -170,31 +222,30 @@ class DocumentRepository:
                 (doc_id, f"Đã tải lên tệp {original_filename} ({file_size_bytes} bytes)."),
             )
             conn.commit()
-            assert row is not None
-            return row
+        created = self.get_document(doc_id)
+        assert created is not None
+        return created
 
     def update_document_and_sections(
         self,
         doc_id: str,
         *,
-        title: str | None = None,
-        category: str | None = None,
-        access_scope: str | None = None,
+        access_scope: Any = _UNSET,
         sections: list[dict[str, str]] | None = None,
         new_status: str = "PROCESSING",
+        **metadata_fields: Any,
     ) -> dict[str, Any] | None:
         fields = ["status = %s", "error_message = NULL", "updated_at = NOW()"]
         params: list[Any] = [new_status]
 
-        if title is not None:
-            fields.append("title = %s")
-            params.append(title)
-        if category is not None:
-            fields.append("category = %s")
-            params.append(category)
-        if access_scope is not None:
+        if access_scope is not _UNSET and access_scope is not None:
             fields.append("access_scope = %s")
             params.append(access_scope)
+        for col in _META_UPDATE_COLUMNS:
+            val = metadata_fields.get(col, _UNSET)
+            if val is not _UNSET:
+                fields.append(f"{col} = %s")
+                params.append(val)
 
         params.append(doc_id)
         with self.pool.connection() as conn:
@@ -266,21 +317,27 @@ class DocumentRepository:
         doc_id: str,
         *,
         status: str,
-        ocr_used: bool | None = None,
-        source: str | None = None,
+        ocr_used: Any = _UNSET,
+        source: Any = _UNSET,
         error_message: str | None = None,
         sections: list[dict[str, str]] | None = None,
         logs: list[dict[str, str]] | None = None,
+        **metadata_fields: Any,
     ) -> dict[str, Any] | None:
         fields = ["status = %s", "error_message = %s", "updated_at = NOW()"]
         params: list[Any] = [status, error_message]
 
-        if ocr_used is not None:
+        if ocr_used is not _UNSET and ocr_used is not None:
             fields.append("ocr_used = %s")
             params.append(ocr_used)
-        if source is not None:
+        if source is not _UNSET and source is not None:
             fields.append("source = %s")
             params.append(source)
+        for col in _META_UPDATE_COLUMNS:
+            val = metadata_fields.get(col, _UNSET)
+            if val is not _UNSET:
+                fields.append(f"{col} = %s")
+                params.append(val)
 
         params.append(doc_id)
         with self.pool.connection() as conn:

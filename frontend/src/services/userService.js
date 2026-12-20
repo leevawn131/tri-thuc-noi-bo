@@ -15,7 +15,7 @@ export const userService = {
       const roleLabels = {
         ADMIN: 'Quản trị viên',
         KNOWLEDGE_MANAGER: 'Quản lý tri thức',
-        EMPLOYEE: 'Nhân viên',
+        EMPLOYEE: 'Cán bộ / Giảng viên',
       };
       const parts = (fullName || '').trim().split(/\s+/).filter(Boolean);
       const initials =
@@ -29,9 +29,9 @@ export const userService = {
         fullName: fullName.trim(),
         initials,
         email: email.trim().toLowerCase(),
-        title: title.trim() || roleLabels[role] || 'Nhân viên',
+        title: title.trim() || roleLabels[role] || 'Cán bộ / Giảng viên',
         role,
-        roleLabel: roleLabels[role] || 'Nhân viên',
+        roleLabel: roleLabels[role] || 'Cán bộ / Giảng viên',
         department,
         status: 'ACTIVE',
         lastActive: 'Vừa tạo',
@@ -51,7 +51,7 @@ export const userService = {
       const roleLabels = {
         ADMIN: 'Quản trị viên',
         KNOWLEDGE_MANAGER: 'Quản lý tri thức',
-        EMPLOYEE: 'Nhân viên',
+        EMPLOYEE: 'Cán bộ / Giảng viên',
       };
       const parts = (updates.fullName || '').trim().split(/\s+/).filter(Boolean);
       const initials = updates.fullName

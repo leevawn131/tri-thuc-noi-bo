@@ -4,6 +4,27 @@ from psycopg_pool import ConnectionPool
 from app.core.security import build_initials
 
 
+SETTINGS_SELECT_COLUMNS = """
+    strictness,
+    tone,
+    always_show_citations,
+    upload_permission,
+    remind_stale_documents,
+    retrieval_top_k,
+    retrieval_score_threshold,
+    relative_score_ratio,
+    max_context_chunks,
+    max_citations,
+    llm_temperature,
+    llm_top_p,
+    llm_num_ctx,
+    max_bullets,
+    chunk_max_chars,
+    chunk_overlap_chars,
+    ocr_pdf_dpi
+"""
+
+
 class IdentityRepository:
     def __init__(self, pool: ConnectionPool):
         self.pool = pool
@@ -167,8 +188,8 @@ class IdentityRepository:
     def get_settings(self) -> dict[str, Any]:
         with self.pool.connection() as conn:
             row = conn.execute(
-                """
-                SELECT strictness, tone, always_show_citations, upload_permission, remind_stale_documents
+                f"""
+                SELECT {SETTINGS_SELECT_COLUMNS}
                 FROM identity.system_settings
                 WHERE id = 1
                 """
@@ -183,6 +204,18 @@ class IdentityRepository:
                 "always_show_citations": True,
                 "upload_permission": "leaders",
                 "remind_stale_documents": True,
+                "retrieval_top_k": 5,
+                "retrieval_score_threshold": 0.30,
+                "relative_score_ratio": 0.72,
+                "max_context_chunks": 3,
+                "max_citations": 3,
+                "llm_temperature": 0.10,
+                "llm_top_p": 0.90,
+                "llm_num_ctx": 4096,
+                "max_bullets": 6,
+                "chunk_max_chars": 700,
+                "chunk_overlap_chars": 120,
+                "ocr_pdf_dpi": 200,
             }
 
     def update_settings(
@@ -193,24 +226,84 @@ class IdentityRepository:
         always_show_citations: bool,
         upload_permission: str,
         remind_stale_documents: bool,
+        retrieval_top_k: int,
+        retrieval_score_threshold: float,
+        relative_score_ratio: float,
+        max_context_chunks: int,
+        max_citations: int,
+        llm_temperature: float,
+        llm_top_p: float,
+        llm_num_ctx: int,
+        max_bullets: int,
+        chunk_max_chars: int,
+        chunk_overlap_chars: int,
+        ocr_pdf_dpi: int,
     ) -> dict[str, Any]:
         with self.pool.connection() as conn:
             row = conn.execute(
-                """
+                f"""
                 INSERT INTO identity.system_settings (
-                    id, strictness, tone, always_show_citations, upload_permission, remind_stale_documents, updated_at
+                    id,
+                    strictness,
+                    tone,
+                    always_show_citations,
+                    upload_permission,
+                    remind_stale_documents,
+                    retrieval_top_k,
+                    retrieval_score_threshold,
+                    relative_score_ratio,
+                    max_context_chunks,
+                    max_citations,
+                    llm_temperature,
+                    llm_top_p,
+                    llm_num_ctx,
+                    max_bullets,
+                    chunk_max_chars,
+                    chunk_overlap_chars,
+                    ocr_pdf_dpi,
+                    updated_at
                 )
-                VALUES (1, %s, %s, %s, %s, %s, NOW())
+                VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
                 ON CONFLICT (id) DO UPDATE SET
                     strictness = EXCLUDED.strictness,
                     tone = EXCLUDED.tone,
                     always_show_citations = EXCLUDED.always_show_citations,
                     upload_permission = EXCLUDED.upload_permission,
                     remind_stale_documents = EXCLUDED.remind_stale_documents,
+                    retrieval_top_k = EXCLUDED.retrieval_top_k,
+                    retrieval_score_threshold = EXCLUDED.retrieval_score_threshold,
+                    relative_score_ratio = EXCLUDED.relative_score_ratio,
+                    max_context_chunks = EXCLUDED.max_context_chunks,
+                    max_citations = EXCLUDED.max_citations,
+                    llm_temperature = EXCLUDED.llm_temperature,
+                    llm_top_p = EXCLUDED.llm_top_p,
+                    llm_num_ctx = EXCLUDED.llm_num_ctx,
+                    max_bullets = EXCLUDED.max_bullets,
+                    chunk_max_chars = EXCLUDED.chunk_max_chars,
+                    chunk_overlap_chars = EXCLUDED.chunk_overlap_chars,
+                    ocr_pdf_dpi = EXCLUDED.ocr_pdf_dpi,
                     updated_at = NOW()
-                RETURNING strictness, tone, always_show_citations, upload_permission, remind_stale_documents
+                RETURNING {SETTINGS_SELECT_COLUMNS}
                 """,
-                (strictness, tone, always_show_citations, upload_permission, remind_stale_documents),
+                (
+                    strictness,
+                    tone,
+                    always_show_citations,
+                    upload_permission,
+                    remind_stale_documents,
+                    retrieval_top_k,
+                    retrieval_score_threshold,
+                    relative_score_ratio,
+                    max_context_chunks,
+                    max_citations,
+                    llm_temperature,
+                    llm_top_p,
+                    llm_num_ctx,
+                    max_bullets,
+                    chunk_max_chars,
+                    chunk_overlap_chars,
+                    ocr_pdf_dpi,
+                ),
             ).fetchone()
             conn.commit()
             assert row is not None

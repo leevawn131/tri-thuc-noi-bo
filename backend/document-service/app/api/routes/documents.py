@@ -19,11 +19,20 @@ router = APIRouter(tags=["documents"])
 def list_documents(
     search: str | None = None,
     category: str | None = None,
+    document_type: str | None = None,
+    validity_status: str | None = None,
     status: str | None = None,
     current_user: AuthUser = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
 ):
-    return service.list_documents(current_user, search=search, category=category, doc_status=status)
+    return service.list_documents(
+        current_user,
+        search=search,
+        category=category,
+        document_type=document_type,
+        validity_status=validity_status,
+        doc_status=status,
+    )
 
 
 @router.get("/api/documents/{doc_id}", response_model=DocumentResponse)
@@ -39,7 +48,17 @@ def get_document(
 async def upload_document(
     file: UploadFile = File(...),
     title: str = Form(""),
-    category: str = Form("Đổi trả & Hoàn tiền"),
+    category: str = Form(""),
+    document_type: str = Form(""),
+    document_code: str = Form(""),
+    summary: str = Form(""),
+    issuing_body: str = Form(""),
+    issued_date: str = Form(""),
+    effective_from: str = Form(""),
+    effective_to: str = Form(""),
+    validity_note: str = Form(""),
+    signer: str = Form(""),
+    recipients: str = Form(""),
     access_scope: str = Form("ALL"),
     needs_ocr: bool = Form(False),
     current_user: AuthUser = Depends(get_current_user),
@@ -50,6 +69,16 @@ async def upload_document(
         file=file,
         title=title,
         category=category,
+        document_type=document_type,
+        document_code=document_code,
+        summary=summary,
+        issuing_body=issuing_body,
+        issued_date=issued_date,
+        effective_from=effective_from,
+        effective_to=effective_to,
+        validity_note=validity_note,
+        signer=signer,
+        recipients=recipients,
         access_scope=access_scope,
         needs_ocr=needs_ocr,
     )

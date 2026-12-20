@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
+  DEFAULT_RAG_CONFIG,
   DEMO_USERS,
   INITIAL_CONVERSATIONS,
   INITIAL_DOCUMENTS,
@@ -134,7 +135,12 @@ export function KnowledgeProvider({ children }) {
       ? settingsService
           .getSettings()
           .then((s) => {
-            if (s) setSettings(s);
+            if (s) {
+              setSettings({
+                ...s,
+                ragConfig: { ...DEFAULT_RAG_CONFIG, ...(s.ragConfig || {}) },
+              });
+            }
             setErrorStates((prev) => ({ ...prev, settings: '' }));
           })
           .catch((err) => {
@@ -515,8 +521,13 @@ export function KnowledgeProvider({ children }) {
 
   const saveSettings = useCallback(async (nextSettings) => {
     const saved = await settingsService.saveSettings(nextSettings);
-    setSettings(saved);
-    return saved;
+    const base = saved || nextSettings;
+    const normalized = {
+      ...base,
+      ragConfig: { ...DEFAULT_RAG_CONFIG, ...(base?.ragConfig || {}) },
+    };
+    setSettings(normalized);
+    return normalized;
   }, []);
 
   const syncDataSource = useCallback(async (sourceId) => {

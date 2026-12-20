@@ -17,7 +17,7 @@ export const documentService = {
     return apiClient.get(`/documents/${docId}`);
   },
 
-  async uploadDocument({ title, category, accessScope, file, needsOcr = false }) {
+  async uploadDocument({ title, accessScope, file, needsOcr = false }) {
     const lowerName = (file?.name || '').toLowerCase();
     const isImageFile = ['.png', '.jpg', '.jpeg'].some((ext) => lowerName.endsWith(ext));
     const effectiveOcr = Boolean(needsOcr || isImageFile);
@@ -31,12 +31,32 @@ export const documentService = {
       const sizeKb = file ? Math.max(12, Math.round(file.size / 1024)) : 420;
       const sizeLabel =
         sizeKb >= 1024 ? `${(sizeKb / 1024).toFixed(1)} MB` : `${sizeKb} KB`;
+      const lowerTitle = `${title} ${lowerName}`.toLowerCase();
+      let inferredType = 'Khác';
+      if (lowerTitle.includes('kế hoạch') || lowerTitle.includes('ke_hoach')) inferredType = 'Kế hoạch';
+      else if (lowerTitle.includes('quy trình') || lowerTitle.includes('quy_trinh')) inferredType = 'Quy trình';
+      else if (lowerTitle.includes('thông báo') || lowerTitle.includes('thong_bao')) inferredType = 'Thông báo';
+      else if (lowerTitle.includes('quyết định') || lowerTitle.includes('quyet_dinh')) inferredType = 'Quyết định';
+      else if (lowerTitle.includes('hướng dẫn') || lowerTitle.includes('kịch bản')) inferredType = 'Hướng dẫn';
+      else if (lowerTitle.includes('quy định') || lowerTitle.includes('chính sách')) inferredType = 'Quy định';
 
       return {
         id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         title: title.trim(),
         originalFilename: file?.name || `${title.trim()}.pdf`,
-        category,
+        category: inferredType,
+        documentCode: null,
+        documentType: inferredType,
+        summary: `Tài liệu ${inferredType.toLowerCase()} "${title.trim()}" đã được tiếp nhận và tự động phân tích nội dung.`,
+        issuingBody: null,
+        issuedDate: null,
+        effectiveFrom: null,
+        effectiveTo: null,
+        validityNote: 'Không thời hạn',
+        validityStatus: 'NO_EXPIRY',
+        validityLabel: 'Không thời hạn',
+        signer: null,
+        recipients: null,
         updatedAt: formattedDate,
         status: 'PROCESSING',
         source: effectiveOcr ? 'Tải lên trực tiếp (OCR)' : 'Tải lên trực tiếp',
@@ -58,7 +78,6 @@ export const documentService = {
 
     const formData = new FormData();
     formData.append('title', title);
-    formData.append('category', category);
     formData.append('access_scope', accessScope || 'ALL');
     formData.append('needs_ocr', String(Boolean(needsOcr)));
     if (file) formData.append('file', file);

@@ -29,14 +29,27 @@ function extractBigrams(words) {
   return bigrams;
 }
 
+function mapDepartmentToScope(department = '') {
+  const norm = normalizeText(department).replace(/\s+/g, ' ').trim().toUpperCase();
+  if (!norm) return null;
+  if (norm.includes('DAO TAO') || norm === 'PHONG_DAO_TAO') return 'PHONG_DAO_TAO';
+  if (norm.includes('HSSV') || norm.includes('CONG TAC') || norm.includes('SINH VIEN') || norm === 'PHONG_CT_HSSV') {
+    return 'PHONG_CT_HSSV';
+  }
+  if (norm.includes('KH-TC') || norm.includes('KH_TC') || norm.includes('TAI CHINH') || norm.includes('KE HOACH') || norm === 'PHONG_KH_TC') {
+    return 'PHONG_KH_TC';
+  }
+  if (norm.includes('KHOA') || norm.includes('VIEN') || norm === 'KHOA_VIEN') return 'KHOA_VIEN';
+  return null;
+}
+
 export function canUserAccessDocument(doc, user) {
   if (!user) return false;
   if (user.role === 'ADMIN') return true;
+  if (user.role === 'KNOWLEDGE_MANAGER') return doc.accessScope !== 'ADMIN_ONLY';
   if (doc.accessScope === 'ALL') return true;
-  if (doc.accessScope === 'CSKH') {
-    return user.department === 'CSKH' || user.role === 'KNOWLEDGE_MANAGER';
-  }
-  return false; // ADMIN_ONLY
+  const userScope = mapDepartmentToScope(user.department);
+  return Boolean(userScope && doc.accessScope === userScope);
 }
 
 function scoreSection(queryWords, queryBigrams, doc, section) {
@@ -152,9 +165,9 @@ export const chatService = {
               ? 'Để đảm bảo độ chính xác, trợ lý không tự suy đoán ngoài kho tài liệu đã duyệt. Bạn có thể thử:'
               : 'Hiện chưa có tài liệu liên quan trực tiếp đến câu hỏi này. Bạn có thể thử:',
           bullets: [
-            'Diễn đạt câu hỏi bằng từ khóa cụ thể hơn (ví dụ: đổi trả, bảo hành, hoàn tiền, giao hàng trễ).',
-            'Kiểm tra xem tài liệu nội bộ liên quan đã được tải lên và ở trạng thái “AI đã học xong” hay chưa.',
-            'Liên hệ Trưởng nhóm CSKH nếu bạn cần quyền xem tài liệu thuộc phạm vi quản trị.',
+            'Diễn đạt câu hỏi bằng từ khóa cụ thể hơn (ví dụ: đăng ký học, học phí, chứng chỉ ngoại ngữ B1, lệ phí thi).',
+            'Kiểm tra xem văn bản nội bộ liên quan đã được tải lên và ở trạng thái “AI đã học xong” hay chưa.',
+            'Liên hệ Ban Giám hiệu hoặc Quản lý tri thức nếu bạn cần quyền xem văn bản thuộc phạm vi đơn vị hạn chế.',
           ],
           citations: [],
           feedback: null,
@@ -162,11 +175,13 @@ export const chatService = {
         };
       }
 
+      const maxCitations = Math.max(1, Number(settings?.ragConfig?.maxCitations) || 3);
+      const maxBullets = Math.max(1, Number(settings?.ragConfig?.maxBullets) || 6);
       const primary = topMatches[0];
       const citations =
         settings?.aiBehavior?.alwaysShowCitations === false
           ? []
-          : topMatches.map(({ doc, section }) => ({
+          : topMatches.slice(0, maxCitations).map(({ doc, section }) => ({
               docId: doc.id,
               docTitle: doc.title,
               location: section.location,
@@ -178,7 +193,7 @@ export const chatService = {
 
       if (settings?.aiBehavior?.strictness === 'flexible') {
         bullets.push(
-          'Gợi ý cách phản hồi khách hàng: Mở đầu bằng lời cảm ơn khách đã liên hệ, nêu rõ mốc thời gian xử lý cụ thể và xác nhận lại thông tin đơn hàng.'
+          'Gợi ý cách giải đáp cho sinh viên/người học: Nêu rõ số văn bản áp dụng, mốc thời gian thực hiện và hướng dẫn kiểm tra trên Cổng thông tin sinh viên.'
         );
       }
 
@@ -186,10 +201,10 @@ export const chatService = {
         id: `msg-${Date.now()}`,
         role: 'assistant',
         grounded: true,
-        badgeLabel: 'Khớp trực tiếp quy định công ty',
+        badgeLabel: 'Khớp trực tiếp văn bản Trường ĐH Vinh',
         lead: `Dựa trên tài liệu "${primary.doc.title}", đây là hướng dẫn áp dụng:`,
         summary: `Thông tin được trích xuất từ ${topMatches.length} nguồn tài liệu nội bộ đã duyệt:`,
-        bullets,
+        bullets: bullets.slice(0, maxBullets),
         citations,
         feedback: null,
         createdAt: timeLabel,

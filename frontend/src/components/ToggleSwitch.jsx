@@ -16,7 +16,7 @@ export function ToggleSwitch({ id, name, checked, onChange, label, disabled = fa
         onChange={(e) => onChange(e.target.checked)}
         className="sr-only peer"
       />
-      <div className="w-11 h-6 bg-light-outline-variant rounded-full peer peer-checked:bg-light-primary peer-focus-visible:ring-2 peer-focus-visible:ring-light-primary peer-focus-visible:ring-offset-2 relative transition-colors duration-state-change after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-light-surface-container-lowest after:rounded-full after:h-5 after:w-5 after:transition-transform peer-checked:after:translate-x-5" />
+      <div className="w-11 h-6 bg-slate-300 dark:bg-slate-700 rounded-full peer peer-checked:bg-blue-600 dark:peer-checked:bg-blue-500 peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-[#0F1523] relative transition-colors duration-state-change after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-5 after:w-5 after:shadow-sm after:transition-transform peer-checked:after:translate-x-5" />
       <span className="sr-only">{label}</span>
     </label>
   );

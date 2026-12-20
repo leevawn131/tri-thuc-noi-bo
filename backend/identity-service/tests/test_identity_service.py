@@ -1,8 +1,15 @@
 from fastapi import HTTPException
+from pydantic import ValidationError
 import pytest
 
 from app.core.security import build_initials, create_access_token, decode_access_token, hash_password, verify_password
-from app.schemas.identity import CreateUserRequest
+from app.schemas.identity import (
+    AIBehaviorSettings,
+    CreateUserRequest,
+    GovernanceSettings,
+    RagConfigSettings,
+    UpdateSettingsRequest,
+)
 from app.services.identity_service import IdentityService
 
 
@@ -16,10 +23,10 @@ class FakeIdentityRepo:
                 "password_hash": pw,
                 "full_name": "Minh Anh",
                 "initials": "MA",
-                "title": "Trưởng nhóm CSKH",
+                "title": "Quản trị hệ thống ĐH Vinh",
                 "role_code": "ADMIN",
                 "role_label": "Quản trị viên",
-                "department": "CSKH",
+                "department": "Ban Giám hiệu",
                 "status": "ACTIVE",
                 "last_active_at": None,
                 "permissions": ["chat:ask", "users:manage"],
@@ -30,10 +37,10 @@ class FakeIdentityRepo:
                 "password_hash": hash_password("Employee@123"),
                 "full_name": "Quốc Bảo",
                 "initials": "QB",
-                "title": "Nhân viên kho vận",
+                "title": "Chuyên viên tài chính",
                 "role_code": "EMPLOYEE",
-                "role_label": "Nhân viên",
-                "department": "Vận hành",
+                "role_label": "Cán bộ / Giảng viên",
+                "department": "Phòng KH-TC",
                 "status": "INACTIVE",
                 "last_active_at": None,
                 "permissions": ["chat:ask"],
@@ -45,6 +52,18 @@ class FakeIdentityRepo:
             "always_show_citations": True,
             "upload_permission": "leaders",
             "remind_stale_documents": True,
+            "retrieval_top_k": 5,
+            "retrieval_score_threshold": 0.30,
+            "relative_score_ratio": 0.72,
+            "max_context_chunks": 3,
+            "max_citations": 3,
+            "llm_temperature": 0.10,
+            "llm_top_p": 0.90,
+            "llm_num_ctx": 4096,
+            "max_bullets": 6,
+            "chunk_max_chars": 700,
+            "chunk_overlap_chars": 120,
+            "ocr_pdf_dpi": 200,
         }
 
     def get_user_by_email(self, email):
@@ -69,7 +88,7 @@ class FakeIdentityRepo:
             "initials": build_initials(full_name),
             "title": title,
             "role_code": role_code,
-            "role_label": "Nhân viên",
+            "role_label": "Cán bộ / Giảng viên",
             "department": department_name,
             "status": "ACTIVE",
             "last_active_at": None,
@@ -77,6 +96,13 @@ class FakeIdentityRepo:
         }
         self.users[uid] = user
         return user
+
+    def get_settings(self):
+        return dict(self.settings)
+
+    def update_settings(self, **kwargs):
+        self.settings.update(kwargs)
+        return dict(self.settings)
 
 
 def test_password_hash_and_jwt_roundtrip():
@@ -112,7 +138,7 @@ def test_create_user_duplicate_email_fails():
             fullName="Nguyễn Văn An",
             email="an.nguyen@knowdesk.vn",
             role="EMPLOYEE",
-            department="CSKH",
+            department="Phòng Đào tạo",
         )
     )
     assert created.initials == "NA"
@@ -123,7 +149,57 @@ def test_create_user_duplicate_email_fails():
                 fullName="Duplicate",
                 email="an.nguyen@knowdesk.vn",
                 role="EMPLOYEE",
-                department="CSKH",
+                department="Phòng Đào tạo",
             )
         )
     assert dup.value.status_code == 409
+
+
+def test_rag_config_settings_roundtrip_and_validation():
+    svc = IdentityService(FakeIdentityRepo())
+
+    initial = svc.get_settings()
+    assert initial.ragConfig.topK == 5
+    assert initial.ragConfig.chunkMaxChars == 700
+    assert initial.ragConfig.ocrPdfDpi == 200
+
+    updated = svc.update_settings(
+        UpdateSettingsRequest(
+            aiBehavior=AIBehaviorSettings(strictness="flexible", tone="concise", alwaysShowCitations=False),
+            governance=GovernanceSettings(uploadPermission="all", remindStaleDocuments=False),
+            ragConfig=RagConfigSettings(
+                topK=8,
+                scoreThreshold=0.25,
+                relativeScoreRatio=0.65,
+                maxContextChunks=4,
+                maxCitations=4,
+                temperature=0.25,
+                topP=0.85,
+                numCtx=8192,
+                maxBullets=8,
+                chunkMaxChars=900,
+                chunkOverlapChars=150,
+                ocrPdfDpi=250,
+            ),
+        )
+    )
+    assert updated.ragConfig.topK == 8
+    assert updated.ragConfig.numCtx == 8192
+    assert updated.ragConfig.ocrPdfDpi == 250
+
+    internal = svc.get_internal_settings()
+    assert internal.ragConfig.topK == 8
+    assert internal.ragConfig.temperature == 0.25
+    assert internal.ragConfig.chunkMaxChars == 900
+
+    # Preserves existing ragConfig when omitted by older clients
+    preserved = svc.update_settings(
+        UpdateSettingsRequest(
+            aiBehavior=AIBehaviorSettings(strictness="strict", tone="friendly", alwaysShowCitations=True),
+            governance=GovernanceSettings(uploadPermission="leaders", remindStaleDocuments=True),
+        )
+    )
+    assert preserved.ragConfig.topK == 8
+
+    with pytest.raises(ValidationError):
+        RagConfigSettings(chunkMaxChars=500, chunkOverlapChars=500)

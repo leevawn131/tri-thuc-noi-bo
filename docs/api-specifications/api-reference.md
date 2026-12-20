@@ -12,17 +12,17 @@ Tất cả request từ Frontend đi qua **API Gateway** tại `http://localhost
 | `GET` | `/api/users` | `ADMIN` | Lấy danh sách tài khoản trong hệ thống. |
 | `POST` | `/api/users` | `ADMIN` | Tạo tài khoản mới (`fullName`, `email`, `title`, `role`, `department`, `password?`). |
 | `PUT` | `/api/users/{user_id}` | `ADMIN` | Cập nhật thông tin, vai trò, phòng ban, trạng thái (`ACTIVE`/`INACTIVE`) hoặc mật khẩu. |
-| `GET` | `/api/settings` | `ADMIN`, `KNOWLEDGE_MANAGER` | Lấy cấu hình hành vi AI, phân quyền upload và trạng thái nguồn ngoài. |
-| `PUT` | `/api/settings` | `ADMIN`, `KNOWLEDGE_MANAGER` | Lưu thay đổi `aiBehavior` (`strictness`, `tone`, `alwaysShowCitations`) và `governance`. |
+| `GET` | `/api/settings` | `ADMIN`, `KNOWLEDGE_MANAGER` | Lấy cấu hình hành vi AI, thông số RAG (`ragConfig`: 12 tham số Retrieval, LLM, Chunking & OCR), phân quyền upload và trạng thái nguồn ngoài. |
+| `PUT` | `/api/settings` | `ADMIN`, `KNOWLEDGE_MANAGER` | Lưu thay đổi `aiBehavior` (`strictness`, `tone`, `alwaysShowCitations`), `governance` và `ragConfig` (`topK`, `scoreThreshold`, `relativeScoreRatio`, `maxContextChunks`, `maxCitations`, `temperature`, `topP`, `numCtx`, `maxBullets`, `chunkMaxChars`, `chunkOverlapChars`, `ocrPdfDpi`). |
 
 ## 2. Document Service (qua API Gateway `/api/documents`)
 
 | Method | Endpoint | Quyền | Mô tả |
 |---|---|---|---|
-| `GET` | `/api/documents` | Authenticated | Danh sách tài liệu đã lọc theo `accessScope` của người dùng; hỗ trợ query `search`, `category`, `status`. |
-| `GET` | `/api/documents/{doc_id}` | Authenticated + Scope | Chi tiết tài liệu kèm `sections` và `processingLogs`. |
-| `POST` | `/api/documents/upload` | `ADMIN`, `KNOWLEDGE_MANAGER` (hoặc `all` nếu cấu hình cho phép) | Upload `multipart/form-data` (`file` ≤25MB, `title`, `category`, `access_scope`, `needs_ocr?` mặc định `false`). Frontend gửi song song tối đa 3 file/lần (tối đa 20 file/lô) qua endpoint này. |
-| `PUT` | `/api/documents/{doc_id}` | `ADMIN`, `KNOWLEDGE_MANAGER` | Cập nhật metadata / danh sách `sections` và kích hoạt tái lập chỉ mục Qdrant. |
+| `GET` | `/api/documents` | Authenticated | Danh sách văn bản đã lọc theo `accessScope` của người dùng; trả đầy đủ `documentCode`, `documentType`, `summary`, `issuingBody`, `issuedDate`, `effectiveFrom`, `effectiveTo`, `validityNote`, `validityStatus`, `validityLabel`, `signer`, `recipients`; hỗ trợ query `search`, `document_type`, `category`, `validity_status`, `status`. |
+| `GET` | `/api/documents/{doc_id}` | Authenticated + Scope | Chi tiết văn bản kèm metadata hành chính, `summary`, `sections` và `processingLogs`. |
+| `POST` | `/api/documents/upload` | `ADMIN`, `KNOWLEDGE_MANAGER` (hoặc `all` nếu cấu hình cho phép) | Upload `multipart/form-data` (`file` ≤25MB, `title`, `access_scope` thuộc `ALL` / `PHONG_DAO_TAO` / `PHONG_CT_HSSV` / `PHONG_KH_TC` / `KHOA_VIEN` / `ADMIN_ONLY`, `needs_ocr?` mặc định `false`, cùng các trường metadata tùy chọn). Hệ thống tự động OCR (kể cả phần đầu trang khi khuyết số/ngày đóng dấu), tự phân loại `documentType`, trích xuất metadata văn bản và sinh `summary` bằng AI. Frontend gửi song song tối đa 3 file/lần (tối đa 20 file/lô). |
+| `PUT` | `/api/documents/{doc_id}` | `ADMIN`, `KNOWLEDGE_MANAGER` | Cập nhật hồ sơ văn bản (`title`, `documentCode`, `documentType`, `summary`, `issuingBody`, `issuedDate`, `effectiveFrom`, `effectiveTo`, `validityNote`, `signer`, `recipients`, `accessScope`) / danh sách `sections` và kích hoạt tái lập chỉ mục Qdrant. |
 | `POST` | `/api/documents/{doc_id}/reprocess` | `ADMIN`, `KNOWLEDGE_MANAGER` | Đưa tài liệu vào hàng đợi xử lý lại toàn bộ từ file gốc MinIO; hỗ trợ body `{ forceOcr?: boolean }` hoặc query `?force_ocr=true` để ép chạy OCR toàn bộ trang. |
 | `DELETE` | `/api/documents/{doc_id}` | `ADMIN`, `KNOWLEDGE_MANAGER` | Xóa vector Qdrant, file MinIO và metadata PostgreSQL. |
 

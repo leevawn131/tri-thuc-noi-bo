@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Literal
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
 
 RoleCode = Literal["ADMIN", "KNOWLEDGE_MANAGER", "EMPLOYEE"]
@@ -38,7 +38,7 @@ class CreateUserRequest(BaseModel):
     email: EmailStr
     title: str = Field(default="", max_length=120)
     role: RoleCode = "EMPLOYEE"
-    department: str = Field(default="CSKH", min_length=1, max_length=80)
+    department: str = Field(default="Phòng Đào tạo", min_length=1, max_length=80)
     password: str | None = Field(default=None, min_length=6, max_length=128)
 
 
@@ -77,21 +77,49 @@ class GovernanceSettings(BaseModel):
     remindStaleDocuments: bool = True
 
 
+class RagConfigSettings(BaseModel):
+    """Fine-grained RAG pipeline parameters persisted in system settings."""
+
+    topK: int = Field(default=5, ge=1, le=20)
+    scoreThreshold: float = Field(default=0.30, ge=0.0, le=0.95)
+    relativeScoreRatio: float = Field(default=0.72, ge=0.0, le=1.0)
+    maxContextChunks: int = Field(default=3, ge=1, le=10)
+    maxCitations: int = Field(default=3, ge=1, le=10)
+    temperature: float = Field(default=0.10, ge=0.0, le=1.0)
+    topP: float = Field(default=0.90, ge=0.1, le=1.0)
+    numCtx: int = Field(default=4096, ge=1024, le=32768)
+    maxBullets: int = Field(default=6, ge=1, le=12)
+    chunkMaxChars: int = Field(default=700, ge=200, le=3000)
+    chunkOverlapChars: int = Field(default=120, ge=0, le=1000)
+    ocrPdfDpi: int = Field(default=200, ge=100, le=400)
+
+    @model_validator(mode="after")
+    def validate_chunk_overlap(self) -> "RagConfigSettings":
+        if self.chunkOverlapChars >= self.chunkMaxChars:
+            raise ValueError(
+                "Độ gối đầu đoạn (chunkOverlapChars) phải nhỏ hơn độ dài tối đa của mỗi đoạn (chunkMaxChars)."
+            )
+        return self
+
+
 class SystemSettingsResponse(BaseModel):
     dataSources: list[DataSourceItem]
     aiBehavior: AIBehaviorSettings
     governance: GovernanceSettings
+    ragConfig: RagConfigSettings = Field(default_factory=RagConfigSettings)
 
 
 class UpdateSettingsRequest(BaseModel):
     dataSources: list[DataSourceItem] | None = None
     aiBehavior: AIBehaviorSettings
     governance: GovernanceSettings
+    ragConfig: RagConfigSettings | None = None
 
 
 class InternalSettingsResponse(BaseModel):
     aiBehavior: AIBehaviorSettings
     governance: GovernanceSettings
+    ragConfig: RagConfigSettings = Field(default_factory=RagConfigSettings)
 
 
 class UserStatsResponse(BaseModel):

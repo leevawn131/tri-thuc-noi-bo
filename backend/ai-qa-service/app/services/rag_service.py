@@ -28,9 +28,9 @@ def build_refusal_payload(strictness: str = "strict") -> dict[str, Any]:
             else "Hiện chưa có tài liệu liên quan trực tiếp đến câu hỏi này. Bạn có thể thử:"
         ),
         "bullets": [
-            "Diễn đạt câu hỏi bằng từ khóa cụ thể hơn hoặc nêu rõ sản phẩm, quy trình cần tra cứu.",
-            "Kiểm tra xem tài liệu nội bộ liên quan đã được tải lên và ở trạng thái “AI đã học xong” hay chưa.",
-            "Liên hệ Quản lý tri thức hoặc Quản trị viên nếu bạn cần quyền xem tài liệu thuộc phạm vi hạn chế.",
+            "Diễn đạt câu hỏi bằng từ khóa cụ thể hơn hoặc nêu rõ quy định, kế hoạch, thủ tục đào tạo cần tra cứu.",
+            "Kiểm tra xem văn bản nội bộ liên quan đã được tải lên và ở trạng thái “AI đã học xong” hay chưa.",
+            "Liên hệ Quản lý tri thức hoặc Quản trị viên nếu bạn cần quyền xem văn bản thuộc phạm vi đơn vị hạn chế.",
         ],
         "citations": [],
     }
@@ -87,13 +87,18 @@ def is_refusal_response(text: str) -> bool:
     return False
 
 
-def filter_relevant_chunks(chunks: list[dict], min_threshold: float = 0.30) -> list[dict]:
+def filter_relevant_chunks(
+    chunks: list[dict],
+    min_threshold: float = 0.30,
+    relative_ratio: float = 0.72,
+    max_chunks: int = 3,
+) -> list[dict]:
     if not chunks:
         return []
     top_score = float(chunks[0].get("score", 0.0))
-    cutoff = max(min_threshold, top_score * 0.72)
+    cutoff = max(min_threshold, top_score * relative_ratio)
     filtered = [ch for ch in chunks if float(ch.get("score", 0.0)) >= cutoff]
-    return filtered[:3]
+    return filtered[: max(1, max_chunks)]
 
 
 def build_rag_prompts(question: str, chunks: list[dict], ai_behavior: dict) -> tuple[str, str]:
@@ -109,12 +114,12 @@ def build_rag_prompts(question: str, chunks: list[dict], ai_behavior: dict) -> t
     flex_rule = (
         "Không tự suy diễn thêm ngoài dữ liệu gốc."
         if strictness == "strict"
-        else "Dựa trên dữ liệu gốc, có thể bổ sung 1 gạch đầu dòng cuối gợi ý mẫu câu trả lời mềm mỏng cho khách hàng."
+        else "Dựa trên dữ liệu gốc, có thể bổ sung 1 gạch đầu dòng cuối gợi ý hướng dẫn hoặc cách giải đáp rõ ràng cho sinh viên/người học."
     )
 
     system_prompt = (
-        "Bạn là Trợ lý tri thức nội bộ KnowDesk AI. "
-        "Nhiệm vụ: trả lời câu hỏi của nhân viên bằng tiếng Việt.\n"
+        "Bạn là Trợ lý tri thức nội bộ Trường Đại học Vinh (KnowDesk AI). "
+        "Nhiệm vụ: trả lời câu hỏi của cán bộ, giảng viên và sinh viên bằng tiếng Việt.\n"
         "QUY TẮC BẮT BUỘC:\n"
         "1. CHỈ sử dụng sự thật có trong phần NGỮ CẢNH TÀI LIỆU. Tuyệt đối không bịa đặt số liệu hoặc quy định.\n"
         f"2. {tone_instruction} {flex_rule}\n"
@@ -136,13 +141,21 @@ def build_rag_prompts(question: str, chunks: list[dict], ai_behavior: dict) -> t
 
     user_prompt = (
         f"NGỮ CẢNH TÀI LIỆU:\n{context_text}\n\n"
-        f"CÂU HỎI CỦA NHÂN VIÊN:\n{question}\n\n"
+        f"CÂU HỎI TRA CỨU:\n{question}\n\n"
         "Hãy trả lời theo đúng quy tắc trên."
     )
     return system_prompt, user_prompt
 
 
-def parse_llm_answer(raw_text: str, chunks: list[dict], always_show_citations: bool, strictness: str) -> dict[str, Any]:
+def parse_llm_answer(
+    raw_text: str,
+    chunks: list[dict],
+    always_show_citations: bool,
+    strictness: str,
+    *,
+    max_citations: int = 3,
+    max_bullets: int = 6,
+) -> dict[str, Any]:
     cleaned = strip_thinking_tags(raw_text)
     if not cleaned or is_refusal_response(cleaned):
         return build_refusal_payload(strictness)
@@ -194,20 +207,20 @@ def parse_llm_answer(raw_text: str, chunks: list[dict], always_show_citations: b
                     "excerpt": excerpt,
                 }
             )
-            if len(citations) >= 3:
+            if len(citations) >= max(1, max_citations):
                 break
 
     primary_doc = chunks[0]["doc_title"]
     return {
         "grounded": True,
-        "badgeLabel": "Khớp trực tiếp quy định công ty",
+        "badgeLabel": "Khớp trực tiếp văn bản Trường ĐH Vinh",
         "lead": lead,
         "summary": (
             f"Thông tin được đối chiếu từ {len(citations)} nguồn tài liệu nội bộ:"
             if citations
             else f"Thông tin được đối chiếu từ tài liệu “{primary_doc}”:"
         ),
-        "bullets": bullets[:6],
+        "bullets": bullets[: max(1, max_bullets)],
         "citations": citations,
     }
 
@@ -235,13 +248,43 @@ async def check_ollama_status() -> dict[str, Any]:
         }
 
 
+def _clamp_int(val: Any, default: int, low: int, high: int) -> int:
+    try:
+        return max(low, min(high, int(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _clamp_float(val: Any, default: float, low: float, high: float) -> float:
+    try:
+        return max(low, min(high, float(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _resolve_rag_runtime_config(raw_cfg: dict[str, Any], settings: Any, strictness: str) -> dict[str, Any]:
+    default_temp = 0.1 if strictness == "strict" else 0.3
+    return {
+        "top_k": _clamp_int(raw_cfg.get("topK"), settings.retrieval_top_k, 1, 20),
+        "score_threshold": _clamp_float(raw_cfg.get("scoreThreshold"), settings.retrieval_score_threshold, 0.0, 0.95),
+        "relative_ratio": _clamp_float(raw_cfg.get("relativeScoreRatio"), 0.72, 0.0, 1.0),
+        "max_context_chunks": _clamp_int(raw_cfg.get("maxContextChunks"), 3, 1, 10),
+        "max_citations": _clamp_int(raw_cfg.get("maxCitations"), 3, 1, 10),
+        "temperature": _clamp_float(raw_cfg.get("temperature"), default_temp, 0.0, 1.0),
+        "top_p": _clamp_float(raw_cfg.get("topP"), 0.90, 0.1, 1.0),
+        "num_ctx": _clamp_int(raw_cfg.get("numCtx"), 4096, 1024, 32768),
+        "max_bullets": _clamp_int(raw_cfg.get("maxBullets"), 6, 1, 12),
+    }
+
+
 class RagOrchestrator:
     async def ask(self, *, question: str, conversation_id: str | None, user: AuthUser) -> dict[str, Any]:
         settings = get_settings()
         headers = {"X-Internal-Token": settings.internal_service_token}
 
-        # 1. Fetch AI behavior settings from identity-service
+        # 1. Fetch AI behavior & RAG settings from identity-service
         ai_behavior = {"strictness": "strict", "tone": "friendly", "alwaysShowCitations": True}
+        raw_rag_config: dict[str, Any] = {}
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 s_resp = await client.get(
@@ -249,12 +292,15 @@ class RagOrchestrator:
                     headers=headers,
                 )
                 if s_resp.status_code == 200:
-                    ai_behavior = s_resp.json().get("aiBehavior", ai_behavior)
+                    payload_json = s_resp.json()
+                    ai_behavior = payload_json.get("aiBehavior", ai_behavior)
+                    raw_rag_config = payload_json.get("ragConfig") or {}
         except Exception:
             pass
 
         strictness = ai_behavior.get("strictness", "strict")
         always_show_citations = bool(ai_behavior.get("alwaysShowCitations", True))
+        rag_cfg = _resolve_rag_runtime_config(raw_rag_config, settings, strictness)
 
         # 2. Embed user question via embedding-service
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -281,14 +327,16 @@ class RagOrchestrator:
                         "query_vector": query_vector,
                         "user_role": user.role,
                         "user_department": user.department,
-                        "top_k": settings.retrieval_top_k,
-                        "score_threshold": settings.retrieval_score_threshold,
+                        "top_k": rag_cfg["top_k"],
+                        "score_threshold": rag_cfg["score_threshold"],
                     },
                 )
                 ret_resp.raise_for_status()
                 chunks = filter_relevant_chunks(
                     ret_resp.json().get("results") or [],
-                    min_threshold=settings.retrieval_score_threshold,
+                    min_threshold=rag_cfg["score_threshold"],
+                    relative_ratio=rag_cfg["relative_ratio"],
+                    max_chunks=rag_cfg["max_context_chunks"],
                 )
             except HTTPException:
                 raise
@@ -306,7 +354,11 @@ class RagOrchestrator:
             ollama_body: dict[str, Any] = {
                 "model": settings.ollama_llm_model,
                 "stream": False,
-                "options": {"temperature": 0.1 if strictness == "strict" else 0.3},
+                "options": {
+                    "temperature": rag_cfg["temperature"],
+                    "top_p": rag_cfg["top_p"],
+                    "num_ctx": rag_cfg["num_ctx"],
+                },
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -344,6 +396,8 @@ class RagOrchestrator:
                 chunks,
                 always_show_citations=always_show_citations,
                 strictness=strictness,
+                max_citations=rag_cfg["max_citations"],
+                max_bullets=rag_cfg["max_bullets"],
             )
 
         # 5. Best-effort increment citation_count on document-service

@@ -2,8 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Modal from '../../components/Modal.jsx';
 import Button from '../../components/Button.jsx';
 import StatusBadge from '../../components/StatusBadge.jsx';
-import { ACCESS_SCOPES, DOCUMENT_CATEGORIES } from '../../services/mockData.js';
+import { ACCESS_SCOPES } from '../../services/mockData.js';
 import { IS_MOCK_MODE } from '../../services/apiClient.js';
+import { getFileVisual } from '../../utils/fileVisuals.js';
 
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
 const MAX_BATCH_FILES = 20;
@@ -44,7 +45,6 @@ export function UploadDocumentModal({
   initialFiles = [],
 }) {
   const fileInputRef = useRef(null);
-  const [category, setCategory] = useState(DOCUMENT_CATEGORIES[0]);
   const [accessScope, setAccessScope] = useState('ALL');
   const [mockQuickTitle, setMockQuickTitle] = useState('');
   const [items, setItems] = useState([]);
@@ -96,7 +96,9 @@ export function UploadDocumentModal({
       messages.push(`Đã bỏ qua ${duplicateCount} tệp trùng trong danh sách.`);
     }
     if (overflowCount > 0) {
-      messages.push(`Tối đa ${MAX_BATCH_FILES} tệp mỗi lần tải (đã bỏ qua ${overflowCount} tệp vượt giới hạn).`);
+      messages.push(
+        `Tối đa ${MAX_BATCH_FILES} tệp mỗi lần tải (đã bỏ qua ${overflowCount} tệp vượt giới hạn).`
+      );
     }
     setNotice(messages.join(' '));
   }, []);
@@ -129,7 +131,6 @@ export function UploadDocumentModal({
 
   function handleResetAndClose() {
     if (submitting) return;
-    setCategory(DOCUMENT_CATEGORIES[0]);
     setAccessScope('ALL');
     setMockQuickTitle('');
     setItems([]);
@@ -190,7 +191,6 @@ export function UploadDocumentModal({
         try {
           const created = await onUploadFile({
             title: item.title.trim(),
-            category,
             accessScope,
             file: item.file,
           });
@@ -238,7 +238,6 @@ export function UploadDocumentModal({
     }
 
     if (totalUnresolved === 0 && batchSuccess > 0) {
-      setCategory(DOCUMENT_CATEGORIES[0]);
       setAccessScope('ALL');
       setMockQuickTitle('');
       setItems([]);
@@ -268,7 +267,6 @@ export function UploadDocumentModal({
       try {
         const created = await onUploadFile({
           title: mockQuickTitle.trim(),
-          category,
           accessScope,
           file: null,
         });
@@ -333,15 +331,15 @@ export function UploadDocumentModal({
       subtitle={`Hỗ trợ tối đa ${MAX_BATCH_FILES} tệp mỗi lần (tối đa 25MB/tệp)`}
       maxWidth="max-w-xl"
     >
-      <form onSubmit={handleFormSubmit} className="flex flex-col gap-gutter-md">
+      <form onSubmit={handleFormSubmit} className="flex flex-col gap-4">
         {error && (
-          <div className="rounded bg-light-error-container text-light-on-error-container px-gutter-md py-gutter-sm font-label text-label-sm">
+          <div className="rounded-xl bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 text-rose-800 dark:text-rose-200 px-3.5 py-2.5 font-label text-label-sm">
             {error}
           </div>
         )}
 
         {notice && (
-          <div className="rounded bg-light-surface-container text-light-on-surface-variant px-gutter-md py-gutter-sm font-label text-label-sm">
+          <div className="rounded-xl bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/30 text-blue-900 dark:text-blue-200 px-3.5 py-2.5 font-label text-label-sm">
             {notice}
           </div>
         )}
@@ -360,27 +358,29 @@ export function UploadDocumentModal({
               appendFiles(e.dataTransfer?.files);
             }
           }}
-          className={`rounded-md border-2 border-dashed p-gutter-md transition-colors duration-state-change flex flex-col gap-gutter-sm ${
+          className={`rounded-2xl border-2 border-dashed p-4 transition-all duration-state-change flex flex-col gap-3 ${
             isDraggingOver
-              ? 'bg-light-surface-container border-light-primary'
-              : 'bg-light-surface-container-low border-light-outline-variant'
+              ? 'bg-blue-50/70 dark:bg-blue-500/15 border-blue-500'
+              : 'bg-slate-50/80 dark:bg-slate-900/60 border-slate-300 dark:border-slate-700'
           }`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
-            <div className="flex items-center gap-gutter-sm">
-              <span className="material-symbols-outlined text-[22px] text-light-primary" aria-hidden="true">
-                upload_file
-              </span>
-              <div className="flex flex-col">
-                <span className="font-label text-label-md text-light-on-surface">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                  upload_file
+                </span>
+              </div>
+              <div className="flex flex-col min-w-0">
+                <span className="font-label text-label-md text-slate-900 dark:text-white">
                   Kéo thả nhiều tệp vào đây hoặc chọn từ máy
                 </span>
-                <span className="font-body text-label-sm text-light-outline">
+                <span className="font-body text-label-sm text-slate-500 dark:text-slate-400">
                   PDF, Word (.docx), TXT, Excel (.xlsx), ảnh PNG/JPG — chọn nhiều lượt được cộng dồn
                 </span>
               </div>
             </div>
-            <label className="inline-flex items-center">
+            <label className="inline-flex items-center shrink-0">
               <input
                 ref={fileInputRef}
                 id="upload-batch-files"
@@ -396,10 +396,10 @@ export function UploadDocumentModal({
                 className="sr-only"
               />
               <span
-                className={`font-label text-label-sm px-3 py-1.5 rounded border transition-colors ${
+                className={`font-label text-label-sm px-3.5 py-2 rounded-xl border transition-colors ${
                   submitting || items.length >= MAX_BATCH_FILES
-                    ? 'bg-light-surface-container text-light-outline border-light-outline-variant cursor-not-allowed'
-                    : 'bg-light-surface-container-lowest text-light-primary border-light-outline-variant hover:bg-light-surface-container cursor-pointer'
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 border-slate-200 dark:border-slate-700 cursor-not-allowed'
+                    : 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 border-slate-200 dark:border-slate-700 hover:bg-blue-50/50 dark:hover:bg-slate-800 cursor-pointer shadow-2xs'
                 }`}
               >
                 + Chọn nhiều tệp ({items.length}/{MAX_BATCH_FILES})
@@ -410,69 +410,79 @@ export function UploadDocumentModal({
 
         {/* File Queue List */}
         {items.length > 0 ? (
-          <div className="flex flex-col gap-gutter-xs">
+          <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between">
-              <span className="font-label text-label-md text-light-on-surface">
+              <span className="font-label text-label-md text-slate-900 dark:text-slate-100">
                 Danh sách tài liệu ({items.length} tệp)
               </span>
               {!submitting && items.some((i) => i.status !== 'success') && (
                 <button
                   type="button"
                   onClick={() => setItems((prev) => prev.filter((i) => i.status === 'success'))}
-                  className="font-label text-label-sm text-light-outline hover:text-light-error transition-colors"
+                  className="font-label text-label-sm text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 transition-colors"
                 >
                   Xóa tệp chưa tải
                 </button>
               )}
             </div>
 
-            <ul className="max-h-64 overflow-y-auto flex flex-col gap-gutter-xs pr-1">
-              {items.map((item, idx) => (
-                <li
-                  key={item.key}
-                  className="rounded border border-light-outline-variant bg-light-surface-container-lowest p-gutter-sm flex flex-col gap-1.5"
-                >
-                  <div className="flex items-center gap-gutter-sm">
-                    <input
-                      id={`upload-title-${idx}`}
-                      name={`uploadTitle_${idx}`}
-                      type="text"
-                      value={item.title}
-                      disabled={submitting || item.status === 'success' || item.status === 'invalid'}
-                      aria-label={`Tên tài liệu cho ${item.file.name}`}
-                      onChange={(e) => handleItemTitleChange(item.key, e.target.value)}
-                      placeholder="Nhập tên tài liệu..."
-                      className="flex-1 min-w-0 rounded bg-light-surface-container-low border border-light-outline-variant px-2.5 py-1 font-body text-body-md text-light-on-surface focus:bg-light-surface-container-lowest focus:border-light-primary focus:outline-none disabled:opacity-70"
-                    />
-                    <span className="font-mono text-mono-sm text-light-outline shrink-0 tabular-nums">
-                      {formatBytes(item.file.size)}
-                    </span>
-                    <div className="shrink-0">{renderItemStatusBadge(item)}</div>
-                    <button
-                      type="button"
-                      disabled={submitting || item.status === 'success'}
-                      aria-label={`Gỡ tệp ${item.file.name}`}
-                      onClick={() => handleRemoveItem(item.key)}
-                      className="w-7 h-7 rounded inline-flex items-center justify-center text-light-outline hover:bg-light-error-container hover:text-light-on-error-container disabled:opacity-35 disabled:pointer-events-none transition-colors shrink-0"
-                    >
-                      <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                        close
+            <ul className="max-h-60 overflow-y-auto flex flex-col gap-2 pr-1">
+              {items.map((item, idx) => {
+                const visual = getFileVisual(item.file.name);
+                return (
+                  <li
+                    key={item.key}
+                    className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/60 p-2.5 flex flex-col gap-1.5"
+                  >
+                    <div className="flex items-center gap-2">
+                      <div
+                        className={`w-8 h-8 rounded-lg ring-1 ring-inset flex items-center justify-center shrink-0 ${visual.bgCls} ${visual.textCls} ${visual.ringCls}`}
+                      >
+                        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                          {visual.icon}
+                        </span>
+                      </div>
+                      <input
+                        id={`upload-title-${idx}`}
+                        name={`uploadTitle_${idx}`}
+                        type="text"
+                        value={item.title}
+                        disabled={submitting || item.status === 'success' || item.status === 'invalid'}
+                        aria-label={`Tên tài liệu cho ${item.file.name}`}
+                        onChange={(e) => handleItemTitleChange(item.key, e.target.value)}
+                        placeholder="Nhập tên tài liệu..."
+                        className="flex-1 min-w-0 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none disabled:opacity-65"
+                      />
+                      <span className="hidden sm:inline font-mono text-[11px] text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
+                        {formatBytes(item.file.size)}
                       </span>
-                    </button>
-                  </div>
-                  {item.error && (
-                    <span className="font-label text-label-sm text-light-error">
-                      {item.error}
-                    </span>
-                  )}
-                </li>
-              ))}
+                      <div className="shrink-0">{renderItemStatusBadge(item)}</div>
+                      <button
+                        type="button"
+                        disabled={submitting || item.status === 'success'}
+                        aria-label={`Gỡ tệp ${item.file.name}`}
+                        onClick={() => handleRemoveItem(item.key)}
+                        className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-35 disabled:pointer-events-none transition-colors shrink-0"
+                      >
+                        <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+                          close
+                        </span>
+                      </button>
+                    </div>
+                    {item.error && (
+                      <span className="font-label text-label-sm text-rose-600 dark:text-rose-400 pl-10">
+                        {item.error}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           </div>
         ) : (
           IS_MOCK_MODE && (
-            <label className="flex flex-col gap-gutter-xs">
-              <span className="font-label text-label-md text-light-on-surface">
+            <label className="flex flex-col gap-1.5" htmlFor="upload-mock-quick-title">
+              <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
                 Hoặc nhập nhanh 1 tên tài liệu demo
               </span>
               <input
@@ -482,37 +492,17 @@ export function UploadDocumentModal({
                 value={mockQuickTitle}
                 onChange={(e) => setMockQuickTitle(e.target.value)}
                 placeholder="Ví dụ: Quy định tích điểm thành viên 2026.pdf"
-                className="w-full rounded bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface placeholder:text-light-outline focus:border-light-primary focus:ring-2 focus:ring-light-primary/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               />
             </label>
           )
         )}
 
-        {/* Batch Metadata (Category & AccessScope) */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
-          <label className="flex flex-col gap-gutter-xs">
-            <span className="font-label text-label-md text-light-on-surface">
-              Danh mục áp dụng chung
-            </span>
-            <select
-              id="upload-batch-category"
-              name="category"
-              value={category}
-              disabled={submitting}
-              onChange={(e) => setCategory(e.target.value)}
-              className="w-full rounded bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-2 focus:ring-light-primary/20 focus:outline-none disabled:opacity-60"
-            >
-              {DOCUMENT_CATEGORIES.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="flex flex-col gap-gutter-xs">
-            <span className="font-label text-label-md text-light-on-surface">
-              Phạm vi nhân viên được xem
+        {/* Access Scope */}
+        <div className="flex flex-col gap-3">
+          <label className="flex flex-col gap-1.5" htmlFor="upload-batch-scope">
+            <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+              Phạm vi đơn vị / người dùng được xem
             </span>
             <select
               id="upload-batch-scope"
@@ -520,7 +510,7 @@ export function UploadDocumentModal({
               value={accessScope}
               disabled={submitting}
               onChange={(e) => setAccessScope(e.target.value)}
-              className="w-full rounded bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-2 focus:ring-light-primary/20 focus:outline-none disabled:opacity-60"
+              className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 pl-3.5 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none disabled:opacity-60"
             >
               {ACCESS_SCOPES.map((scope) => (
                 <option key={scope.value} value={scope.value}>
@@ -529,44 +519,53 @@ export function UploadDocumentModal({
               ))}
             </select>
           </label>
+          <p className="font-body text-label-sm text-slate-500 dark:text-slate-400">
+            Mẹo: Giữ nguyên tên tệp mặc định trong danh sách nếu muốn hệ thống tự cập nhật tiêu đề chính thức trích xuất từ nội dung văn bản.
+          </p>
         </div>
 
-        {/* Automatic OCR Notice (replaces manual OCR checkbox) */}
-        <div className="flex items-start gap-gutter-sm bg-light-surface-container-low border border-light-outline-variant/60 rounded p-gutter-sm">
-          <span className="material-symbols-outlined text-[20px] text-light-primary mt-0.5 shrink-0" aria-hidden="true">
-            document_scanner
+        {/* Automatic AI Extraction & OCR Notice */}
+        <div className="flex items-start gap-3 bg-blue-50/60 dark:bg-blue-500/10 border border-blue-200/70 dark:border-blue-500/25 rounded-xl p-3">
+          <span
+            className="material-symbols-outlined text-[20px] text-blue-600 dark:text-blue-400 mt-0.5 shrink-0"
+            aria-hidden="true"
+          >
+            auto_awesome
           </span>
-          <div className="flex flex-col">
-            <span className="font-label text-label-md text-light-on-surface">
-              Tự động nhận diện bản scan &amp; OCR thông minh
+          <div className="flex flex-col gap-0.5">
+            <span className="font-label text-label-md text-slate-900 dark:text-white">
+              Tự động OCR, phân loại văn bản &amp; trích xuất tóm tắt AI
             </span>
-            <span className="font-body text-label-sm text-light-outline">
-              Hệ thống tự động nhận diện ảnh chụp và các trang PDF bản scan hoặc lỗi font để chạy OCR khi cần.
+            <span className="font-body text-label-sm text-slate-600 dark:text-slate-300">
+              Hệ thống tự nhận diện bản scan/dấu số đầu trang (OCR), phân loại{' '}
+              <strong>Loại văn bản</strong> và tự điền <strong>Mã văn bản, Đơn vị ban hành, Ngày ban hành, Thời hạn, Người ký, Nơi nhận</strong> cùng <strong>Tóm tắt nội dung</strong>.
             </span>
           </div>
         </div>
 
         {/* Upload Progress Bar */}
         {(submitting || (hasFinishedBatch && progress.total > 0)) && (
-          <div className="flex flex-col gap-1">
-            <div className="flex items-center justify-between font-label text-label-sm text-light-on-surface-variant">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between font-label text-label-sm text-slate-600 dark:text-slate-300">
               <span>
                 {submitting
                   ? `Đang tải lên ${progress.done} / ${progress.total} tệp...`
-                  : `Hoàn tất lượt tải: ${counts.success} vào hàng đợi${counts.failed > 0 ? `, ${counts.failed} lỗi` : ''}`}
+                  : `Hoàn tất lượt tải: ${counts.success} vào hàng đợi${
+                      counts.failed > 0 ? `, ${counts.failed} lỗi` : ''
+                    }`}
               </span>
-              <span className="tabular-nums">{progressPct}%</span>
+              <span className="font-mono tabular-nums">{progressPct}%</span>
             </div>
-            <div className="w-full h-2 rounded-full bg-light-surface-container overflow-hidden">
+            <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
               <div
-                className="h-full bg-light-primary transition-all duration-300"
+                className="h-full bg-gradient-to-r from-blue-600 to-indigo-600 transition-all duration-300"
                 style={{ width: `${progressPct}%` }}
               />
             </div>
           </div>
         )}
 
-        <footer className="flex flex-wrap items-center justify-end gap-gutter-sm pt-gutter-sm">
+        <footer className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
           <Button variant="secondary" onClick={handleResetAndClose} disabled={submitting}>
             {hasFinishedBatch ? 'Đóng' : 'Hủy'}
           </Button>

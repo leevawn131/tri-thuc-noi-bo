@@ -22,7 +22,7 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-light-inverse-surface/50 flex items-center justify-center p-gutter-lg"
+      className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-6 animate-fade-in"
       role="dialog"
       aria-modal="true"
       aria-labelledby="modal-title"
@@ -31,22 +31,31 @@ export function Modal({
       }}
     >
       <div
-        className={`animate-surface-enter bg-light-surface-container-lowest border border-light-outline-variant rounded-lg ${maxWidth} w-full p-gutter-lg flex flex-col gap-gutter-md max-h-[90vh] overflow-y-auto`}
+        className={`animate-surface-enter bg-white dark:bg-[#0F1523] border border-slate-200 dark:border-slate-800 rounded-t-2xl sm:rounded-2xl shadow-modal ${maxWidth} w-full flex flex-col max-h-[90dvh] overflow-hidden`}
       >
-        <header className="flex items-start justify-between gap-gutter-md pb-gutter-sm border-b border-light-outline-variant">
-          <div className="flex flex-col gap-gutter-xs">
-            <h2 id="modal-title" className="font-title text-title-lg text-light-on-surface">
+        <div className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0" aria-hidden="true">
+          <span className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700" />
+        </div>
+
+        <header className="px-5 sm:px-6 pt-3 sm:pt-5 pb-4 border-b border-slate-200/80 dark:border-slate-800 flex items-start justify-between gap-4 shrink-0">
+          <div className="flex flex-col gap-1 min-w-0">
+            <h2
+              id="modal-title"
+              className="font-title text-title-lg text-slate-900 dark:text-slate-100 truncate"
+            >
               {title}
             </h2>
             {subtitle && (
-              <span className="font-mono text-mono-sm text-light-outline">{subtitle}</span>
+              <span className="font-mono text-mono-sm text-slate-500 dark:text-slate-400">
+                {subtitle}
+              </span>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Đóng hộp thoại"
-            className="inline-flex items-center justify-center w-9 h-9 rounded text-light-on-surface-variant hover:bg-light-surface-container-low hover:text-light-on-surface transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary shrink-0"
+            className="inline-flex items-center justify-center w-8 h-8 rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 shrink-0"
           >
             <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
               close
@@ -54,10 +63,10 @@ export function Modal({
           </button>
         </header>
 
-        <div>{children}</div>
+        <div className="px-5 sm:px-6 py-4 overflow-y-auto flex-1">{children}</div>
 
         {footer && (
-          <footer className="flex items-center justify-end gap-gutter-sm pt-gutter-sm">
+          <footer className="px-5 sm:px-6 py-4 border-t border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 flex flex-wrap items-center justify-end gap-2.5 shrink-0 pb-safe">
             {footer}
           </footer>
         )}
