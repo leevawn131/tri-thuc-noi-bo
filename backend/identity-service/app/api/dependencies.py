@@ -38,7 +38,11 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token không hợp lệ.",
         )
-    return service.get_current_user(str(user_id))
+    token_ver = claims.get("token_version")
+    return service.get_current_user(
+        str(user_id),
+        expected_token_version=int(token_ver) if token_ver is not None else None,
+    )
 
 
 def require_roles(*allowed_roles: str) -> Callable[[UserResponse], UserResponse]:

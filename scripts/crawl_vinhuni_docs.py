@@ -706,8 +706,99 @@ async def crawl_all(
     return 0
 
 
+SUPPORTED_INGEST_EXTENSIONS = {".pdf", ".docx", ".txt", ".xlsx", ".png", ".jpg", ".jpeg"}
+MAX_INGEST_FILE_BYTES = 50 * 1024 * 1024
+
+
+def import_manifest_offline(manifest_path: Path, stage_dir: Path) -> dict:
+    """Validate an existing manifest offline into a PENDING_REVIEW staging package.
+
+    Zero network calls, zero DB writes, zero modification to source files.
+    Detects unsupported formats, oversized files, missing files, exact SHA-256 duplicates,
+    and potential superseding versions sharing the same article_url or title stem.
+    """
+    rows = json.loads(manifest_path.read_text(encoding="utf-8"))
+    source_root = manifest_path.parent
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    seen_hashes: dict[str, str] = {}
+    seen_titles: dict[str, list[str]] = {}
+    staged: list[dict] = []
+    skipped: list[dict] = []
+
+    for row in rows:
+        rel_path = row.get("local_path") or ""
+        if not rel_path:
+            skipped.append({"filename": row.get("filename", ""), "reason": "NO_LOCAL_PATH", "file_url": row.get("file_url", "")})
+            continue
+        fp = source_root / rel_path
+        if not fp.exists() or not fp.is_file():
+            skipped.append({"filename": row.get("filename", ""), "reason": "FILE_MISSING", "local_path": rel_path})
+            continue
+        ext = fp.suffix.lower()
+        if ext not in SUPPORTED_INGEST_EXTENSIONS:
+            skipped.append({"filename": fp.name, "reason": f"UNSUPPORTED_EXT:{ext or 'none'}", "local_path": rel_path})
+            continue
+        size = fp.stat().st_size
+        if size <= 0:
+            skipped.append({"filename": fp.name, "reason": "EMPTY_FILE", "local_path": rel_path})
+            continue
+        if size > MAX_INGEST_FILE_BYTES:
+            skipped.append({"filename": fp.name, "reason": f"OVERSIZED:{size}", "local_path": rel_path})
+            continue
+
+        h = hashlib.sha256()
+        with fp.open("rb") as fh:
+            for block in iter(lambda: fh.read(65536), b""):
+                h.update(block)
+        digest = h.hexdigest()
+        if digest in seen_hashes:
+            skipped.append({
+                "filename": fp.name,
+                "reason": "DUPLICATE_CONTENT_HASH",
+                "duplicate_of": seen_hashes[digest],
+                "content_hash": digest,
+            })
+            continue
+        seen_hashes[digest] = rel_path
+
+        title_key = re.sub(r"\s+", " ", (row.get("article_title") or fp.stem).strip().lower())
+        possible_supersedes = seen_titles.get(title_key, [])
+        seen_titles.setdefault(title_key, []).append(digest)
+
+        staged.append({
+            "manifest_key": f"{row.get('category_code', '')}:{digest[:16]}",
+            "local_path": rel_path,
+            "filename": fp.name,
+            "extension": ext,
+            "size_bytes": size,
+            "content_hash": digest,
+            "article_title": row.get("article_title", ""),
+            "article_url": row.get("article_url", ""),
+            "file_url": row.get("file_url", ""),
+            "folder": row.get("folder", ""),
+            "workflow_status": "PENDING_REVIEW",
+            "review_status": "NEEDS_REVIEW",
+            "potential_version_group_hashes": list(possible_supersedes),
+        })
+
+    out_json = stage_dir / "staging_manifest.json"
+    summary = {
+        "source_manifest": str(manifest_path),
+        "total_rows": len(rows),
+        "staged_ready": len(staged),
+        "skipped_count": len(skipped),
+        "duplicate_count": sum(1 for s in skipped if s["reason"] == "DUPLICATE_CONTENT_HASH"),
+        "potential_versions_count": sum(1 for st in staged if st["potential_version_group_hashes"]),
+        "staged": staged,
+        "skipped": skipped,
+    }
+    out_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    return summary
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Thu thập toàn bộ văn bản công khai từ vinhuni.edu.vn")
+    parser = argparse.ArgumentParser(description="Thu thập toàn bộ văn bản công khai từ vinhuni.edu.vn hoặc nhập manifest ngoại tuyến")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_DIR, help="Thư mục lưu tệp tải về")
     parser.add_argument("--concurrency", type=int, default=4, help="Số kết nối tải đồng thời (mặc định: 4)")
     parser.add_argument("--max-pages", type=int, default=None, help="Giới hạn số trang tối đa mỗi chuyên mục")
@@ -717,7 +808,24 @@ def main() -> int:
         default=None,
         help="Lọc theo mã chuyên mục cách nhau bằng dấu phẩy (vd: c08.01,c19)",
     )
+    parser.add_argument(
+        "--import-manifest",
+        type=Path,
+        default=None,
+        help="Chế độ NGOẠI TUYẾN: đọc manifest.json sẵn có và xuất vùng chờ duyệt PENDING_REVIEW (không gọi mạng).",
+    )
+    parser.add_argument(
+        "--stage-dir",
+        type=Path,
+        default=Path("data/staging-import"),
+        help="Thư mục xuất staging_manifest.json khi dùng --import-manifest.",
+    )
     args = parser.parse_args()
+
+    if args.import_manifest is not None:
+        summary = import_manifest_offline(args.import_manifest, args.stage_dir)
+        print(json.dumps({k: v for k, v in summary.items() if k not in {"staged", "skipped"}}, ensure_ascii=False, indent=2))
+        return 0
 
     cat_filter = (
         {c.strip() for c in args.categories.split(",") if c.strip()} if args.categories else None

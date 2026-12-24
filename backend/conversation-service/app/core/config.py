@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     postgres_user: str = "knowdesk"
     postgres_password: str = "knowdesk_password"
 
+    identity_service_url: str = "http://identity-service:8001"
+    document_service_url: str = "http://document-service:8002"
+
     jwt_secret: str = "knowdesk-dev-jwt-secret-change-in-production-2026"
     jwt_algorithm: str = "HS256"
     internal_service_token: str = "knowdesk-internal-service-token-change-me"

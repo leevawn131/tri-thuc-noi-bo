@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useAuth } from '../../contexts/AuthContext.jsx';
 import { useKnowledge } from '../../contexts/KnowledgeContext.jsx';
 import { ACCESS_SCOPES, DOCUMENT_TYPES } from '../../services/mockData.js';
 import Button from '../../components/Button.jsx';
@@ -10,15 +11,27 @@ import { IS_MOCK_MODE } from '../../services/apiClient.js';
 import { getFileVisual } from '../../utils/fileVisuals.js';
 import {
   computeValidityClient,
+  formatProcessingError,
   getDocTypeBadgeClass,
+  getReviewBadgeMeta,
   getValidityBadgeTone,
+  getWorkflowBadgeMeta,
 } from '../../utils/documentMetadata.js';
+import { documentService } from '../../services/documentService.js';
 
 export function DocumentDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { documents, getDocumentDetail, updateDocument, reprocessDocument, deleteDocument } =
-    useKnowledge();
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'ADMIN';
+  const {
+    documents,
+    getDocumentDetail,
+    updateDocument,
+    updateDocumentWorkflow,
+    reprocessDocument,
+    deleteDocument,
+  } = useKnowledge();
 
   const doc = documents.find((d) => d.id === id);
 
@@ -41,6 +54,9 @@ export function DocumentDetailPage() {
   const [loadingDetail, setLoadingDetail] = useState(!IS_MOCK_MODE);
   const [saving, setSaving] = useState(false);
   const [reprocessing, setReprocessing] = useState(false);
+  const [workflowBusy, setWorkflowBusy] = useState(false);
+  const [revisionsOpen, setRevisionsOpen] = useState(false);
+  const [revisions, setRevisions] = useState([]);
   const [banner, setBanner] = useState(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const prevDocStatusRef = useRef({ id: null, status: null });
@@ -102,9 +118,12 @@ export function DocumentDetailPage() {
   }, [documentType]);
 
   const liveValidity = useMemo(
-    () => computeValidityClient(effectiveFrom, effectiveTo, validityNote),
-    [effectiveFrom, effectiveTo, validityNote]
+    () => computeValidityClient(effectiveFrom, effectiveTo, validityNote, doc?.validityMode),
+    [effectiveFrom, effectiveTo, validityNote, doc?.validityMode]
   );
+  const wfMeta = getWorkflowBadgeMeta(doc?.workflowStatus || 'PUBLISHED');
+  const revMeta = getReviewBadgeMeta(doc?.reviewStatus || 'LEGACY_UNVERIFIED');
+  const failedErr = doc?.status === 'FAILED' ? formatProcessingError(doc?.errorMessage) : null;
 
   if (loadingDetail && !doc) {
     return (
@@ -221,17 +240,20 @@ export function DocumentDetailPage() {
     });
   }
 
-  async function handleReprocess(forceOcr) {
+  async function handleReprocess(mode = 'full', forceOcr = false) {
     setReprocessing(true);
     setBanner(null);
     try {
-      await reprocessDocument(doc.id, { forceOcr });
-      setBanner({
-        tone: 'info',
-        message: forceOcr
-          ? 'Đã xếp hàng xử lý lại toàn bộ trang bằng OCR và trích xuất lại thông tin văn bản.'
-          : 'Đã xếp hàng xử lý lại văn bản theo cơ chế tự động nhận diện OCR và phân loại AI.',
-      });
+      await reprocessDocument(doc.id, { mode, forceOcr });
+      const labels = {
+        update_payload: 'Đã xếp hàng đồng bộ quyền & metadata trên Qdrant (giữ nguyên vector).',
+        reindex_sections: 'Đã xếp hàng tái lập chỉ mục từ nội dung đã lưu (không tải lại file gốc).',
+        reextract_metadata: 'Đã xếp hàng trích xuất lại metadata từ nội dung (không OCR/embedding).',
+        full: forceOcr
+          ? 'Đã xếp hàng đọc lại tệp gốc và ép OCR toàn bộ trang.'
+          : 'Đã xếp hàng đọc lại tệp gốc theo cơ chế tự động OCR.',
+      };
+      setBanner({ tone: 'info', message: labels[mode] || labels.full });
     } catch (err) {
       setBanner({
         tone: 'error',
@@ -239,6 +261,34 @@ export function DocumentDetailPage() {
       });
     } finally {
       setReprocessing(false);
+    }
+  }
+
+  async function handleWorkflow(action, note = '') {
+    setWorkflowBusy(true);
+    setBanner(null);
+    try {
+      await updateDocumentWorkflow(doc.id, { action, note });
+      const msgMap = {
+        approve_publish: 'Đã duyệt và phát hành văn bản.',
+        revoke: 'Đã thu hồi văn bản (chặn ngay khỏi kết quả tra cứu AI).',
+        submit_review: 'Đã gửi văn bản vào hàng chờ duyệt.',
+      };
+      setBanner({ tone: 'success', message: msgMap[action] || 'Đã cập nhật trạng thái văn bản.' });
+    } catch (err) {
+      setBanner({ tone: 'error', message: err.message || 'Không thể cập nhật trạng thái văn bản.' });
+    } finally {
+      setWorkflowBusy(false);
+    }
+  }
+
+  async function handleOpenRevisions() {
+    setRevisionsOpen(true);
+    try {
+      const list = await documentService.getDocumentRevisions(doc.id);
+      setRevisions(Array.isArray(list) ? list : []);
+    } catch {
+      setRevisions([]);
     }
   }
 
@@ -278,7 +328,7 @@ export function DocumentDetailPage() {
             <div className="flex flex-col gap-2 min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 {documentCode.trim() && (
-                  <span className="font-mono text-mono-sm px-2.5 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700">
+                  <span className="font-mono text-mono-sm px-2.5 py-0.5 rounded-lg bg-slate-100 dark:bg-neutral-800 text-slate-800 dark:text-neutral-100 border border-slate-200 dark:border-neutral-700">
                     {documentCode.trim()}
                   </span>
                 )}
@@ -292,6 +342,15 @@ export function DocumentDetailPage() {
                 <StatusBadge tone={getValidityBadgeTone(liveValidity.validityStatus)} icon={null}>
                   {liveValidity.validityLabel}
                 </StatusBadge>
+                <StatusBadge tone={wfMeta.tone} icon={null}>
+                  {wfMeta.label}
+                </StatusBadge>
+                <StatusBadge tone={revMeta.tone} icon={null}>
+                  {revMeta.label}
+                </StatusBadge>
+                <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-100 dark:bg-neutral-800 text-slate-600 dark:text-neutral-300">
+                  v{doc.versionNumber || 1}
+                </span>
                 <StatusBadge
                   tone={
                     doc.status === 'INDEXED'
@@ -311,7 +370,7 @@ export function DocumentDetailPage() {
               <h1 className="font-display text-headline-lg text-slate-900 dark:text-white text-balance break-words">
                 {title || doc.title}
               </h1>
-              <p className="font-body text-body-md text-slate-500 dark:text-slate-400 text-pretty">
+              <p className="font-body text-body-md text-slate-500 dark:text-neutral-400 text-pretty">
                 Kiểm tra và chỉnh sửa thông tin hành chính, phần tóm tắt hoặc từng mục nội dung để AI trả lời và trích dẫn chính xác nhất.
               </p>
             </div>
@@ -332,6 +391,69 @@ export function DocumentDetailPage() {
         <StatusBanner tone={banner.tone} message={banner.message} onClose={() => setBanner(null)} />
       )}
 
+      {doc.status === 'FAILED' && (
+        <section
+          aria-label="Chi tiết lỗi xử lý"
+          className="rounded-2xl bg-rose-50/90 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 p-4 sm:p-5 flex flex-col gap-3"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <span
+                className="material-symbols-outlined text-[22px] text-rose-600 dark:text-rose-400 shrink-0 mt-0.5"
+                aria-hidden="true"
+              >
+                error
+              </span>
+              <div className="flex flex-col gap-1 min-w-0">
+                <h2 className="font-title text-title-md text-rose-800 dark:text-rose-200">
+                  Tài liệu xử lý thất bại
+                </h2>
+                <p className="font-body text-body-md text-rose-800 dark:text-rose-200 font-medium">
+                  {failedErr?.summary || 'Không thể hoàn tất xử lý tài liệu này.'}
+                </p>
+                <p className="font-body text-label-sm text-rose-700 dark:text-rose-300">
+                  {failedErr?.suggestion || 'Thử nhấn "Xử lý lại" hoặc liên hệ Quản trị viên nếu lỗi lặp lại.'}
+                </p>
+              </div>
+            </div>
+            {!IS_MOCK_MODE && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="refresh"
+                  disabled={reprocessing || isProcessingDoc}
+                  onClick={() => handleReprocess('full', false)}
+                >
+                  Xử lý lại (Tự động)
+                </Button>
+                {canForceOcr && (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    icon="document_scanner"
+                    disabled={reprocessing || isProcessingDoc}
+                    onClick={() => handleReprocess('ocr_pages', true)}
+                  >
+                    Ép OCR toàn trang
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+          {isAdmin && failedErr?.detail && (
+            <details>
+              <summary className="cursor-pointer font-label text-[12px] text-rose-700 dark:text-rose-300 hover:underline select-none">
+                Chi tiết kỹ thuật (dành cho Quản trị viên)
+              </summary>
+              <pre className="mt-2 font-mono text-[12px] text-rose-700 dark:text-rose-300/90 bg-white/75 dark:bg-neutral-950/60 border border-rose-200/70 dark:border-rose-500/20 rounded-xl p-3 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                {failedErr.detail}
+              </pre>
+            </details>
+          )}
+        </section>
+      )}
+
       {/* Two-Column Content + Metadata Dossier */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Summary + Editable Sections */}
@@ -340,7 +462,7 @@ export function DocumentDetailPage() {
           aria-label="Tóm tắt và nội dung văn bản"
         >
           {/* Summary Card */}
-          <article className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-card flex flex-col gap-3">
+          <article className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 shadow-card flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span
@@ -367,7 +489,7 @@ export function DocumentDetailPage() {
               value={summary}
               onChange={(e) => setSummary(e.target.value)}
               placeholder="Tóm tắt ngắn gọn mục đích, nội dung chính, thời hạn và đối tượng áp dụng của văn bản..."
-              className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 font-body text-body-md text-slate-800 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-900 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none transition-colors"
+              className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3.5 py-2.5 font-body text-body-md text-slate-800 dark:text-neutral-100 focus:bg-white dark:focus:bg-neutral-900 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none transition-colors"
             />
           </article>
 
@@ -385,11 +507,11 @@ export function DocumentDetailPage() {
             {sections.map((section, idx) => (
               <article
                 key={section.id || `sec-${idx}`}
-                className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-card flex flex-col gap-3"
+                className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-4 sm:p-5 shadow-card flex flex-col gap-3"
               >
                 <header className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-                    <span className="font-mono text-[11px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
+                    <span className="font-mono text-[11px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-neutral-800 text-slate-600 dark:text-neutral-300 shrink-0">
                       {section.location}
                     </span>
                     <input
@@ -401,7 +523,7 @@ export function DocumentDetailPage() {
                         handleSectionChange(section.id, 'heading', e.target.value)
                       }
                       aria-label={`Tiêu đề mục ${idx + 1}`}
-                      className="flex-1 min-w-[180px] border-0 bg-transparent px-2 py-1 font-title text-title-md text-slate-900 dark:text-white rounded-lg focus:bg-slate-50 dark:focus:bg-slate-900 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                      className="flex-1 min-w-[180px] border-0 bg-transparent px-2 py-1 font-title text-title-md text-slate-900 dark:text-white rounded-lg focus:bg-slate-50 dark:focus:bg-neutral-900 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
                     />
                   </div>
                   {sections.length > 1 && (
@@ -428,7 +550,7 @@ export function DocumentDetailPage() {
                     onChange={(e) =>
                       handleSectionChange(section.id, 'content', e.target.value)
                     }
-                    className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 font-body text-body-md text-slate-800 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-900 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none transition-colors"
+                    className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3.5 py-2.5 font-body text-body-md text-slate-800 dark:text-neutral-100 focus:bg-white dark:focus:bg-neutral-900 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none transition-colors"
                   />
                 </label>
               </article>
@@ -441,13 +563,13 @@ export function DocumentDetailPage() {
           className="lg:col-span-4 lg:sticky lg:top-6 flex flex-col gap-4"
           aria-label="Hồ sơ văn bản"
         >
-          <article className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-card flex flex-col gap-3.5">
+          <article className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 shadow-card flex flex-col gap-3.5">
             <h2 className="font-title text-title-lg text-slate-900 dark:text-white">
               Hồ sơ văn bản
             </h2>
 
             <label className="flex flex-col gap-1" htmlFor="doc-title-input">
-              <span className="font-label text-label-sm text-slate-700 dark:text-slate-200">
+              <span className="font-label text-label-sm text-slate-700 dark:text-neutral-200">
                 Tiêu đề văn bản
               </span>
               <input
@@ -457,13 +579,13 @@ export function DocumentDetailPage() {
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="Nhập tiêu đề chính thức..."
-                className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               />
             </label>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-3">
               <label className="flex flex-col gap-1" htmlFor="doc-code-input">
-                <span className="font-label text-label-sm text-slate-700 dark:text-slate-200">
+                <span className="font-label text-label-sm text-slate-700 dark:text-neutral-200">
                   Mã văn bản
                 </span>
                 <input
@@ -473,12 +595,12 @@ export function DocumentDetailPage() {
                   value={documentCode}
                   onChange={(e) => setDocumentCode(e.target.value)}
                   placeholder="VD: 134/KH-ĐHV"
-                  className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3 py-2 font-mono text-mono-sm text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                  className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3 py-2 font-mono text-mono-sm text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
                 />
               </label>
 
               <label className="flex flex-col gap-1" htmlFor="doc-type-select">
-                <span className="font-label text-label-sm text-slate-700 dark:text-slate-200">
+                <span className="font-label text-label-sm text-slate-700 dark:text-neutral-200">
                   Loại văn bản
                 </span>
                 <select
@@ -486,7 +608,7 @@ export function DocumentDetailPage() {
                   name="documentType"
                   value={documentType}
                   onChange={(e) => setDocumentType(e.target.value)}
-                  className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 pl-3 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                  className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 pl-3 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
                 >
                   {docTypeOptions.map((dt) => (
                     <option key={dt} value={dt}>
@@ -498,7 +620,7 @@ export function DocumentDetailPage() {
             </div>
 
             <label className="flex flex-col gap-1" htmlFor="doc-issuing-body-input">
-              <span className="font-label text-label-sm text-slate-700 dark:text-slate-200">
+              <span className="font-label text-label-sm text-slate-700 dark:text-neutral-200">
                 Đơn vị ban hành
               </span>
               <input
@@ -508,12 +630,12 @@ export function DocumentDetailPage() {
                 value={issuingBody}
                 onChange={(e) => setIssuingBody(e.target.value)}
                 placeholder="VD: Trường Đại học Vinh"
-                className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               />
             </label>
 
             <label className="flex flex-col gap-1" htmlFor="doc-issued-date-input">
-              <span className="font-label text-label-sm text-slate-700 dark:text-slate-200">
+              <span className="font-label text-label-sm text-slate-700 dark:text-neutral-200">
                 Ngày ban hành
               </span>
               <input
@@ -522,22 +644,31 @@ export function DocumentDetailPage() {
                 type="date"
                 value={issuedDate}
                 onChange={(e) => setIssuedDate(e.target.value)}
-                className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3 py-2 font-mono text-mono-sm text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3 py-2 font-mono text-mono-sm text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               />
             </label>
 
-            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-col gap-2.5">
+            <div className="pt-2 border-t border-slate-100 dark:border-neutral-800 flex flex-col gap-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-label text-label-sm text-slate-700 dark:text-slate-200">
+                <span className="font-label text-label-sm text-slate-700 dark:text-neutral-200">
                   Thời hạn &amp; Hiệu lực
                 </span>
                 <StatusBadge tone={getValidityBadgeTone(liveValidity.validityStatus)} icon={null}>
                   {liveValidity.validityLabel}
                 </StatusBadge>
+                <StatusBadge tone={wfMeta.tone} icon={null}>
+                  {wfMeta.label}
+                </StatusBadge>
+                <StatusBadge tone={revMeta.tone} icon={null}>
+                  {revMeta.label}
+                </StatusBadge>
+                <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-100 dark:bg-neutral-800 text-slate-600 dark:text-neutral-300">
+                  v{doc.versionNumber || 1}
+                </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-2.5">
                 <label className="flex flex-col gap-1" htmlFor="doc-effective-from-input">
-                  <span className="font-label text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="font-label text-[11px] text-slate-500 dark:text-neutral-400">
                     Hiệu lực từ ngày
                   </span>
                   <input
@@ -546,11 +677,11 @@ export function DocumentDetailPage() {
                     type="date"
                     value={effectiveFrom}
                     onChange={(e) => setEffectiveFrom(e.target.value)}
-                    className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3 py-1.5 font-mono text-mono-sm text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                    className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3 py-1.5 font-mono text-mono-sm text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
                   />
                 </label>
                 <label className="flex flex-col gap-1" htmlFor="doc-effective-to-input">
-                  <span className="font-label text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="font-label text-[11px] text-slate-500 dark:text-neutral-400">
                     Hết hạn ngày
                   </span>
                   <input
@@ -559,12 +690,12 @@ export function DocumentDetailPage() {
                     type="date"
                     value={effectiveTo}
                     onChange={(e) => setEffectiveTo(e.target.value)}
-                    className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3 py-1.5 font-mono text-mono-sm text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                    className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3 py-1.5 font-mono text-mono-sm text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
                   />
                 </label>
               </div>
               <label className="flex flex-col gap-1" htmlFor="doc-validity-note-input">
-                <span className="font-label text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="font-label text-[11px] text-slate-500 dark:text-neutral-400">
                   Ghi chú thời hạn
                 </span>
                 <input
@@ -574,13 +705,13 @@ export function DocumentDetailPage() {
                   value={validityNote}
                   onChange={(e) => setValidityNote(e.target.value)}
                   placeholder="VD: Học kỳ II năm học 2026 - 2027"
-                  className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                  className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
                 />
               </label>
             </div>
 
             <label className="flex flex-col gap-1" htmlFor="doc-signer-input">
-              <span className="font-label text-label-sm text-slate-700 dark:text-slate-200">
+              <span className="font-label text-label-sm text-slate-700 dark:text-neutral-200">
                 Người ký
               </span>
               <input
@@ -590,12 +721,12 @@ export function DocumentDetailPage() {
                 value={signer}
                 onChange={(e) => setSigner(e.target.value)}
                 placeholder="VD: PGS. TS. Trần Bá Tiến"
-                className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               />
             </label>
 
             <label className="flex flex-col gap-1" htmlFor="doc-recipients-input">
-              <span className="font-label text-label-sm text-slate-700 dark:text-slate-200">
+              <span className="font-label text-label-sm text-slate-700 dark:text-neutral-200">
                 Nơi nhận / Đối tượng áp dụng
               </span>
               <textarea
@@ -605,12 +736,12 @@ export function DocumentDetailPage() {
                 value={recipients}
                 onChange={(e) => setRecipients(e.target.value)}
                 placeholder="VD: Các đơn vị đào tạo; Sinh viên K64–K67"
-                className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               />
             </label>
 
             <label className="flex flex-col gap-1" htmlFor="doc-scope-select">
-              <span className="font-label text-label-sm text-slate-700 dark:text-slate-200">
+              <span className="font-label text-label-sm text-slate-700 dark:text-neutral-200">
                 Phạm vi truy cập
               </span>
               <select
@@ -618,7 +749,7 @@ export function DocumentDetailPage() {
                 name="accessScope"
                 value={accessScope}
                 onChange={(e) => setAccessScope(e.target.value)}
-                className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 pl-3 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 pl-3 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               >
                 {ACCESS_SCOPES.map((scope) => (
                   <option key={scope.value} value={scope.value}>
@@ -628,33 +759,33 @@ export function DocumentDetailPage() {
               </select>
             </label>
 
-            <div className="flex flex-col gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 text-body-md">
+            <div className="flex flex-col gap-2 pt-3 border-t border-slate-100 dark:border-neutral-800 text-body-md">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500 dark:text-slate-400">Tệp gốc</span>
-                <span className="font-mono text-mono-sm text-slate-800 dark:text-slate-200 truncate max-w-[180px]">
+                <span className="text-slate-500 dark:text-neutral-400">Tệp gốc</span>
+                <span className="font-mono text-mono-sm text-slate-800 dark:text-neutral-200 truncate max-w-[180px]">
                   {doc.originalFilename}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500 dark:text-slate-400">Nguồn tài liệu</span>
-                <span className="font-label text-label-md text-slate-900 dark:text-slate-100 text-right">
+                <span className="text-slate-500 dark:text-neutral-400">Nguồn tài liệu</span>
+                <span className="font-label text-label-md text-slate-900 dark:text-neutral-100 text-right">
                   {doc.source}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500 dark:text-slate-400">Dung lượng</span>
-                <span className="font-mono text-mono-sm text-slate-800 dark:text-slate-200 tabular-nums">
+                <span className="text-slate-500 dark:text-neutral-400">Dung lượng</span>
+                <span className="font-mono text-mono-sm text-slate-800 dark:text-neutral-200 tabular-nums">
                   {doc.fileSize}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500 dark:text-slate-400">Cập nhật lần cuối</span>
-                <span className="font-mono text-mono-sm text-slate-800 dark:text-slate-200 tabular-nums">
+                <span className="text-slate-500 dark:text-neutral-400">Cập nhật lần cuối</span>
+                <span className="font-mono text-mono-sm text-slate-800 dark:text-neutral-200 tabular-nums">
                   {doc.updatedAt}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-500 dark:text-slate-400">Số lần AI trích dẫn</span>
+                <span className="text-slate-500 dark:text-neutral-400">Số lần AI trích dẫn</span>
                 <span className="font-label text-label-md text-blue-600 dark:text-blue-400 tabular-nums">
                   {doc.citationCount} lượt
                 </span>
@@ -662,38 +793,107 @@ export function DocumentDetailPage() {
             </div>
 
             {!IS_MOCK_MODE && (
-              <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                {canForceOcr && (
+              <div className="flex flex-col gap-2.5 pt-3 border-t border-slate-100 dark:border-neutral-800">
+                <span className="font-label text-label-sm text-slate-500 dark:text-neutral-400">
+                  Phê duyệt &amp; vòng đời văn bản
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="secondary"
                     size="sm"
-                    icon="document_scanner"
-                    disabled={reprocessing || isProcessingDoc}
-                    onClick={() => handleReprocess(true)}
+                    icon="verified"
+                    disabled={workflowBusy}
+                    onClick={() => handleWorkflow('approve_publish')}
                   >
-                    Xử lý lại (ép OCR)
+                    Duyệt &amp; phát hành
                   </Button>
-                )}
-                <Button
-                  variant="subtle"
-                  size="sm"
-                  icon="refresh"
-                  disabled={reprocessing || isProcessingDoc}
-                  onClick={() => handleReprocess(false)}
-                >
-                  Xử lý lại tự động
-                </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    icon="block"
+                    disabled={workflowBusy || doc.workflowStatus === 'REVOKED'}
+                    onClick={() => handleWorkflow('revoke', 'Thu hồi bởi người quản lý')}
+                  >
+                    Thu hồi
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="sm"
+                    icon="history"
+                    onClick={handleOpenRevisions}
+                  >
+                    Lịch sử phiên bản
+                  </Button>
+                </div>
+
+                <span className="font-label text-label-sm text-slate-500 dark:text-neutral-400 pt-1">
+                  Bảo trì chỉ mục (tách riêng chi phí)
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="subtle"
+                    size="sm"
+                    icon="sync"
+                    disabled={reprocessing || isProcessingDoc}
+                    onClick={() => handleReprocess('update_payload', false)}
+                    title="Chỉ đồng bộ quyền/ngày/metadata lên Qdrant, giữ nguyên vector (rẻ nhất)"
+                  >
+                    Đồng bộ metadata/quyền
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="sm"
+                    icon="auto_fix_high"
+                    disabled={reprocessing || isProcessingDoc}
+                    onClick={() => handleReprocess('reextract_metadata', false)}
+                    title="Trích lại metadata từ sections đã lưu (không tải file, không OCR/embedding)"
+                  >
+                    Rà lại metadata
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="sm"
+                    icon="hub"
+                    disabled={reprocessing || isProcessingDoc}
+                    onClick={() => handleReprocess('reindex_sections', false)}
+                    title="Cập nhật vector từ nội dung đã lưu (tái dùng vector không đổi)"
+                  >
+                    Tái lập vector từ nội dung
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="sm"
+                    icon="refresh"
+                    disabled={reprocessing || isProcessingDoc}
+                    onClick={() => handleReprocess('full', false)}
+                    title="Đọc lại tệp gốc từ MinIO (giữ phần đã sửa tay)"
+                  >
+                    Đọc lại tệp gốc
+                  </Button>
+                  {canForceOcr && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      icon="document_scanner"
+                      disabled={reprocessing || isProcessingDoc}
+                      onClick={() => handleReprocess('ocr_pages', true)}
+                      title="Ép chạy OCR toàn bộ trang (tốn CPU nhất)"
+                    >
+                      Ép OCR
+                    </Button>
+                  )}
+                </div>
               </div>
             )}
           </article>
 
           {/* Processing Logs Timeline */}
           {doc.processingLogs?.length > 0 && (
-            <article className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-card flex flex-col gap-3">
+            <article className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 shadow-card flex flex-col gap-3">
               <h3 className="font-title text-title-md text-slate-900 dark:text-white">
                 Nhật ký xử lý
               </h3>
-              <ol className="relative border-l-2 border-slate-200 dark:border-slate-800 ml-2 pl-4 flex flex-col gap-3.5">
+              <ol className="relative border-l-2 border-slate-200 dark:border-neutral-800 ml-2 pl-4 flex flex-col gap-3.5">
                 {doc.processingLogs.slice(0, 12).map((lg) => {
                   const isFailed = lg.status === 'FAILED';
                   const dotCls = isFailed
@@ -709,11 +909,11 @@ export function DocumentDetailPage() {
                         <span className="font-mono text-[11px] font-semibold text-blue-600 dark:text-blue-400">
                           {lg.stage}
                         </span>
-                        <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
+                        <span className="font-mono text-[11px] text-slate-400 dark:text-neutral-500">
                           {lg.createdAt}
                         </span>
                       </div>
-                      <span className="font-body text-label-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                      <span className="font-body text-label-sm text-slate-600 dark:text-neutral-300 leading-relaxed">
                         {lg.message}
                       </span>
                     </li>
@@ -724,11 +924,11 @@ export function DocumentDetailPage() {
           )}
 
           {/* Isolated Danger Zone */}
-          <article className="bg-white dark:bg-[#0F1523] border border-rose-200/80 dark:border-rose-500/25 rounded-2xl p-5 shadow-card flex flex-col gap-2.5">
+          <article className="bg-white dark:bg-[#121212] border border-rose-200/80 dark:border-rose-500/25 rounded-2xl p-5 shadow-card flex flex-col gap-2.5">
             <h3 className="font-title text-title-md text-slate-900 dark:text-white">
               Gỡ bỏ văn bản
             </h3>
-            <p className="font-body text-body-md text-slate-500 dark:text-slate-400 text-pretty">
+            <p className="font-body text-body-md text-slate-500 dark:text-neutral-400 text-pretty">
               Nếu văn bản này đã hết hiệu lực hoặc không còn dùng nữa, bạn có thể xóa để AI không trích dẫn nhầm cho cán bộ và sinh viên.
             </p>
             <Button
@@ -742,6 +942,42 @@ export function DocumentDetailPage() {
           </article>
         </aside>
       </div>
+
+      <Modal
+        open={revisionsOpen}
+        onClose={() => setRevisionsOpen(false)}
+        title="Lịch sử phiên bản & phê duyệt"
+        maxWidth="max-w-lg"
+        footer={<Button variant="primary" onClick={() => setRevisionsOpen(false)}>Đóng</Button>}
+      >
+        {revisions.length === 0 ? (
+          <p className="font-body text-body-md text-slate-500 dark:text-neutral-400">
+            Chưa có bản ghi thay đổi nào.
+          </p>
+        ) : (
+          <ul className="flex flex-col gap-2.5 max-h-80 overflow-y-auto">
+            {revisions.map((rev) => (
+              <li
+                key={rev.id}
+                className="rounded-xl border border-slate-200 dark:border-neutral-800 p-3 flex flex-col gap-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+                    v{rev.versionNumber} · {rev.action}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-400">
+                    {rev.createdAt?.slice(0, 19).replace('T', ' ')}
+                  </span>
+                </div>
+                <span className="font-body text-label-sm text-slate-600 dark:text-neutral-300">
+                  {rev.actorName ? `Người thao tác: ${rev.actorName}` : ''}
+                  {rev.note ? ` — ${rev.note}` : ''}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Modal>
 
       <Modal
         open={confirmDeleteOpen}
@@ -759,7 +995,7 @@ export function DocumentDetailPage() {
           </>
         }
       >
-        <p className="font-body text-body-md text-slate-600 dark:text-slate-300">
+        <p className="font-body text-body-md text-slate-600 dark:text-neutral-300">
           Văn bản <strong className="text-slate-900 dark:text-white">{doc.title}</strong> sẽ bị
           gỡ khỏi kho tri thức ngay lập tức và trợ lý AI sẽ ngừng trích dẫn nội dung này.
         </p>

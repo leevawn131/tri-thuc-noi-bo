@@ -17,7 +17,7 @@ const TONE_MAP = {
     pulseDot: false,
   },
   neutral: {
-    cls: 'bg-slate-100 text-slate-600 ring-slate-300/70 dark:bg-slate-800/90 dark:text-slate-300 dark:ring-slate-700',
+    cls: 'bg-slate-100 text-slate-600 ring-slate-300/70 dark:bg-neutral-800/90 dark:text-neutral-300 dark:ring-neutral-700',
     icon: null,
     pulseDot: false,
   },

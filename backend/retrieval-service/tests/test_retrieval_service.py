@@ -2,7 +2,12 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 import pytest
 
-from app.schemas.retrieval import ChunkVectorItem, IndexDocumentRequest, SearchRequest
+from app.schemas.retrieval import (
+    ChunkVectorItem,
+    IndexDocumentRequest,
+    PayloadUpdateRequest,
+    SearchRequest,
+)
 from app.services.retrieval_service import (
     RetrievalRepository,
     compute_allowed_scopes,
@@ -11,11 +16,14 @@ from app.services.retrieval_service import (
 
 
 class FakeQdrantClient:
-    def __init__(self):
+    def __init__(self, fail_upsert: bool = False):
         self.exists = False
         self.size = None
         self.points = []
         self.last_filter = None
+        self.fail_upsert = fail_upsert
+        self.delete_calls = 0
+        self.upsert_calls = 0
 
     def get_collections(self):
         cols = [SimpleNamespace(name="knowdesk_documents")] if self.exists else []
@@ -34,26 +42,64 @@ class FakeQdrantClient:
     def get_collection(self, _name):
         return SimpleNamespace(config=SimpleNamespace(params=SimpleNamespace(vectors=SimpleNamespace(size=self.size))))
 
+    def scroll(self, collection_name, scroll_filter=None, limit=200, offset=None, with_payload=True, with_vectors=False):
+        doc_id = scroll_filter.must[0].match.value if scroll_filter and scroll_filter.must else None
+        matched = [p for p in self.points if doc_id is None or p.payload.get("document_id") == doc_id]
+        recs = [
+            SimpleNamespace(id=p.id, payload=dict(p.payload), vector=list(p.vector) if with_vectors else None)
+            for p in matched
+        ]
+        return recs, None
+
     def delete(self, collection_name, points_selector, wait=True):
-        cond = points_selector.filter.must[0]
-        doc_id = cond.match.value
-        self.points = [p for p in self.points if p.payload["document_id"] != doc_id]
+        self.delete_calls += 1
+        if hasattr(points_selector, "points"):
+            drop_ids = set(str(x) for x in points_selector.points)
+            self.points = [p for p in self.points if str(p.id) not in drop_ids]
+        else:
+            cond = points_selector.filter.must[0]
+            doc_id = cond.match.value
+            self.points = [p for p in self.points if p.payload.get("document_id") != doc_id]
 
     def upsert(self, collection_name, points, wait=True):
-        self.points.extend(points)
+        self.upsert_calls += 1
+        if self.fail_upsert:
+            raise RuntimeError("Simulated Qdrant upsert failure")
+        existing_by_id = {str(p.id): p for p in self.points}
+        for p in points:
+            existing_by_id[str(p.id)] = p
+        self.points = list(existing_by_id.values())
+
+    def set_payload(self, collection_name, payload, points, wait=True):
+        target = set(str(x) for x in points)
+        for p in self.points:
+            if str(p.id) in target:
+                p.payload.update(payload)
+
+    def _matches_cond(self, payload, cond):
+        if hasattr(cond, "should") and cond.should:
+            return any(self._matches_cond(payload, sc) for sc in cond.should)
+        if hasattr(cond, "is_empty"):
+            k = cond.is_empty.key
+            return payload.get(k) in (None, "", [])
+        val = payload.get(cond.key)
+        if hasattr(cond.match, "any"):
+            return val in set(cond.match.any)
+        return val == cond.match.value
 
     def query_points(self, collection_name, query, query_filter, limit, score_threshold, with_payload):
         self.last_filter = query_filter
-        allowed = set(query_filter.must[0].match.any)
-        matched = [
-            SimpleNamespace(score=0.88, payload=p.payload)
-            for p in self.points
-            if p.payload["access_scope"] in allowed
-        ][:limit]
-        return SimpleNamespace(points=matched)
+        matched = []
+        for p in self.points:
+            if not all(self._matches_cond(p.payload, c) for c in (query_filter.must or [])):
+                continue
+            if any(self._matches_cond(p.payload, c) for c in (query_filter.must_not or [])):
+                continue
+            matched.append(SimpleNamespace(id=p.id, score=0.88, payload=p.payload))
+        return SimpleNamespace(points=matched[:limit])
 
 
-def test_allowed_scopes_rbac():
+def test_allowed_scopes_rbac_and_legacy_cskh_no_auto_grant():
     assert compute_allowed_scopes("ADMIN", "Ban Giám hiệu") == [
         "ALL",
         "PHONG_DAO_TAO",
@@ -74,11 +120,111 @@ def test_allowed_scopes_rbac():
     assert compute_allowed_scopes("EMPLOYEE", "Phòng KH-TC") == ["ALL", "PHONG_KH_TC"]
     assert compute_allowed_scopes("EMPLOYEE", "Khoa / Viện") == ["ALL", "KHOA_VIEN"]
     assert compute_allowed_scopes("EMPLOYEE", "Phòng HC-TH") == ["ALL"]
+    # Ambiguous legacy CSKH department MUST NOT silently grant any department scope!
+    assert compute_allowed_scopes("EMPLOYEE", "Phòng CSKH", "LEGACY_CSKH") == ["ALL"]
 
 
-def test_deterministic_point_id_prevents_duplicates():
+def test_deterministic_point_id_versioned():
     assert deterministic_point_id("doc-1", 0) == deterministic_point_id("doc-1", 0)
     assert deterministic_point_id("doc-1", 0) != deterministic_point_id("doc-1", 1)
+    assert deterministic_point_id("doc-1", 0, index_version=1, chunk_id="c1") != deterministic_point_id(
+        "doc-1", 0, index_version=2, chunk_id="c1"
+    )
+
+
+def test_safe_versioned_indexing_preserves_old_version_if_upsert_fails():
+    client = FakeQdrantClient()
+    repo = RetrievalRepository(client, "knowdesk_documents")
+
+    req_v1 = IndexDocumentRequest(
+        document_id="doc-1",
+        title="Quy định v1",
+        category="Quy định",
+        access_scope="ALL",
+        index_version=1,
+        chunks=[
+            ChunkVectorItem(
+                chunk_index=0,
+                chunk_id="c1",
+                source_kind="EXTRACTED_TEXT",
+                location="Trang 1",
+                heading="Mục 1",
+                content="Nội dung v1.",
+                vector=[0.1, 0.2, 0.3],
+            )
+        ],
+    )
+    repo.index_document(req_v1)
+    assert len(client.points) == 1
+    assert client.points[0].payload["index_version"] == 1
+
+    # Simulate upsert failure during v2 -> v1 MUST remain intact!
+    client.fail_upsert = True
+    req_v2 = req_v1.model_copy(update={"index_version": 2, "title": "Quy định v2"})
+    with pytest.raises(RuntimeError, match="Simulated Qdrant upsert failure"):
+        repo.index_document(req_v2)
+    assert len(client.points) == 1
+    assert client.points[0].payload["index_version"] == 1
+
+    # Now succeed -> upsert happens BEFORE deleting v1, leaving ONLY v2!
+    client.fail_upsert = False
+    res_v2 = repo.index_document(req_v2)
+    assert res_v2.index_version == 2
+    assert len(client.points) == 1
+    assert client.points[0].payload["index_version"] == 2
+
+
+def test_payload_update_snapshot_and_legacy_source_kind_marker():
+    client = FakeQdrantClient()
+    repo = RetrievalRepository(client, "knowdesk_documents")
+    repo.index_document(
+        IndexDocumentRequest(
+            document_id="doc-legacy",
+            title="Legacy doc",
+            category="Quy định",
+            access_scope="ALL",
+            workflow_status="PUBLISHED",
+            chunks=[
+                ChunkVectorItem(
+                    chunk_index=0,
+                    location="Trang 1",
+                    heading="Mục 1",
+                    content="Nội dung cũ.",
+                    vector=[0.1, 0.2, 0.3],
+                )
+            ],
+        )
+    )
+    # Strip source_kind to simulate pre-upgrade legacy point
+    client.points[0].payload.pop("source_kind", None)
+
+    search_res = repo.search(
+        SearchRequest(
+            query_vector=[0.1, 0.2, 0.3],
+            user_role="EMPLOYEE",
+            source_kinds=["EXTRACTED_TEXT"],
+            include_legacy=True,
+        )
+    )
+    assert len(search_res.results) == 1
+    assert search_res.results[0].source_kind == "LEGACY_UNKNOWN"
+
+    # Selective payload update captures previous snapshot and hides revoked doc immediately
+    upd = repo.update_document_payload(
+        "doc-legacy",
+        PayloadUpdateRequest(payload={"workflow_status": "REVOKED"}),
+    )
+    assert upd.updated_points == 1
+    assert upd.previous_payloads[0]["payload"]["workflow_status"] == "PUBLISHED"
+
+    after_revoke = repo.search(
+        SearchRequest(
+            query_vector=[0.1, 0.2, 0.3],
+            user_role="EMPLOYEE",
+            exclude_workflow_statuses=["REVOKED"],
+        )
+    )
+    assert after_revoke.results == []
 
 
 def test_index_and_rbac_search_filtering():

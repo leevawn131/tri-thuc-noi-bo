@@ -22,7 +22,7 @@
 - Quản trị cấu hình hành vi AI (`strictness`, `tone`, `alwaysShowCitations`) và phân quyền upload (`leaders` hoặc `all`).
 
 ### FR-02: Quản lý & Lưu trữ tài liệu (`document-service`)
-- Tải lên tệp `.pdf`, `.docx`, `.txt`, `.xlsx`, `.png`, `.jpg`, `.jpeg` với dung lượng tối đa **25 MB**.
+- Tải lên tệp `.pdf`, `.docx`, `.txt`, `.xlsx`, `.png`, `.jpg`, `.jpeg` với dung lượng tối đa **50 MB/tệp** và tối đa **100 tệp/lần**.
 - Lưu trữ tệp gốc trên **MinIO** (`knowdesk-documents`), lưu metadata, mục nội dung (`document_sections`) và nhật ký xử lý (`processing_logs`) trong **PostgreSQL** (`documents.*`).
 - Tìm kiếm theo tên/danh mục, lọc theo danh mục & trạng thái (`PENDING`, `PROCESSING`, `INDEXED`, `FAILED`).
 - Gắn phạm vi truy cập tài liệu (`ALL`, `CSKH`, `ADMIN_ONLY`).

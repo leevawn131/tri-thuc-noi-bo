@@ -1,6 +1,13 @@
 import { apiClient, IS_MOCK_MODE, simulateLatency } from './apiClient.js';
 
 export const settingsService = {
+  async getPublicProfile() {
+    if (IS_MOCK_MODE) {
+      return null;
+    }
+    return apiClient.get('/settings/public-profile');
+  },
+
   async getSettings() {
     if (IS_MOCK_MODE) {
       await simulateLatency(150);
@@ -19,8 +26,10 @@ export const settingsService = {
 
   async syncDataSource(sourceId) {
     if (IS_MOCK_MODE) {
-      await simulateLatency(700);
-      return { sourceId, lastSynced: 'Vừa xong' };
+      await simulateLatency(300);
+      throw new Error(
+        `Đồng bộ tự động nguồn ngoài (${sourceId}) chưa khả dụng. Vui lòng nhập qua tệp hoặc manifest ngoại tuyến.`
+      );
     }
     return apiClient.post(`/settings/data-sources/${sourceId}/sync`);
   },

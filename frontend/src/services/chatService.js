@@ -143,7 +143,7 @@ export const chatService = {
     return apiClient.post('/conversations', { title });
   },
 
-  async askQuestion({ question, conversationId, documents, user, settings }) {
+  async askQuestion({ question, conversationId, asOf = null, documents, user, settings }) {
     if (IS_MOCK_MODE) {
       await simulateLatency(480);
 
@@ -158,16 +158,19 @@ export const chatService = {
           id: `msg-${Date.now()}`,
           role: 'assistant',
           grounded: false,
-          badgeLabel: 'Chưa có thông tin trong tài liệu',
+          answerStatus: 'INSUFFICIENT_EVIDENCE',
+          asOfDate: asOf || null,
+          hideCitationsUi: settings?.aiBehavior?.alwaysShowCitations === false,
+          badgeLabel: 'Chưa xác minh được từ tài liệu',
           lead: 'Tôi chưa tìm thấy quy định phù hợp trong các tài liệu bạn được phép tra cứu.',
           summary:
             settings?.aiBehavior?.strictness === 'strict'
               ? 'Để đảm bảo độ chính xác, trợ lý không tự suy đoán ngoài kho tài liệu đã duyệt. Bạn có thể thử:'
               : 'Hiện chưa có tài liệu liên quan trực tiếp đến câu hỏi này. Bạn có thể thử:',
           bullets: [
-            'Diễn đạt câu hỏi bằng từ khóa cụ thể hơn (ví dụ: đăng ký học, học phí, chứng chỉ ngoại ngữ B1, lệ phí thi).',
-            'Kiểm tra xem văn bản nội bộ liên quan đã được tải lên và ở trạng thái “AI đã học xong” hay chưa.',
-            'Liên hệ Ban Giám hiệu hoặc Quản lý tri thức nếu bạn cần quyền xem văn bản thuộc phạm vi đơn vị hạn chế.',
+            'Diễn đạt câu hỏi bằng từ khóa cụ thể hơn hoặc nêu rõ học kỳ/năm học/mã văn bản.',
+            'Kiểm tra xem văn bản nội bộ liên quan đã được tải lên và phát hành chưa.',
+            'Liên hệ Quản lý tri thức hoặc Quản trị viên nếu bạn cần quyền xem văn bản thuộc phạm vi đơn vị hạn chế.',
           ],
           citations: [],
           feedback: null,
@@ -178,22 +181,22 @@ export const chatService = {
       const maxCitations = Math.max(1, Number(settings?.ragConfig?.maxCitations) || 3);
       const maxBullets = Math.max(1, Number(settings?.ragConfig?.maxBullets) || 6);
       const primary = topMatches[0];
-      const citations =
-        settings?.aiBehavior?.alwaysShowCitations === false
-          ? []
-          : topMatches.slice(0, maxCitations).map(({ doc, section }) => ({
-              docId: doc.id,
-              docTitle: doc.title,
-              location: section.location,
-              preview: `“${section.content.slice(0, 96).trim()}...”`,
-              excerpt: section.content,
-            }));
+      const citations = topMatches.slice(0, maxCitations).map(({ doc, section }) => ({
+        docId: doc.id,
+        docTitle: doc.title,
+        location: section.location,
+        preview: `“${section.content.slice(0, 96).trim()}...”`,
+        excerpt: section.content,
+        sectionId: section.id,
+        documentVersion: doc.versionNumber || 1,
+        sourceKind: section.sourceKind || 'EXTRACTED_TEXT',
+      }));
 
       const bullets = topMatches.map(({ section }) => `${section.heading}: ${section.content}`);
 
       if (settings?.aiBehavior?.strictness === 'flexible') {
         bullets.push(
-          'Gợi ý cách giải đáp cho sinh viên/người học: Nêu rõ số văn bản áp dụng, mốc thời gian thực hiện và hướng dẫn kiểm tra trên Cổng thông tin sinh viên.'
+          'Gợi ý tham khảo: Nêu rõ số văn bản áp dụng và mốc thời gian thực hiện.'
         );
       }
 
@@ -201,9 +204,12 @@ export const chatService = {
         id: `msg-${Date.now()}`,
         role: 'assistant',
         grounded: true,
-        badgeLabel: 'Khớp trực tiếp văn bản Trường ĐH Vinh',
+        answerStatus: 'VERIFIED',
+        asOfDate: asOf || null,
+        hideCitationsUi: settings?.aiBehavior?.alwaysShowCitations === false,
+        badgeLabel: `Đã xác minh từ ${citations.length} đoạn mẫu (Demo)`,
         lead: `Dựa trên tài liệu "${primary.doc.title}", đây là hướng dẫn áp dụng:`,
-        summary: `Thông tin được trích xuất từ ${topMatches.length} nguồn tài liệu nội bộ đã duyệt:`,
+        summary: `Thông tin được trích xuất từ ${topMatches.length} nguồn tài liệu mẫu:`,
         bullets: bullets.slice(0, maxBullets),
         citations,
         feedback: null,
@@ -211,14 +217,12 @@ export const chatService = {
       };
     }
 
-    return apiClient.post(
-      '/qa/ask',
-      {
-        question,
-        conversation_id: conversationId,
-      },
-      { timeout: 130000 }
-    );
+    const payload = {
+      question,
+      conversation_id: conversationId,
+    };
+    if (asOf) payload.as_of = asOf;
+    return apiClient.post('/qa/ask', payload, { timeout: 300000 });
   },
 
   async submitFeedback({ conversationId, messageId, rating }) {

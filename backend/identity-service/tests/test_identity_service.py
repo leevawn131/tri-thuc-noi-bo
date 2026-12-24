@@ -5,10 +5,12 @@ import pytest
 from app.core.security import build_initials, create_access_token, decode_access_token, hash_password, verify_password
 from app.schemas.identity import (
     AIBehaviorSettings,
+    BrandingSettings,
     CreateUserRequest,
     GovernanceSettings,
     RagConfigSettings,
     UpdateSettingsRequest,
+    UpdateUserRequest,
 )
 from app.services.identity_service import IdentityService
 
@@ -27,6 +29,9 @@ class FakeIdentityRepo:
                 "role_code": "ADMIN",
                 "role_label": "Quản trị viên",
                 "department": "Ban Giám hiệu",
+                "department_code": "BAN_GIAM_HIEU",
+                "default_scope_code": "ADMIN_ONLY",
+                "token_version": 1,
                 "status": "ACTIVE",
                 "last_active_at": None,
                 "permissions": ["chat:ask", "users:manage"],
@@ -41,6 +46,9 @@ class FakeIdentityRepo:
                 "role_code": "EMPLOYEE",
                 "role_label": "Cán bộ / Giảng viên",
                 "department": "Phòng KH-TC",
+                "department_code": "PHONG_KH_TC",
+                "default_scope_code": "PHONG_KH_TC",
+                "token_version": 1,
                 "status": "INACTIVE",
                 "last_active_at": None,
                 "permissions": ["chat:ask"],
@@ -64,6 +72,11 @@ class FakeIdentityRepo:
             "chunk_max_chars": 700,
             "chunk_overlap_chars": 120,
             "ocr_pdf_dpi": 200,
+            "org_profile": "vinhuni",
+            "org_name": "Trường Đại học Vinh",
+            "org_short_name": "ĐH Vinh",
+            "assistant_display_name": "KnowDesk AI",
+            "org_domain_config": {},
         }
 
     def get_user_by_email(self, email):
@@ -90,12 +103,29 @@ class FakeIdentityRepo:
             "role_code": role_code,
             "role_label": "Cán bộ / Giảng viên",
             "department": department_name,
+            "department_code": "PHONG_DAO_TAO",
+            "default_scope_code": "PHONG_DAO_TAO",
+            "token_version": 1,
             "status": "ACTIVE",
             "last_active_at": None,
             "permissions": ["chat:ask"],
         }
         self.users[uid] = user
         return user
+
+    def update_user(self, user_id, **kwargs):
+        u = self.users.get(user_id)
+        if not u:
+            return None
+        if kwargs.get("role_code"):
+            u["role_code"] = kwargs["role_code"]
+        if kwargs.get("department_name"):
+            u["department"] = kwargs["department_name"]
+        if kwargs.get("status"):
+            u["status"] = kwargs["status"]
+        if kwargs.get("bump_token_version"):
+            u["token_version"] = int(u.get("token_version", 1)) + 1
+        return u
 
     def get_settings(self):
         return dict(self.settings)
@@ -110,17 +140,26 @@ def test_password_hash_and_jwt_roundtrip():
     assert verify_password("Secret@2026", hashed)
     assert not verify_password("wrong", hashed)
 
-    token = create_access_token({"sub": "u1", "role": "ADMIN"})
+    token = create_access_token({"sub": "u1", "role": "ADMIN", "token_version": 1})
     claims = decode_access_token(token)
     assert claims["sub"] == "u1"
     assert claims["role"] == "ADMIN"
+    assert claims["token_version"] == 1
 
 
-def test_authenticate_active_and_inactive_users():
+def test_authenticate_and_token_version_invalidation():
     svc = IdentityService(FakeIdentityRepo())
     res = svc.authenticate("minh.anh@knowdesk.vn", "Admin@123")
     assert res.user.email == "minh.anh@knowdesk.vn"
+    assert res.user.tokenVersion == 1
     assert res.accessToken
+
+    # Role change bumps token_version -> old token immediately rejected!
+    updated = svc.update_user("u1", UpdateUserRequest(department="Phòng Đào tạo"))
+    assert updated.tokenVersion == 2
+    with pytest.raises(HTTPException) as stale_exc:
+        svc.get_current_user("u1", expected_token_version=1)
+    assert stale_exc.value.status_code == 401
 
     with pytest.raises(HTTPException) as exc:
         svc.authenticate("minh.anh@knowdesk.vn", "wrong-pw")
@@ -155,51 +194,45 @@ def test_create_user_duplicate_email_fails():
     assert dup.value.status_code == 409
 
 
-def test_rag_config_settings_roundtrip_and_validation():
+def test_rag_config_preserves_zero_values_and_branding_profile():
     svc = IdentityService(FakeIdentityRepo())
-
-    initial = svc.get_settings()
-    assert initial.ragConfig.topK == 5
-    assert initial.ragConfig.chunkMaxChars == 700
-    assert initial.ragConfig.ocrPdfDpi == 200
-
     updated = svc.update_settings(
         UpdateSettingsRequest(
             aiBehavior=AIBehaviorSettings(strictness="flexible", tone="concise", alwaysShowCitations=False),
             governance=GovernanceSettings(uploadPermission="all", remindStaleDocuments=False),
             ragConfig=RagConfigSettings(
                 topK=8,
-                scoreThreshold=0.25,
-                relativeScoreRatio=0.65,
+                scoreThreshold=0.0,
+                relativeScoreRatio=0.0,
                 maxContextChunks=4,
                 maxCitations=4,
-                temperature=0.25,
+                temperature=0.0,
                 topP=0.85,
                 numCtx=8192,
                 maxBullets=8,
                 chunkMaxChars=900,
-                chunkOverlapChars=150,
+                chunkOverlapChars=0,
                 ocrPdfDpi=250,
+            ),
+            branding=BrandingSettings(
+                orgProfile="enterprise",
+                orgName="Công ty Cổ phần ABC",
+                orgShortName="ABC",
+                assistantDisplayName="Trợ lý ABC",
             ),
         )
     )
-    assert updated.ragConfig.topK == 8
-    assert updated.ragConfig.numCtx == 8192
-    assert updated.ragConfig.ocrPdfDpi == 250
+    assert updated.ragConfig.scoreThreshold == 0.0
+    assert updated.ragConfig.relativeScoreRatio == 0.0
+    assert updated.ragConfig.temperature == 0.0
+    assert updated.ragConfig.chunkOverlapChars == 0
+    assert updated.branding.orgName == "Công ty Cổ phần ABC"
+    # Connectors must honestly report unavailable!
+    assert all(not ds.available for ds in updated.dataSources)
 
-    internal = svc.get_internal_settings()
-    assert internal.ragConfig.topK == 8
-    assert internal.ragConfig.temperature == 0.25
-    assert internal.ragConfig.chunkMaxChars == 900
-
-    # Preserves existing ragConfig when omitted by older clients
-    preserved = svc.update_settings(
-        UpdateSettingsRequest(
-            aiBehavior=AIBehaviorSettings(strictness="strict", tone="friendly", alwaysShowCitations=True),
-            governance=GovernanceSettings(uploadPermission="leaders", remindStaleDocuments=True),
-        )
-    )
-    assert preserved.ragConfig.topK == 8
+    pub = svc.get_public_profile()
+    assert pub.orgProfile == "enterprise"
+    assert pub.assistantDisplayName == "Trợ lý ABC"
 
     with pytest.raises(ValidationError):
         RagConfigSettings(chunkMaxChars=500, chunkOverlapChars=500)

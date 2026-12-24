@@ -3,12 +3,19 @@ from fastapi import APIRouter, Body, Depends, File, Form, Response, UploadFile
 
 from app.api.dependencies import get_current_user, get_document_service, verify_internal_token
 from app.schemas.document import (
+    CheckAccessRequest,
+    CheckAccessResponse,
+    DocumentExcerptResponse,
     DocumentResponse,
+    DocumentRevisionDTO,
     DocumentStatsResponse,
     InternalDocumentInfo,
     ProcessingResultUpdate,
     ReprocessDocumentRequest,
     UpdateDocumentRequest,
+    VerifyEvidenceRequest,
+    VerifyEvidenceResponse,
+    WorkflowActionRequest,
 )
 from app.services.document_service import AuthUser, DocumentService
 
@@ -22,6 +29,8 @@ def list_documents(
     document_type: str | None = None,
     validity_status: str | None = None,
     status: str | None = None,
+    review_status: str | None = None,
+    workflow_status: str | None = None,
     current_user: AuthUser = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
 ):
@@ -32,6 +41,8 @@ def list_documents(
         document_type=document_type,
         validity_status=validity_status,
         doc_status=status,
+        review_status=review_status,
+        workflow_status=workflow_status,
     )
 
 
@@ -42,6 +53,31 @@ def get_document(
     service: DocumentService = Depends(get_document_service),
 ):
     return service.get_document_detail(doc_id, current_user)
+
+
+@router.get("/api/documents/{doc_id}/excerpt", response_model=DocumentExcerptResponse)
+def get_document_excerpt(
+    doc_id: str,
+    section_id: str | None = None,
+    location: str | None = None,
+    current_user: AuthUser = Depends(get_current_user),
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.get_document_excerpt(
+        doc_id,
+        current_user,
+        section_id=section_id,
+        location=location,
+    )
+
+
+@router.get("/api/documents/{doc_id}/revisions", response_model=list[DocumentRevisionDTO])
+def get_document_revisions(
+    doc_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.get_revisions(doc_id, current_user)
 
 
 @router.post("/api/documents/upload", response_model=DocumentResponse, status_code=201)
@@ -61,6 +97,7 @@ async def upload_document(
     recipients: str = Form(""),
     access_scope: str = Form("ALL"),
     needs_ocr: bool = Form(False),
+    workflow_status: str = Form("PUBLISHED"),
     current_user: AuthUser = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
 ):
@@ -81,6 +118,7 @@ async def upload_document(
         recipients=recipients,
         access_scope=access_scope,
         needs_ocr=needs_ocr,
+        workflow_status=workflow_status,
     )
 
 
@@ -94,6 +132,16 @@ async def update_document(
     return await service.update_document(doc_id, current_user, payload)
 
 
+@router.post("/api/documents/{doc_id}/workflow", response_model=DocumentResponse)
+async def update_document_workflow(
+    doc_id: str,
+    payload: WorkflowActionRequest,
+    current_user: AuthUser = Depends(get_current_user),
+    service: DocumentService = Depends(get_document_service),
+):
+    return await service.apply_workflow_action(doc_id, current_user, payload)
+
+
 @router.post("/api/documents/{doc_id}/reprocess", response_model=DocumentResponse)
 async def reprocess_document(
     doc_id: str,
@@ -102,8 +150,16 @@ async def reprocess_document(
     current_user: AuthUser = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
 ):
+    effective_mode = payload.mode if payload else "full"
     effective_force_ocr = force_ocr or (payload.forceOcr if payload else False)
-    return await service.reprocess_document(doc_id, current_user, force_ocr=effective_force_ocr)
+    effective_override = payload.overrideManual if payload else False
+    return await service.reprocess_document(
+        doc_id,
+        current_user,
+        mode=effective_mode,
+        force_ocr=effective_force_ocr,
+        override_manual=effective_override,
+    )
 
 
 @router.delete("/api/documents/{doc_id}")
@@ -154,6 +210,30 @@ def update_processing_result(
     service: DocumentService = Depends(get_document_service),
 ):
     return service.apply_processing_result(doc_id, payload)
+
+
+@router.post(
+    "/internal/documents/verify-evidence",
+    response_model=VerifyEvidenceResponse,
+    dependencies=[Depends(verify_internal_token)],
+)
+def verify_evidence(
+    payload: VerifyEvidenceRequest,
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.verify_evidence(payload)
+
+
+@router.post(
+    "/internal/documents/check-access",
+    response_model=CheckAccessResponse,
+    dependencies=[Depends(verify_internal_token)],
+)
+def check_access(
+    payload: CheckAccessRequest,
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.check_access(payload)
 
 
 @router.post(

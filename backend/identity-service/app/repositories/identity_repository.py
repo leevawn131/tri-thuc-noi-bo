@@ -1,4 +1,7 @@
+import json
+import re
 from typing import Any
+import unicodedata
 from psycopg_pool import ConnectionPool
 
 from app.core.security import build_initials
@@ -21,8 +24,34 @@ SETTINGS_SELECT_COLUMNS = """
     max_bullets,
     chunk_max_chars,
     chunk_overlap_chars,
-    ocr_pdf_dpi
+    ocr_pdf_dpi,
+    org_profile,
+    org_name,
+    org_short_name,
+    assistant_display_name,
+    org_domain_config
 """
+
+
+def _derive_department_code(name: str) -> tuple[str, str]:
+    replaced = (name or "").replace("đ", "d").replace("Đ", "D")
+    ascii_up = "".join(
+        ch for ch in unicodedata.normalize("NFD", replaced) if unicodedata.category(ch) != "Mn"
+    ).upper()
+    if "BAN GIAM HIEU" in ascii_up:
+        return "BAN_GIAM_HIEU", "ADMIN_ONLY"
+    if "DAO TAO" in ascii_up:
+        return "PHONG_DAO_TAO", "PHONG_DAO_TAO"
+    if "HSSV" in ascii_up or "CONG TAC" in ascii_up:
+        return "PHONG_CT_HSSV", "PHONG_CT_HSSV"
+    if "KH-TC" in ascii_up or "TAI CHINH" in ascii_up or "KE HOACH" in ascii_up:
+        return "PHONG_KH_TC", "PHONG_KH_TC"
+    if "KHOA" in ascii_up or "VIEN" in ascii_up:
+        return "KHOA_VIEN", "KHOA_VIEN"
+    if "HC-TH" in ascii_up:
+        return "PHONG_HC_TH", "ALL"
+    slug = re.sub(r"[^A-Z0-9]+", "_", ascii_up).strip("_") or "DON_VI"
+    return slug, "ALL"
 
 
 class IdentityRepository:
@@ -41,6 +70,9 @@ class IdentityRepository:
                 u.role_code,
                 r.label AS role_label,
                 d.name AS department,
+                COALESCE(d.code, '') AS department_code,
+                COALESCE(d.default_scope_code, 'ALL') AS default_scope_code,
+                COALESCE(u.token_version, 1) AS token_version,
                 u.status,
                 u.last_active_at,
                 COALESCE(
@@ -57,7 +89,7 @@ class IdentityRepository:
     def get_user_by_email(self, email: str) -> dict[str, Any] | None:
         sql = (
             self._base_user_select()
-            + " WHERE LOWER(u.email) = LOWER(%s) GROUP BY u.id, r.label, d.name"
+            + " WHERE LOWER(u.email) = LOWER(%s) GROUP BY u.id, r.label, d.name, d.code, d.default_scope_code"
         )
         with self.pool.connection() as conn:
             return conn.execute(sql, (email.strip(),)).fetchone()
@@ -65,7 +97,7 @@ class IdentityRepository:
     def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
         sql = (
             self._base_user_select()
-            + " WHERE u.id::text = %s GROUP BY u.id, r.label, d.name"
+            + " WHERE u.id::text = %s GROUP BY u.id, r.label, d.name, d.code, d.default_scope_code"
         )
         with self.pool.connection() as conn:
             return conn.execute(sql, (user_id,)).fetchone()
@@ -81,7 +113,7 @@ class IdentityRepository:
     def list_users(self) -> list[dict[str, Any]]:
         sql = (
             self._base_user_select()
-            + " GROUP BY u.id, r.label, d.name ORDER BY u.created_at DESC, u.full_name ASC"
+            + " GROUP BY u.id, r.label, d.name, d.code, d.default_scope_code ORDER BY u.created_at DESC, u.full_name ASC"
         )
         with self.pool.connection() as conn:
             return conn.execute(sql).fetchall()
@@ -93,9 +125,15 @@ class IdentityRepository:
         ).fetchone()
         if row:
             return row["id"]
+        code, default_scope = _derive_department_code(department_name)
         created = conn.execute(
-            "INSERT INTO identity.departments (name) VALUES (%s) RETURNING id::text AS id",
-            (department_name,),
+            """
+            INSERT INTO identity.departments (name, code, default_scope_code)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (code) DO UPDATE SET name = identity.departments.name
+            RETURNING id::text AS id
+            """,
+            (department_name, code, default_scope),
         ).fetchone()
         return created["id"]
 
@@ -119,9 +157,9 @@ class IdentityRepository:
             created = conn.execute(
                 """
                 INSERT INTO identity.users (
-                    email, password_hash, full_name, initials, title, role_code, department_id, status
+                    email, password_hash, full_name, initials, title, role_code, department_id, status, token_version
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s::uuid, 'ACTIVE')
+                VALUES (%s, %s, %s, %s, %s, %s, %s::uuid, 'ACTIVE', 1)
                 RETURNING id::text AS id
                 """,
                 (clean_email, password_hash, clean_name, initials, clean_title, role_code, dept_id),
@@ -143,6 +181,7 @@ class IdentityRepository:
         department_name: str | None = None,
         status: str | None = None,
         password_hash: str | None = None,
+        bump_token_version: bool = False,
     ) -> dict[str, Any] | None:
         fields: list[str] = []
         params: list[Any] = []
@@ -173,6 +212,8 @@ class IdentityRepository:
             if password_hash is not None:
                 fields.append("password_hash = %s")
                 params.append(password_hash)
+            if bump_token_version:
+                fields.append("token_version = COALESCE(token_version, 1) + 1")
 
             if fields:
                 fields.append("updated_at = NOW()")
@@ -216,6 +257,11 @@ class IdentityRepository:
                 "chunk_max_chars": 700,
                 "chunk_overlap_chars": 120,
                 "ocr_pdf_dpi": 200,
+                "org_profile": "vinhuni",
+                "org_name": "Trường Đại học Vinh",
+                "org_short_name": "ĐH Vinh",
+                "assistant_display_name": "KnowDesk AI",
+                "org_domain_config": {},
             }
 
     def update_settings(
@@ -238,6 +284,11 @@ class IdentityRepository:
         chunk_max_chars: int,
         chunk_overlap_chars: int,
         ocr_pdf_dpi: int,
+        org_profile: str = "vinhuni",
+        org_name: str = "Trường Đại học Vinh",
+        org_short_name: str = "ĐH Vinh",
+        assistant_display_name: str = "KnowDesk AI",
+        org_domain_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self.pool.connection() as conn:
             row = conn.execute(
@@ -261,9 +312,14 @@ class IdentityRepository:
                     chunk_max_chars,
                     chunk_overlap_chars,
                     ocr_pdf_dpi,
+                    org_profile,
+                    org_name,
+                    org_short_name,
+                    assistant_display_name,
+                    org_domain_config,
                     updated_at
                 )
-                VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, NOW())
                 ON CONFLICT (id) DO UPDATE SET
                     strictness = EXCLUDED.strictness,
                     tone = EXCLUDED.tone,
@@ -282,6 +338,11 @@ class IdentityRepository:
                     chunk_max_chars = EXCLUDED.chunk_max_chars,
                     chunk_overlap_chars = EXCLUDED.chunk_overlap_chars,
                     ocr_pdf_dpi = EXCLUDED.ocr_pdf_dpi,
+                    org_profile = EXCLUDED.org_profile,
+                    org_name = EXCLUDED.org_name,
+                    org_short_name = EXCLUDED.org_short_name,
+                    assistant_display_name = EXCLUDED.assistant_display_name,
+                    org_domain_config = EXCLUDED.org_domain_config,
                     updated_at = NOW()
                 RETURNING {SETTINGS_SELECT_COLUMNS}
                 """,
@@ -303,6 +364,11 @@ class IdentityRepository:
                     chunk_max_chars,
                     chunk_overlap_chars,
                     ocr_pdf_dpi,
+                    org_profile,
+                    org_name,
+                    org_short_name,
+                    assistant_display_name,
+                    json.dumps(org_domain_config or {}, ensure_ascii=False),
                 ),
             ).fetchone()
             conn.commit()

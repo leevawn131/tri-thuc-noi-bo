@@ -1,6 +1,15 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from pydantic import BaseModel, Field
+
+AnswerStatus = Literal[
+    "VERIFIED",
+    "NEED_CLARIFICATION",
+    "INSUFFICIENT_EVIDENCE",
+    "CONFLICT",
+    "TECHNICAL_ERROR",
+    "LEGACY_UNVERIFIED",
+]
 
 
 class CitationDTO(BaseModel):
@@ -9,6 +18,16 @@ class CitationDTO(BaseModel):
     location: str
     preview: str
     excerpt: str
+    chunkId: str | None = None
+    sectionId: str | None = None
+    documentVersion: int = 1
+    sourceKind: str = "LEGACY_UNKNOWN"
+    sheetName: str | None = None
+    rowStart: int | None = None
+    rowEnd: int | None = None
+    pageNumber: int | None = None
+    accessScope: str | None = None
+    redacted: bool = False
 
 
 class MessageDTO(BaseModel):
@@ -16,6 +35,10 @@ class MessageDTO(BaseModel):
     role: Literal["user", "assistant"]
     text: str | None = None
     grounded: bool = False
+    answerStatus: AnswerStatus = "LEGACY_UNVERIFIED"
+    asOfDate: str | None = None
+    hideCitationsUi: bool = False
+    verificationMeta: dict[str, Any] = Field(default_factory=dict)
     badgeLabel: str | None = None
     lead: str | None = None
     summary: str | None = None
@@ -49,6 +72,10 @@ class FeedbackResponse(BaseModel):
 
 class SaveTurnAssistantPayload(BaseModel):
     grounded: bool
+    answerStatus: AnswerStatus = "LEGACY_UNVERIFIED"
+    asOfDate: str | None = None
+    hideCitationsUi: bool = False
+    verificationMeta: dict[str, Any] = Field(default_factory=dict)
     badgeLabel: str
     lead: str
     summary: str
@@ -70,9 +97,24 @@ class SaveTurnResponse(BaseModel):
     assistantMessage: MessageDTO
 
 
+class ConversationContextResponse(BaseModel):
+    conversationId: str
+    contextText: str
+    includedTurns: int
+
+
 class ConversationStatsResponse(BaseModel):
     totalAnsweredCount: int
-    satisfactionRate: int
+    totalTurns: int = 0
+    verifiedAnsweredCount: int = 0
+    refusedCount: int = 0
+    errorCount: int = 0
+    citedTurnsCount: int = 0
+    satisfactionRate: int | None = None
+    feedbackCount: int = 0
+    positiveFeedbackCount: int = 0
+    negativeFeedbackCount: int = 0
+    uniqueFeedbackUsersCount: int = 0
 
 
 def format_time_hm(dt: datetime | None) -> str:

@@ -5,10 +5,12 @@ from app.core.security import create_access_token, hash_password, verify_passwor
 from app.repositories.identity_repository import IdentityRepository
 from app.schemas.identity import (
     AIBehaviorSettings,
+    BrandingSettings,
     CreateUserRequest,
     DataSourceItem,
     GovernanceSettings,
     InternalSettingsResponse,
+    InternalUserInfo,
     LoginResponse,
     RagConfigSettings,
     SystemSettingsResponse,
@@ -25,61 +27,78 @@ ROLE_LABELS = {
     "EMPLOYEE": "Cán bộ / Giảng viên",
 }
 
-EXTERNAL_CONNECTORS_STATUS = [
-    DataSourceItem(
-        id="src-gdrive",
-        name="Google Drive Trường ĐH Vinh",
-        icon="cloud_done",
-        available=False,
-        connected=False,
-        autoSync=False,
-        statusLabel="Chưa khả dụng",
-        description="Tích hợp đồng bộ tự động Google Drive chưa khả dụng trong phiên bản đồ án. Vui lòng tải file trực tiếp tại mục Quản lý tài liệu.",
-    ),
-    DataSourceItem(
-        id="src-notion",
-        name="Cổng thông tin / Trang nội bộ ĐH Vinh",
-        icon="article",
-        available=False,
-        connected=False,
-        autoSync=False,
-        statusLabel="Chưa khả dụng",
-        description="Tích hợp đồng bộ tự động cổng thông tin nội bộ chưa khả dụng trong phiên bản đồ án.",
-    ),
-    DataSourceItem(
-        id="src-web",
-        name="Website Trường Đại học Vinh (vinhuni.edu.vn)",
-        icon="language",
-        available=False,
-        connected=False,
-        autoSync=False,
-        statusLabel="Chưa khả dụng",
-        description="Thu thập nội dung tự động từ trang thông tin công khai của nhà trường chưa khả dụng.",
-    ),
-]
+
+def _build_connectors_status(org_short_name: str) -> list[DataSourceItem]:
+    return [
+        DataSourceItem(
+            id="src-gdrive",
+            name=f"Google Drive {org_short_name}",
+            icon="cloud_done",
+            available=False,
+            connected=False,
+            autoSync=False,
+            statusLabel="Chưa khả dụng",
+            description="Tích hợp đồng bộ tự động Google Drive chưa khả dụng trong phiên bản hiện tại. Vui lòng tải file trực tiếp tại mục Quản lý tài liệu.",
+        ),
+        DataSourceItem(
+            id="src-notion",
+            name=f"Cổng thông tin / Trang nội bộ {org_short_name}",
+            icon="article",
+            available=False,
+            connected=False,
+            autoSync=False,
+            statusLabel="Chưa khả dụng",
+            description="Tích hợp đồng bộ tự động cổng thông tin nội bộ chưa khả dụng trong phiên bản hiện tại.",
+        ),
+        DataSourceItem(
+            id="src-web",
+            name="Website công khai / nhập từ manifest",
+            icon="language",
+            available=False,
+            connected=False,
+            autoSync=False,
+            statusLabel="Chưa khả dụng",
+            description="Đồng bộ web tự động chưa bật. Bạn có thể chuẩn bị gói tài liệu ngoại tuyến qua scripts/crawl_vinhuni_docs.py --import-manifest.",
+        ),
+    ]
 
 
 def _build_rag_config(row: dict[str, Any]) -> RagConfigSettings:
-    """Map database settings row to RagConfigSettings with safe defaults."""
+    """Map database settings row to RagConfigSettings preserving valid 0 values."""
+    def _val(key: str, default: Any) -> Any:
+        v = row.get(key)
+        return default if v is None else v
+
     return RagConfigSettings(
-        topK=int(row.get("retrieval_top_k", 5)),
-        scoreThreshold=float(row.get("retrieval_score_threshold", 0.30)),
-        relativeScoreRatio=float(row.get("relative_score_ratio", 0.72)),
-        maxContextChunks=int(row.get("max_context_chunks", 3)),
-        maxCitations=int(row.get("max_citations", 3)),
-        temperature=float(row.get("llm_temperature", 0.10)),
-        topP=float(row.get("llm_top_p", 0.90)),
-        numCtx=int(row.get("llm_num_ctx", 4096)),
-        maxBullets=int(row.get("max_bullets", 6)),
-        chunkMaxChars=int(row.get("chunk_max_chars", 700)),
-        chunkOverlapChars=int(row.get("chunk_overlap_chars", 120)),
-        ocrPdfDpi=int(row.get("ocr_pdf_dpi", 200)),
+        topK=int(_val("retrieval_top_k", 5)),
+        scoreThreshold=float(_val("retrieval_score_threshold", 0.30)),
+        relativeScoreRatio=float(_val("relative_score_ratio", 0.72)),
+        maxContextChunks=int(_val("max_context_chunks", 3)),
+        maxCitations=int(_val("max_citations", 3)),
+        temperature=float(_val("llm_temperature", 0.10)),
+        topP=float(_val("llm_top_p", 0.90)),
+        numCtx=int(_val("llm_num_ctx", 4096)),
+        maxBullets=int(_val("max_bullets", 6)),
+        chunkMaxChars=int(_val("chunk_max_chars", 700)),
+        chunkOverlapChars=int(_val("chunk_overlap_chars", 120)),
+        ocrPdfDpi=int(_val("ocr_pdf_dpi", 200)),
+    )
+
+
+def _build_branding(row: dict[str, Any]) -> BrandingSettings:
+    return BrandingSettings(
+        orgProfile=row.get("org_profile") or "vinhuni",
+        orgName=row.get("org_name") or "Trường Đại học Vinh",
+        orgShortName=row.get("org_short_name") or "ĐH Vinh",
+        assistantDisplayName=row.get("assistant_display_name") or "KnowDesk AI",
+        orgDomainConfig=row.get("org_domain_config") or {},
     )
 
 
 def _to_system_settings_response(row: dict[str, Any]) -> SystemSettingsResponse:
+    branding = _build_branding(row)
     return SystemSettingsResponse(
-        dataSources=EXTERNAL_CONNECTORS_STATUS,
+        dataSources=_build_connectors_status(branding.orgShortName),
         aiBehavior=AIBehaviorSettings(
             strictness=row["strictness"],
             tone=row["tone"],
@@ -90,6 +109,7 @@ def _to_system_settings_response(row: dict[str, Any]) -> SystemSettingsResponse:
             remindStaleDocuments=row["remind_stale_documents"],
         ),
         ragConfig=_build_rag_config(row),
+        branding=branding,
     )
 
 
@@ -103,6 +123,9 @@ def to_user_response(row: dict[str, Any]) -> UserResponse:
         role=row["role_code"],
         roleLabel=row["role_label"],
         department=row["department"],
+        departmentCode=row.get("department_code") or "",
+        defaultScopeCode=row.get("default_scope_code") or "ALL",
+        tokenVersion=int(row.get("token_version") or 1),
         status=row["status"],
         lastActive=format_last_active(row.get("last_active_at")),
         permissions=list(row.get("permissions") or []),
@@ -137,11 +160,14 @@ class IdentityService:
                 "full_name": user_dto.fullName,
                 "role": user_dto.role,
                 "department": user_dto.department,
+                "department_code": user_dto.departmentCode,
+                "default_scope_code": user_dto.defaultScopeCode,
+                "token_version": user_dto.tokenVersion,
             }
         )
         return LoginResponse(accessToken=token, access_token=token, user=user_dto)
 
-    def get_current_user(self, user_id: str) -> UserResponse:
+    def get_current_user(self, user_id: str, *, expected_token_version: int | None = None) -> UserResponse:
         row = self.repo.get_user_by_id(user_id)
         if not row:
             raise HTTPException(
@@ -153,7 +179,29 @@ class IdentityService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Tài khoản đã bị tạm khóa.",
             )
+        current_tv = int(row.get("token_version") or 1)
+        if expected_token_version is not None and int(expected_token_version) != current_tv:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Phiên đăng nhập đã hết hiệu lực do thay đổi quyền hoặc đơn vị. Vui lòng đăng nhập lại.",
+            )
         return to_user_response(row)
+
+    def get_internal_user(self, user_id: str) -> InternalUserInfo:
+        row = self.repo.get_user_by_id(user_id)
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        return InternalUserInfo(
+            id=row["id"],
+            email=row["email"],
+            fullName=row["full_name"],
+            role=row["role_code"],
+            department=row["department"],
+            departmentCode=row.get("department_code") or "",
+            defaultScopeCode=row.get("default_scope_code") or "ALL",
+            tokenVersion=int(row.get("token_version") or 1),
+            status=row["status"],
+        )
 
     def list_users(self) -> list[UserResponse]:
         return [to_user_response(row) for row in self.repo.list_users()]
@@ -191,6 +239,15 @@ class IdentityService:
                     detail="Email này đã được sử dụng bởi tài khoản khác.",
                 )
 
+        # Immediately invalidate old JWT sessions when role, department, status, or password changes!
+        bump_tv = any(
+            (
+                payload.role is not None and payload.role != existing["role_code"],
+                payload.department is not None and payload.department.strip() != existing["department"],
+                payload.status is not None and payload.status != existing["status"],
+                bool(payload.password),
+            )
+        )
         pw_hash = hash_password(payload.password) if payload.password else None
         updated = self.repo.update_user(
             user_id,
@@ -201,21 +258,24 @@ class IdentityService:
             department_name=payload.department,
             status=payload.status,
             password_hash=pw_hash,
+            bump_token_version=bump_tv,
         )
         if not updated:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người dùng.")
         return to_user_response(updated)
+
+    def get_public_profile(self) -> BrandingSettings:
+        row = self.repo.get_settings()
+        return _build_branding(row)
 
     def get_settings(self) -> SystemSettingsResponse:
         row = self.repo.get_settings()
         return _to_system_settings_response(row)
 
     def update_settings(self, payload: UpdateSettingsRequest) -> SystemSettingsResponse:
-        rag_cfg = (
-            payload.ragConfig
-            if payload.ragConfig is not None
-            else _build_rag_config(self.repo.get_settings())
-        )
+        current = self.repo.get_settings()
+        rag_cfg = payload.ragConfig if payload.ragConfig is not None else _build_rag_config(current)
+        branding = payload.branding if payload.branding is not None else _build_branding(current)
         row = self.repo.update_settings(
             strictness=payload.aiBehavior.strictness,
             tone=payload.aiBehavior.tone,
@@ -234,6 +294,11 @@ class IdentityService:
             chunk_max_chars=rag_cfg.chunkMaxChars,
             chunk_overlap_chars=rag_cfg.chunkOverlapChars,
             ocr_pdf_dpi=rag_cfg.ocrPdfDpi,
+            org_profile=branding.orgProfile,
+            org_name=branding.orgName,
+            org_short_name=branding.orgShortName,
+            assistant_display_name=branding.assistantDisplayName,
+            org_domain_config=branding.orgDomainConfig,
         )
         return _to_system_settings_response(row)
 
@@ -250,6 +315,7 @@ class IdentityService:
                 remindStaleDocuments=row["remind_stale_documents"],
             ),
             ragConfig=_build_rag_config(row),
+            branding=_build_branding(row),
         )
 
     def get_stats(self) -> UserStatsResponse:

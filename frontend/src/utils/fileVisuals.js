@@ -44,8 +44,8 @@ export function getFileVisual(filename = '') {
   return {
     ext: lower.endsWith('.txt') ? 'TXT' : 'FILE',
     icon: 'description',
-    bgCls: 'bg-slate-100 dark:bg-slate-800/80',
-    textCls: 'text-slate-600 dark:text-slate-300',
-    ringCls: 'ring-slate-200 dark:ring-slate-700',
+    bgCls: 'bg-slate-100 dark:bg-neutral-800/80',
+    textCls: 'text-slate-600 dark:text-neutral-300',
+    ringCls: 'ring-slate-200 dark:ring-neutral-700',
   };
 }

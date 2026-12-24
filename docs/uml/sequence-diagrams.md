@@ -20,7 +20,7 @@ sequenceDiagram
     Admin->>FE: Chọn file + danh mục + phạm vi (ALL/CSKH/ADMIN_ONLY)
     FE->>GW: POST /api/documents/upload (JWT + multipart)
     GW->>DOC: Chuyển tiếp request + JWT
-    DOC->>DOC: Kiểm tra quyền, định dạng & dung lượng <= 25MB
+    DOC->>DOC: Kiểm tra quyền, định dạng & dung lượng <= 50MB
     DOC->>MINIO: Lưu tệp gốc
     DOC->>PG: Lưu metadata (status=PENDING) & log UPLOAD
     DOC->>MQ: Publish {document_id, mode="full"}

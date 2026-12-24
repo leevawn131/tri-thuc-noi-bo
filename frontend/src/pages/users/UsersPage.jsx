@@ -142,7 +142,7 @@ export function UsersPage() {
           <h1 className="font-display text-headline-lg text-slate-900 dark:text-white text-balance">
             Quản lý người dùng &amp; Phân quyền
           </h1>
-          <p className="font-body text-body-md text-slate-500 dark:text-slate-400 text-pretty">
+          <p className="font-body text-body-md text-slate-500 dark:text-neutral-400 text-pretty">
             Phân bổ vai trò và đơn vị thuộc Trường Đại học Vinh để mỗi cán bộ chỉ tra cứu đúng nhóm văn bản được phép.
           </p>
         </div>
@@ -157,9 +157,9 @@ export function UsersPage() {
 
       {/* Overview KPI Cards */}
       <section className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-stretch">
-        <article className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-card flex flex-col justify-between gap-3">
+        <article className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 shadow-card flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-label text-label-md text-slate-500 dark:text-slate-400">
+            <span className="font-label text-label-md text-slate-500 dark:text-neutral-400">
               Tổng số tài khoản
             </span>
             <div className="w-9 h-9 rounded-xl bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center">
@@ -172,15 +172,15 @@ export function UsersPage() {
             <span className="font-display text-display-lg text-slate-900 dark:text-white tabular-nums">
               {users.length}
             </span>
-            <span className="font-label text-label-sm text-slate-500 dark:text-slate-400">
+            <span className="font-label text-label-sm text-slate-500 dark:text-neutral-400">
               {deptCount} phòng ban nội bộ
             </span>
           </div>
         </article>
 
-        <article className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-card flex flex-col justify-between gap-3">
+        <article className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 shadow-card flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-label text-label-md text-slate-500 dark:text-slate-400">
+            <span className="font-label text-label-md text-slate-500 dark:text-neutral-400">
               Đang hoạt động
             </span>
             <div className="w-9 h-9 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
@@ -199,9 +199,9 @@ export function UsersPage() {
           </div>
         </article>
 
-        <article className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-card flex flex-col justify-between gap-3">
+        <article className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 shadow-card flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-label text-label-md text-slate-500 dark:text-slate-400">
+            <span className="font-label text-label-md text-slate-500 dark:text-neutral-400">
               Quản trị &amp; Quản lý tri thức
             </span>
             <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
@@ -214,7 +214,7 @@ export function UsersPage() {
             <span className="font-display text-display-lg text-slate-900 dark:text-white tabular-nums">
               {managerCount}
             </span>
-            <span className="font-label text-label-sm text-slate-500 dark:text-slate-400">
+            <span className="font-label text-label-sm text-slate-500 dark:text-neutral-400">
               Có quyền tải &amp; duyệt tài liệu
             </span>
           </div>
@@ -240,7 +240,7 @@ export function UsersPage() {
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Tìm tên, email, phòng ban..."
-                className="w-full rounded-xl bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 pl-10 pr-4 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none shadow-2xs"
+                className="w-full rounded-xl bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 pl-10 pr-4 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none shadow-2xs"
               />
             </label>
           </div>
@@ -260,7 +260,7 @@ export function UsersPage() {
                   className={`shrink-0 px-3.5 py-1.5 rounded-full font-label text-label-sm transition-all ${
                     active
                       ? 'bg-blue-600 text-white shadow-xs shadow-blue-600/25'
-                      : 'bg-white dark:bg-[#0F1523] border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-blue-400 dark:hover:border-blue-500/50'
+                      : 'bg-white dark:bg-[#121212] border border-slate-200 dark:border-neutral-800 text-slate-600 dark:text-neutral-300 hover:border-blue-400 dark:hover:border-blue-500/50'
                   }`}
                 >
                   {item.label}
@@ -292,33 +292,33 @@ export function UsersPage() {
         ) : (
           <>
             {/* Desktop/Tablet Table (md+) */}
-            <div className="hidden md:block bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl shadow-card overflow-hidden">
+            <div className="hidden md:block bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl shadow-card overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
-                  <thead className="bg-slate-50/90 dark:bg-slate-900/60 border-b border-slate-200/80 dark:border-slate-800">
+                  <thead className="bg-slate-50/90 dark:bg-neutral-900/60 border-b border-slate-200/80 dark:border-neutral-800">
                     <tr>
-                      <th scope="col" className="px-5 py-3.5 font-label text-label-sm uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      <th scope="col" className="px-5 py-3.5 font-label text-label-sm uppercase tracking-wider text-slate-500 dark:text-neutral-400">
                         Thành viên
                       </th>
-                      <th scope="col" className="px-4 py-3.5 font-label text-label-sm uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      <th scope="col" className="px-4 py-3.5 font-label text-label-sm uppercase tracking-wider text-slate-500 dark:text-neutral-400">
                         Phòng ban
                       </th>
-                      <th scope="col" className="px-4 py-3.5 font-label text-label-sm uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      <th scope="col" className="px-4 py-3.5 font-label text-label-sm uppercase tracking-wider text-slate-500 dark:text-neutral-400">
                         Vai trò
                       </th>
-                      <th scope="col" className="px-4 py-3.5 font-label text-label-sm uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      <th scope="col" className="px-4 py-3.5 font-label text-label-sm uppercase tracking-wider text-slate-500 dark:text-neutral-400">
                         Trạng thái
                       </th>
-                      <th scope="col" className="px-5 py-3.5 font-label text-label-sm uppercase tracking-wider text-slate-500 dark:text-slate-400 text-right">
+                      <th scope="col" className="px-5 py-3.5 font-label text-label-sm uppercase tracking-wider text-slate-500 dark:text-neutral-400 text-right">
                         Thao tác
                       </th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  <tbody className="divide-y divide-slate-100 dark:divide-neutral-800/80">
                     {filteredUsers.map((member) => (
                       <tr
                         key={member.id}
-                        className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                        className="hover:bg-slate-50/80 dark:hover:bg-neutral-800/40 transition-colors"
                       >
                         <td className="px-5 py-3.5">
                           <div className="flex items-center gap-3">
@@ -329,13 +329,13 @@ export function UsersPage() {
                               <span className="font-label text-label-lg text-slate-900 dark:text-white truncate">
                                 {member.fullName}
                               </span>
-                              <span className="font-body text-label-sm text-slate-500 dark:text-slate-400 truncate">
+                              <span className="font-body text-label-sm text-slate-500 dark:text-neutral-400 truncate">
                                 {member.email} · {member.title}
                               </span>
                             </div>
                           </div>
                         </td>
-                        <td className="px-4 py-3.5 font-body text-body-md text-slate-600 dark:text-slate-300">
+                        <td className="px-4 py-3.5 font-body text-body-md text-slate-600 dark:text-neutral-300">
                           {member.department}
                         </td>
                         <td className="px-4 py-3.5">
@@ -361,7 +361,7 @@ export function UsersPage() {
                               type="button"
                               onClick={() => openEditModal(member)}
                               aria-label={`Chỉnh sửa ${member.fullName}`}
-                              className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                              className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-500 dark:text-neutral-400 hover:bg-slate-100 dark:hover:bg-neutral-800 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
                             >
                               <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
                                 edit
@@ -375,7 +375,7 @@ export function UsersPage() {
                                   ? `Tạm khóa ${member.fullName}`
                                   : `Mở khóa ${member.fullName}`
                               }
-                              className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors"
+                              className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-500 dark:text-neutral-400 hover:bg-slate-100 dark:hover:bg-neutral-800 hover:text-slate-900 dark:hover:text-white transition-colors"
                             >
                               <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
                                 {member.status === 'ACTIVE' ? 'lock' : 'lock_open'}
@@ -395,7 +395,7 @@ export function UsersPage() {
               {filteredUsers.map((member) => (
                 <article
                   key={member.id}
-                  className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-4 shadow-card flex flex-col gap-3"
+                  className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-4 shadow-card flex flex-col gap-3"
                 >
                   <div className="flex items-start gap-3">
                     <div className="w-10 h-10 rounded-full bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shrink-0">
@@ -405,10 +405,10 @@ export function UsersPage() {
                       <span className="font-label text-label-lg text-slate-900 dark:text-white truncate">
                         {member.fullName}
                       </span>
-                      <span className="font-body text-label-sm text-slate-500 dark:text-slate-400 truncate">
+                      <span className="font-body text-label-sm text-slate-500 dark:text-neutral-400 truncate">
                         {member.email}
                       </span>
-                      <span className="font-body text-label-sm text-slate-500 dark:text-slate-400">
+                      <span className="font-body text-label-sm text-slate-500 dark:text-neutral-400">
                         {member.title} · {member.department}
                       </span>
                     </div>
@@ -427,7 +427,7 @@ export function UsersPage() {
                     )}
                   </div>
 
-                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-neutral-800">
                     <Button
                       variant="secondary"
                       size="sm"
@@ -466,7 +466,7 @@ export function UsersPage() {
           )}
 
           <label className="flex flex-col gap-1.5" htmlFor="user-form-fullname">
-            <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+            <span className="font-label text-label-md text-slate-700 dark:text-neutral-200">
               Họ và tên
             </span>
             <input
@@ -477,12 +477,12 @@ export function UsersPage() {
               value={form.fullName}
               onChange={(e) => setForm((p) => ({ ...p, fullName: e.target.value }))}
               placeholder="Ví dụ: Nguyễn Minh Tuấn"
-              className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+              className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
             />
           </label>
 
           <label className="flex flex-col gap-1.5" htmlFor="user-form-email">
-            <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+            <span className="font-label text-label-md text-slate-700 dark:text-neutral-200">
               Email nội bộ
             </span>
             <input
@@ -493,12 +493,12 @@ export function UsersPage() {
               value={form.email}
               onChange={(e) => setForm((p) => ({ ...p, email: e.target.value }))}
               placeholder="tuan.nguyen@knowdesk.vn"
-              className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+              className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
             />
           </label>
 
           <label className="flex flex-col gap-1.5" htmlFor="user-form-title">
-            <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+            <span className="font-label text-label-md text-slate-700 dark:text-neutral-200">
               Chức danh
             </span>
             <input
@@ -508,13 +508,13 @@ export function UsersPage() {
               value={form.title}
               onChange={(e) => setForm((p) => ({ ...p, title: e.target.value }))}
               placeholder="Ví dụ: Chuyên viên Phòng Đào tạo"
-              className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+              className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
             />
           </label>
 
           {!IS_MOCK_MODE && (
             <label className="flex flex-col gap-1.5" htmlFor="user-form-password">
-              <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+              <span className="font-label text-label-md text-slate-700 dark:text-neutral-200">
                 {editingUser ? 'Đặt mật khẩu mới (để trống nếu giữ nguyên)' : 'Mật khẩu khởi tạo'}
               </span>
               <input
@@ -525,14 +525,14 @@ export function UsersPage() {
                 value={form.password}
                 onChange={(e) => setForm((p) => ({ ...p, password: e.target.value }))}
                 placeholder={editingUser ? 'Để trống nếu không đổi' : 'Mặc định: Employee@123'}
-                className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               />
             </label>
           )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <label className="flex flex-col gap-1.5" htmlFor="user-form-role">
-              <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+              <span className="font-label text-label-md text-slate-700 dark:text-neutral-200">
                 Vai trò
               </span>
               <select
@@ -540,7 +540,7 @@ export function UsersPage() {
                 name="role"
                 value={form.role}
                 onChange={(e) => setForm((p) => ({ ...p, role: e.target.value }))}
-                className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 pl-3.5 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 pl-3.5 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               >
                 {ROLE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -551,7 +551,7 @@ export function UsersPage() {
             </label>
 
             <label className="flex flex-col gap-1.5" htmlFor="user-form-department">
-              <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+              <span className="font-label text-label-md text-slate-700 dark:text-neutral-200">
                 Đơn vị / Phòng ban
               </span>
               <select
@@ -559,7 +559,7 @@ export function UsersPage() {
                 name="department"
                 value={form.department}
                 onChange={(e) => setForm((p) => ({ ...p, department: e.target.value }))}
-                className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 pl-3.5 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 pl-3.5 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               >
                 {(form.department && !DEPARTMENT_OPTIONS.includes(form.department)
                   ? [form.department, ...DEPARTMENT_OPTIONS]

@@ -61,28 +61,28 @@ export function StatusBanner({ tone = 'success', message, onClose }) {
 
 export function LoadingState({ message = 'Đang tải dữ liệu...' }) {
   return (
-    <div className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-10 shadow-card flex flex-col items-center justify-center gap-3 text-center">
+    <div className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-10 shadow-card flex flex-col items-center justify-center gap-3 text-center">
       <div className="w-12 h-12 rounded-2xl bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 ring-1 ring-blue-100 dark:ring-blue-500/25 flex items-center justify-center">
         <span className="material-symbols-outlined text-[22px] animate-spin" aria-hidden="true">
           progress_activity
         </span>
       </div>
-      <p className="font-body text-body-md text-slate-600 dark:text-slate-300">{message}</p>
+      <p className="font-body text-body-md text-slate-600 dark:text-neutral-300">{message}</p>
     </div>
   );
 }
 
 export function EmptyState({ icon = 'folder_open', title, description, actionLabel, onAction }) {
   return (
-    <div className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-10 shadow-card flex flex-col items-center justify-center gap-3 text-center">
-      <div className="w-14 h-14 rounded-2xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-400 flex items-center justify-center">
+    <div className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-10 shadow-card flex flex-col items-center justify-center gap-3 text-center">
+      <div className="w-14 h-14 rounded-2xl bg-slate-100 dark:bg-neutral-800/80 border border-slate-200 dark:border-neutral-700 text-slate-400 dark:text-neutral-400 flex items-center justify-center">
         <span className="material-symbols-outlined text-[26px]" aria-hidden="true">
           {icon}
         </span>
       </div>
-      <h3 className="font-title text-title-md text-slate-900 dark:text-slate-100">{title}</h3>
+      <h3 className="font-title text-title-md text-slate-900 dark:text-neutral-100">{title}</h3>
       {description && (
-        <p className="font-body text-body-md text-slate-500 dark:text-slate-400 max-w-md text-pretty">
+        <p className="font-body text-body-md text-slate-500 dark:text-neutral-400 max-w-md text-pretty">
           {description}
         </p>
       )}
@@ -99,15 +99,15 @@ export function EmptyState({ icon = 'folder_open', title, description, actionLab
 
 export function ErrorState({ title = 'Không thể tải dữ liệu', description, onRetry }) {
   return (
-    <div className="bg-white dark:bg-[#0F1523] border border-rose-200 dark:border-rose-500/30 rounded-2xl p-10 shadow-card flex flex-col items-center justify-center gap-3 text-center">
+    <div className="bg-white dark:bg-[#121212] border border-rose-200 dark:border-rose-500/30 rounded-2xl p-10 shadow-card flex flex-col items-center justify-center gap-3 text-center">
       <div className="w-14 h-14 rounded-2xl bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 ring-1 ring-rose-200 dark:ring-rose-500/30 flex items-center justify-center">
         <span className="material-symbols-outlined text-[26px]" aria-hidden="true">
           error_outline
         </span>
       </div>
-      <h3 className="font-title text-title-md text-slate-900 dark:text-slate-100">{title}</h3>
+      <h3 className="font-title text-title-md text-slate-900 dark:text-neutral-100">{title}</h3>
       {description && (
-        <p className="font-body text-body-md text-slate-500 dark:text-slate-400 max-w-md text-pretty">
+        <p className="font-body text-body-md text-slate-500 dark:text-neutral-400 max-w-md text-pretty">
           {description}
         </p>
       )}

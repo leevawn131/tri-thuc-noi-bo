@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     internal_service_token: str = "knowdesk-internal-service-token-change-me"
 
-    max_file_size_bytes: int = 25 * 1024 * 1024  # 25 MB
+    max_file_size_bytes: int = 50 * 1024 * 1024  # 50 MB
 
     @property
     def database_dsn(self) -> str:

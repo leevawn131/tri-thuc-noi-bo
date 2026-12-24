@@ -10,7 +10,7 @@ from pypdf import PageObject, PdfReader
 from pypdf.generic import NameObject
 
 from app.core.config import get_settings
-from app.services.chunker import clean_text
+from app.services.chunker import clean_text, compute_content_hash
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 _CID_PATTERN = re.compile(r"\(cid:\d+\)")
@@ -245,7 +245,7 @@ async def _call_ocr_service(
         form_data["dpi"] = str(int(pdf_dpi))
     if region is not None:
         form_data["region"] = region
-    async with httpx.AsyncClient(timeout=180.0) as client:
+    async with httpx.AsyncClient(timeout=360.0) as client:
         resp = await client.post(
             f"{settings.ocr_service_url.rstrip('/')}/internal/ocr/extract",
             headers={"X-Internal-Token": settings.internal_service_token},
@@ -298,7 +298,12 @@ async def _extract_stamped_header_text(
     return "\n".join(parts)
 
 
-def _split_heading_and_body(page_text: str, page_num: int) -> list[dict]:
+def _split_heading_and_body(
+    page_text: str,
+    page_num: int,
+    *,
+    source_kind: str = "EXTRACTED_TEXT",
+) -> list[dict]:
     cleaned = clean_text(page_text)
     if not cleaned:
         return []
@@ -323,6 +328,9 @@ def _split_heading_and_body(page_text: str, page_num: int) -> list[dict]:
                     "location": f"Trang {page_num} · Mục {idx}",
                     "heading": heading,
                     "content": body,
+                    "source_kind": source_kind,
+                    "page_number": page_num,
+                    "content_hash": compute_content_hash(f"{heading}\n{body}"),
                 }
             )
     return sections
@@ -357,6 +365,9 @@ def _extract_txt(file_bytes: bytes) -> list[dict]:
                     "location": f"Trang 1 · Mục {idx}",
                     "heading": heading,
                     "content": body,
+                    "source_kind": "EXTRACTED_TEXT",
+                    "page_number": 1,
+                    "content_hash": compute_content_hash(f"{heading}\n{body}"),
                 }
             )
     return sections
@@ -378,6 +389,8 @@ def _extract_docx(file_bytes: bytes) -> list[dict]:
                     "location": f"Mục {sec_idx}",
                     "heading": current_heading,
                     "content": body,
+                    "source_kind": "EXTRACTED_TEXT",
+                    "content_hash": compute_content_hash(f"{current_heading}\n{body}"),
                 }
             )
             sec_idx += 1
@@ -407,38 +420,76 @@ def _extract_docx(file_bytes: bytes) -> list[dict]:
     return sections
 
 
-def _extract_xlsx(file_bytes: bytes) -> list[dict]:
+def _extract_xlsx(file_bytes: bytes, *, rows_per_section: int = 15) -> list[dict]:
     wb = load_workbook(BytesIO(file_bytes), data_only=True, read_only=True)
     sections: list[dict] = []
     try:
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
-            rows_text: list[str] = []
             headers: list[str] = []
+            header_line = ""
+            data_rows: list[tuple[int, str]] = []
             for row_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
                 values = [clean_text(str(cell)) if cell is not None else "" for cell in row]
                 if not any(values):
                     continue
-                if row_idx == 1:
-                    headers = values
-                    rows_text.append("Cột dữ liệu: " + " | ".join(v for v in values if v))
+                if row_idx == 1 or (not headers and len([v for v in values if v]) >= 2):
+                    if not headers:
+                        headers = values
+                        header_line = "Cột dữ liệu: " + " | ".join(v for v in values if v)
+                        continue
+                if headers:
+                    max_cols = max(len(headers), len(values))
+                    pairs = []
+                    for i in range(max_cols):
+                        val = values[i] if i < len(values) else ""
+                        if not val:
+                            continue
+                        col_name = headers[i] if i < len(headers) and headers[i] else f"Cột {i + 1}"
+                        pairs.append(f"{col_name}: {val}")
+                    row_text = f"[Dòng {row_idx}] " + " ; ".join(pairs)
                 else:
-                    if headers and len(headers) == len(values):
-                        pairs = [
-                            f"{headers[i] or f'Cột {i + 1}'}: {values[i]}"
-                            for i in range(len(values))
-                            if values[i]
-                        ]
-                        rows_text.append(" ; ".join(pairs))
-                    else:
-                        rows_text.append(" | ".join(v for v in values if v))
+                    row_text = f"[Dòng {row_idx}] " + " | ".join(v for v in values if v)
+                data_rows.append((row_idx, row_text))
 
-            if rows_text:
+            if not data_rows:
+                if header_line:
+                    sections.append(
+                        {
+                            "location": f"Trang tính {sheet_name} · Dòng 1",
+                            "heading": f"Bảng dữ liệu — {sheet_name}",
+                            "content": header_line,
+                            "source_kind": "TABLE_ROW",
+                            "sheet_name": sheet_name,
+                            "row_start": 1,
+                            "row_end": 1,
+                            "content_hash": compute_content_hash(header_line),
+                        }
+                    )
+                continue
+
+            for start in range(0, len(data_rows), max(1, rows_per_section)):
+                batch = data_rows[start : start + max(1, rows_per_section)]
+                r_start = batch[0][0]
+                r_end = batch[-1][0]
+                lines = [header_line, *(txt for _, txt in batch)] if header_line else [txt for _, txt in batch]
+                body = "\n".join(lines)
+                loc = (
+                    f"Trang tính {sheet_name} · Dòng {r_start}–{r_end}"
+                    if r_start != r_end
+                    else f"Trang tính {sheet_name} · Dòng {r_start}"
+                )
+                heading = f"Bảng dữ liệu — {sheet_name} (Dòng {r_start}–{r_end})" if r_start != r_end else f"Bảng dữ liệu — {sheet_name} (Dòng {r_start})"
                 sections.append(
                     {
-                        "location": f"Trang tính {sheet_name}",
-                        "heading": f"Bảng dữ liệu — {sheet_name}",
-                        "content": "\n".join(rows_text),
+                        "location": loc,
+                        "heading": heading,
+                        "content": body,
+                        "source_kind": "TABLE_ROW",
+                        "sheet_name": sheet_name,
+                        "row_start": r_start,
+                        "row_end": r_end,
+                        "content_hash": compute_content_hash(f"{heading}\n{body}"),
                     }
                 )
     finally:
@@ -466,7 +517,7 @@ async def extract_document_sections(
             page_nums.append(page_num)
             if page_num == 1:
                 header_ocr_chunks.append(p.get("text", ""))
-            sections.extend(_split_heading_and_body(p.get("text", ""), page_num))
+            sections.extend(_split_heading_and_body(p.get("text", ""), page_num, source_kind="OCR_TEXT"))
         return ExtractionResult(
             sections=sections,
             ocr_used=True,
@@ -530,7 +581,7 @@ async def extract_document_sections(
                 p_num = int(p.get("page_number", 1))
                 if p_num == 1 and not header_ocr_text:
                     header_ocr_text = p.get("text", "") or ""
-                sections.extend(_split_heading_and_body(p.get("text", ""), p_num))
+                sections.extend(_split_heading_and_body(p.get("text", ""), p_num, source_kind="OCR_TEXT"))
             return ExtractionResult(
                 sections=sections,
                 ocr_used=True,
@@ -556,7 +607,8 @@ async def extract_document_sections(
             sections = []
             for idx, pypdf_text, _ in inspected:
                 page_text = ocr_text_by_page.get(idx, "") if idx in ocr_set else pypdf_text
-                sections.extend(_split_heading_and_body(page_text, idx))
+                page_kind = "OCR_TEXT" if idx in ocr_set else "EXTRACTED_TEXT"
+                sections.extend(_split_heading_and_body(page_text, idx, source_kind=page_kind))
 
             header_ocr_text = ocr_text_by_page.get(1, "")
             if 1 not in ocr_set and _header_has_missing_stamped_fields(inspected[0][1]):
@@ -600,7 +652,7 @@ async def extract_document_sections(
 
         sections = []
         for idx, page_text, _ in inspected:
-            sections.extend(_split_heading_and_body(page_text, idx))
+            sections.extend(_split_heading_and_body(page_text, idx, source_kind="EXTRACTED_TEXT"))
         return ExtractionResult(
             sections=sections,
             ocr_used=False,

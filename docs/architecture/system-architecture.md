@@ -50,7 +50,7 @@ Mỗi microservice sở hữu riêng schema/kho lưu trữ của mình và khôn
 | `frontend` | `5173` | `localStorage` (JWT) | Giao diện React + Vite theo thiết kế Stitch (`TriThức CSKH`), hỗ trợ Real API & Mock mode |
 | `api-gateway` | `8000` | Không có DB | Điểm vào duy nhất từ Frontend, CORS, làm sạch header nhạy cảm, định tuyến REST, `/api/metrics`, `/health` |
 | `identity-service` | `8001` | PostgreSQL schema `identity` | Đăng nhập, JWT, `bcrypt`, quản lý `users`, `roles`, `permissions`, `departments`, `system_settings` |
-| `document-service` | `8002` | PostgreSQL schema `documents` + MinIO `knowdesk-documents` | Upload ≤25MB, lưu tệp gốc, quản lý metadata/sections/logs, phát sự kiện RabbitMQ |
+| `document-service` | `8002` | PostgreSQL schema `documents` + MinIO `knowdesk-documents` | Upload ≤50MB, lưu tệp gốc, quản lý metadata/sections/logs, phát sự kiện RabbitMQ |
 | `processing-service` | `8003` | Không có DB (Worker) | Tiêu thụ RabbitMQ, trích xuất PDF/DOCX/TXT/XLSX, gọi OCR có điều kiện, làm sạch, chunking, gọi Embedding & Retrieval |
 | `ocr-service` | `8004` | Không có DB | Tesseract (`vie+eng`) + `pdf2image` nhận dạng PDF scan và hình ảnh |
 | `embedding-service` | `8005` | Cache volume ONNX | Sinh vector embedding cho chunks và câu hỏi (`fastembed` mặc định hoặc `ollama` `bge-m3`) |

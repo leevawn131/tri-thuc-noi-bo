@@ -2,7 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useOutletContext } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext.jsx';
 import { useKnowledge } from '../../contexts/KnowledgeContext.jsx';
-import { QUICK_SUGGESTIONS } from '../../services/mockData.js';
+import { resolveOrgProfile } from '../../utils/orgProfiles.js';
+import { getBusinessTodayIso } from '../../utils/documentMetadata.js';
 import Button from '../../components/Button.jsx';
 import StatusBadge from '../../components/StatusBadge.jsx';
 import { LoadingState, StatusBanner } from '../../components/StateFeedback.jsx';
@@ -11,28 +12,24 @@ import { getFileVisual } from '../../utils/fileVisuals.js';
 import SourceExcerptModal from './SourceExcerptModal.jsx';
 import ConversationHistoryDrawer from './ConversationHistoryDrawer.jsx';
 
-const STARTER_PROMPTS = [
-  {
-    icon: 'qr_code_scanner',
-    tag: 'Đăng ký học',
-    text: 'Quy trình đăng ký học và thanh toán học phí trực tuyến qua mã QR gồm những bước nào?',
-  },
-  {
-    icon: 'school',
-    tag: 'Chứng chỉ B1',
-    text: 'Lịch thi đánh giá năng lực ngoại ngữ bậc 3 (chứng chỉ B1) đợt 3 năm học 2026–2027 tổ chức khi nào?',
-  },
-  {
-    icon: 'payments',
-    tag: 'Lệ phí thi',
-    text: 'Hướng dẫn đăng ký và thanh toán lệ phí thi chứng chỉ ngoại ngữ trên cổng thông tin sinh viên thực hiện ra sao?',
-  },
-  {
-    icon: 'receipt_long',
-    tag: 'Học vụ',
-    text: 'Sinh viên còn nợ học phí kỳ cũ thì có đăng ký học và thanh toán kỳ mới được không?',
-  },
-];
+function getAnswerBadgeProps(msg) {
+  const status = msg.answerStatus || (msg.grounded ? 'LEGACY_UNVERIFIED' : 'INSUFFICIENT_EVIDENCE');
+  switch (status) {
+    case 'VERIFIED':
+      return { tone: 'ready', icon: 'verified', label: msg.badgeLabel || 'Đã xác minh từ đoạn gốc' };
+    case 'NEED_CLARIFICATION':
+      return { tone: 'primary', icon: 'help', label: msg.badgeLabel || 'Cần làm rõ thêm thông tin' };
+    case 'CONFLICT':
+      return { tone: 'failed', icon: 'warning', label: msg.badgeLabel || 'Phát hiện nguồn mâu thuẫn' };
+    case 'TECHNICAL_ERROR':
+      return { tone: 'failed', icon: 'error', label: msg.badgeLabel || 'Lỗi kỹ thuật hệ thống' };
+    case 'LEGACY_UNVERIFIED':
+      return { tone: 'neutral', icon: 'history', label: 'Câu trả lời cũ (chưa kiểm chứng lại)' };
+    case 'INSUFFICIENT_EVIDENCE':
+    default:
+      return { tone: 'processing', icon: 'info', label: msg.badgeLabel || 'Chưa xác minh được từ tài liệu' };
+  }
+}
 
 export function ChatPage() {
   const { user, permissions } = useAuth();
@@ -47,12 +44,16 @@ export function ChatPage() {
     askQuestion,
     rateMessage,
     deleteConversation,
+    settings,
     loadingStates,
     errorStates,
   } = useKnowledge();
 
+  const orgProfile = useMemo(() => resolveOrgProfile(settings?.branding), [settings?.branding]);
+
   const location = useLocation();
   const [question, setQuestion] = useState('');
+  const [asOfDate, setAsOfDate] = useState(() => getBusinessTodayIso());
   const [isAsking, setIsAsking] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [activeCitation, setActiveCitation] = useState(null);
@@ -98,7 +99,7 @@ export function ChatPage() {
     setIsAsking(true);
 
     try {
-      await askQuestion({ question: trimmed, user });
+      await askQuestion({ question: trimmed, asOf: asOfDate || null, user });
       window.setTimeout(() => {
         bottomAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
       }, 60);
@@ -161,7 +162,7 @@ export function ChatPage() {
   return (
     <div className="flex-1 h-full min-h-0 flex flex-col overflow-hidden">
       {/* Compact Workspace Sub-header */}
-      <header className="shrink-0 bg-white/75 dark:bg-[#0F1523]/75 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/80 px-4 sm:px-6 lg:px-8 py-3">
+      <header className="shrink-0 bg-white/75 dark:bg-[#121212]/75 backdrop-blur-md border-b border-slate-200/80 dark:border-neutral-800/80 px-4 sm:px-6 lg:px-8 py-3">
         <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-xl bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-200/60 dark:border-blue-500/25 flex items-center justify-center shrink-0">
@@ -171,11 +172,11 @@ export function ChatPage() {
             </div>
             <div className="flex flex-col min-w-0">
               <h1 className="font-title text-title-md text-slate-900 dark:text-white truncate">
-                {activeConversation?.title || 'Hỏi nhanh văn bản & quy định Trường ĐH Vinh'}
+                {activeConversation?.title || orgProfile.chatSubtitle}
               </h1>
-              <span className="font-label text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                Trả lời dựa trên tài liệu Trường Đại học Vinh được phân quyền (
-                {user?.department || 'Toàn trường'}) kèm nguồn trích dẫn
+              <span className="font-label text-[11px] text-slate-500 dark:text-neutral-400 truncate">
+                Trả lời dựa trên tài liệu {orgProfile.orgName} được phân quyền (
+                {user?.department || orgProfile.orgShortName}) kèm nguồn trích dẫn
               </span>
             </div>
           </div>
@@ -213,7 +214,7 @@ export function ChatPage() {
           ) : messages.length === 0 ? (
             <section className="animate-surface-enter flex flex-col gap-6 py-2 sm:py-6">
               {/* Welcome Banner */}
-              <div className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-6 sm:p-8 shadow-card flex flex-col sm:flex-row sm:items-center gap-4">
+              <div className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-6 sm:p-8 shadow-card flex flex-col sm:flex-row sm:items-center gap-4">
                 <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-md shadow-blue-600/20 flex items-center justify-center shrink-0">
                   <span className="material-symbols-outlined text-[24px]" aria-hidden="true">
                     menu_book
@@ -223,7 +224,7 @@ export function ChatPage() {
                   <h2 className="font-display text-headline-md text-slate-900 dark:text-white text-balance">
                     Xin chào {user?.fullName}, bạn cần tra cứu quy định gì?
                   </h2>
-                  <p className="font-body text-body-md text-slate-500 dark:text-slate-400 text-pretty">
+                  <p className="font-body text-body-md text-slate-500 dark:text-neutral-400 text-pretty">
                     Chọn một tình huống mẫu bên dưới hoặc đặt câu hỏi bằng tiếng Việt tự nhiên. Trợ
                     lý sẽ đối chiếu kho tri thức và hiển thị nguồn trích dẫn cụ thể.
                   </p>
@@ -232,12 +233,12 @@ export function ChatPage() {
 
               {/* Starter Question Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                {STARTER_PROMPTS.map((item) => (
+                {orgProfile.starterPrompts.map((item) => (
                   <button
                     key={item.text}
                     type="button"
                     onClick={() => handleSuggestionClick(item.text)}
-                    className="group text-left bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-4 shadow-card hover:shadow-card-hover hover:border-blue-400 dark:hover:border-blue-500/50 transition-all duration-state-change flex flex-col justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                    className="group text-left bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-4 shadow-card hover:shadow-card-hover hover:border-blue-400 dark:hover:border-blue-500/50 transition-all duration-state-change flex flex-col justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     <div className="flex items-start gap-3">
                       <div className="w-8 h-8 rounded-xl bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
@@ -245,12 +246,12 @@ export function ChatPage() {
                           {item.icon}
                         </span>
                       </div>
-                      <span className="font-label text-label-md text-slate-800 dark:text-slate-100 leading-snug text-pretty">
+                      <span className="font-label text-label-md text-slate-800 dark:text-neutral-100 leading-snug text-pretty">
                         {item.text}
                       </span>
                     </div>
                     <div className="flex items-center justify-between pl-11">
-                      <span className="font-label text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                      <span className="font-label text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-neutral-800 text-slate-500 dark:text-neutral-400">
                         {item.tag}
                       </span>
                       <span className="font-label text-label-sm text-blue-600 dark:text-blue-400 opacity-80 group-hover:opacity-100 inline-flex items-center gap-1">
@@ -282,10 +283,10 @@ export function ChatPage() {
                 return (
                   <article
                     key={msg.id}
-                    className="animate-surface-enter bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-4 sm:p-6 shadow-card flex flex-col gap-4"
+                    className="animate-surface-enter bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-4 sm:p-6 shadow-card flex flex-col gap-4"
                   >
                     {/* Answer Header */}
-                    <header className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+                    <header className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-neutral-800">
                       <div className="flex items-center gap-2.5">
                         <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shrink-0">
                           <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
@@ -297,16 +298,21 @@ export function ChatPage() {
                         </span>
                       </div>
                       <StatusBadge
-                        tone={msg.grounded ? 'ready' : 'processing'}
-                        icon={msg.grounded ? 'check_circle' : 'info'}
+                        tone={getAnswerBadgeProps(msg).tone}
+                        icon={getAnswerBadgeProps(msg).icon}
                       >
-                        {msg.badgeLabel}
+                        {getAnswerBadgeProps(msg).label}
                       </StatusBadge>
                     </header>
+                    {msg.asOfDate && (
+                      <span className="font-mono text-[11px] text-slate-400 dark:text-neutral-500 -mt-2">
+                        Mốc hiệu lực áp dụng: {msg.asOfDate}
+                      </span>
+                    )}
 
                     {/* Answer Body */}
                     <div className="flex flex-col gap-2.5 max-w-prose">
-                      <p className="font-body text-body-lg text-slate-800 dark:text-slate-100 text-pretty leading-relaxed">
+                      <p className="font-body text-body-lg text-slate-800 dark:text-neutral-100 text-pretty leading-relaxed">
                         {msg.lead && (
                           <strong className="font-semibold text-slate-950 dark:text-white">
                             {msg.lead}{' '}
@@ -315,7 +321,7 @@ export function ChatPage() {
                         {msg.summary}
                       </p>
                       {msg.bullets?.length > 0 && (
-                        <ul className="list-disc pl-5 flex flex-col gap-1.5 text-slate-700 dark:text-slate-200">
+                        <ul className="list-disc pl-5 flex flex-col gap-1.5 text-slate-700 dark:text-neutral-200">
                           {msg.bullets.map((bullet, idx) => (
                             <li key={idx}>
                               <span className="font-body text-body-md text-pretty leading-relaxed">
@@ -328,9 +334,9 @@ export function ChatPage() {
                     </div>
 
                     {/* RAG Source Citations */}
-                    {msg.citations?.length > 0 && (
+                    {!msg.hideCitationsUi && msg.citations?.length > 0 && (
                       <div className="flex flex-col gap-2.5 pt-2">
-                        <span className="font-label text-label-sm uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                        <span className="font-label text-label-sm uppercase tracking-wider text-slate-400 dark:text-neutral-500">
                           Nguồn tham khảo ({msg.citations.length}) · bấm để xem nguyên văn
                         </span>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-stretch">
@@ -348,7 +354,7 @@ export function ChatPage() {
                                     setActiveCitation(cit);
                                   }
                                 }}
-                                className="group h-full bg-slate-50/80 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 rounded-xl p-3.5 flex flex-col justify-between gap-2 hover:border-blue-400 dark:hover:border-blue-500/50 hover:bg-blue-50/40 dark:hover:bg-blue-500/10 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                className="group h-full bg-slate-50/80 dark:bg-neutral-900/60 border border-slate-200/80 dark:border-neutral-800 rounded-xl p-3.5 flex flex-col justify-between gap-2 hover:border-blue-400 dark:hover:border-blue-500/50 hover:bg-blue-50/40 dark:hover:bg-blue-500/10 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                               >
                                 <header className="flex items-start gap-2.5">
                                   <div
@@ -362,15 +368,15 @@ export function ChatPage() {
                                     </span>
                                   </div>
                                   <div className="flex flex-col gap-0.5 min-w-0">
-                                    <h3 className="font-label text-label-md text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-300 transition-colors line-clamp-1">
+                                    <h3 className="font-label text-label-md text-slate-900 dark:text-neutral-100 group-hover:text-blue-700 dark:group-hover:text-blue-300 transition-colors line-clamp-1">
                                       {cit.docTitle}
                                     </h3>
-                                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                    <span className="font-mono text-[11px] text-slate-500 dark:text-neutral-400">
                                       {cit.location}
                                     </span>
                                   </div>
                                 </header>
-                                <p className="font-body text-label-sm text-slate-600 dark:text-slate-400 text-pretty line-clamp-2">
+                                <p className="font-body text-label-sm text-slate-600 dark:text-neutral-400 text-pretty line-clamp-2">
                                   {cit.preview}
                                 </p>
                               </div>
@@ -381,9 +387,9 @@ export function ChatPage() {
                     )}
 
                     {/* Feedback + Copy Footer */}
-                    <footer className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                    <footer className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 dark:border-neutral-800">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-label text-label-sm text-slate-400 dark:text-slate-500 hidden sm:inline">
+                        <span className="font-label text-label-sm text-slate-400 dark:text-neutral-500 hidden sm:inline">
                           Đánh giá:
                         </span>
                         <button
@@ -398,7 +404,7 @@ export function ChatPage() {
                           className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border font-label text-label-sm transition-colors ${
                             msg.feedback === 'up'
                               ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-300 dark:border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
-                              : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                              : 'border-slate-200 dark:border-neutral-700 text-slate-600 dark:text-neutral-300 hover:bg-slate-50 dark:hover:bg-neutral-800'
                           }`}
                         >
                           <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
@@ -418,7 +424,7 @@ export function ChatPage() {
                           className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border font-label text-label-sm transition-colors ${
                             msg.feedback === 'down'
                               ? 'bg-rose-50 dark:bg-rose-500/15 border-rose-300 dark:border-rose-500/40 text-rose-700 dark:text-rose-300'
-                              : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                              : 'border-slate-200 dark:border-neutral-700 text-slate-600 dark:text-neutral-300 hover:bg-slate-50 dark:hover:bg-neutral-800'
                           }`}
                         >
                           <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
@@ -431,7 +437,7 @@ export function ChatPage() {
                       <button
                         type="button"
                         onClick={() => handleCopyAnswer(msg)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-500/15 hover:text-blue-700 dark:hover:text-blue-300 font-label text-label-sm transition-colors"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-neutral-800 text-slate-700 dark:text-neutral-200 hover:bg-blue-50 dark:hover:bg-blue-500/15 hover:text-blue-700 dark:hover:text-blue-300 font-label text-label-sm transition-colors"
                       >
                         <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
                           {copiedId === msg.id ? 'check' : 'content_copy'}
@@ -444,7 +450,7 @@ export function ChatPage() {
               })}
 
               {isAsking && (
-                <article className="animate-surface-enter bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-card flex items-center gap-4">
+                <article className="animate-surface-enter bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 shadow-card flex items-center gap-4">
                   <div className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-blue-50 dark:bg-blue-500/15">
                     <span
                       className="w-2 h-2 rounded-full bg-blue-600 dark:bg-blue-400 animate-typing-dot"
@@ -463,7 +469,7 @@ export function ChatPage() {
                     <span className="font-label text-label-md text-slate-900 dark:text-white">
                       Đang tra cứu trong kho tài liệu nội bộ...
                     </span>
-                    <span className="font-body text-label-sm text-slate-500 dark:text-slate-400">
+                    <span className="font-body text-label-sm text-slate-500 dark:text-neutral-400">
                       Đang đối chiếu phân quyền và trích xuất đoạn văn bản phù hợp nhất.
                     </span>
                   </div>
@@ -478,33 +484,49 @@ export function ChatPage() {
 
       {/* Bottom Question Composer Dock */}
       <div
-        className={`shrink-0 z-20 bg-[#F7F8FC]/95 dark:bg-[#0B0F19]/95 backdrop-blur-md border-t border-slate-200/70 dark:border-slate-800/80 pt-2.5 px-4 sm:px-6 lg:px-8 ${
+        className={`shrink-0 z-20 bg-[#F7F8FC]/95 dark:bg-[#0A0A0A]/95 backdrop-blur-md border-t border-slate-200/70 dark:border-neutral-800/80 pt-2.5 px-4 sm:px-6 lg:px-8 ${
           hasBottomNav ? 'pb-[4.5rem] md:pb-4' : 'pb-4 sm:pb-5'
         }`}
       >
         <div className="max-w-3xl mx-auto flex flex-col gap-2">
-          {/* Quick Suggestions Strip */}
-          <div
-            className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5"
-            aria-label="Câu hỏi gợi ý"
-          >
-            <span className="font-label text-[11px] text-slate-400 dark:text-slate-500 shrink-0 pr-1">
-              Gợi ý:
-            </span>
-            {QUICK_SUGGESTIONS.map((item) => (
-              <button
-                key={item.label}
-                type="button"
-                onClick={() => handleSuggestionClick(item.question)}
-                className="shrink-0 px-3 py-1 rounded-full bg-white dark:bg-[#0F1523] border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-blue-400 dark:hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-300 font-label text-label-sm transition-colors shadow-2xs"
-              >
-                {item.label}
-              </button>
-            ))}
+          {/* Quick Suggestions Strip + As-Of Date */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div
+              className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 min-w-0 flex-1"
+              aria-label="Câu hỏi gợi ý"
+            >
+              <span className="font-label text-[11px] text-slate-400 dark:text-neutral-500 shrink-0 pr-1">
+                Gợi ý:
+              </span>
+              {orgProfile.quickSuggestions.map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => handleSuggestionClick(item.question)}
+                  className="shrink-0 px-3 py-1 rounded-full bg-white dark:bg-[#121212] border border-slate-200 dark:border-neutral-800 text-slate-600 dark:text-neutral-300 hover:border-blue-400 dark:hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-300 font-label text-label-sm transition-colors shadow-2xs"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+            <label
+              htmlFor="chat-as-of-date"
+              className="inline-flex items-center gap-1.5 text-[11px] font-label text-slate-500 dark:text-neutral-400 shrink-0"
+              title="Tra cứu quy định đang có hiệu lực tại ngày này"
+            >
+              <span>Mốc ngày:</span>
+              <input
+                id="chat-as-of-date"
+                type="date"
+                value={asOfDate}
+                onChange={(e) => setAsOfDate(e.target.value)}
+                className="rounded-lg bg-white dark:bg-[#121212] border border-slate-200 dark:border-neutral-800 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-neutral-200"
+              />
+            </label>
           </div>
 
           <form onSubmit={handleSubmit}>
-            <div className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-2 shadow-float flex items-end gap-2 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/20 transition-all">
+            <div className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-2 shadow-float flex items-end gap-2 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/20 transition-all">
               <label htmlFor="questionInput" className="sr-only">
                 Nhập câu hỏi của bạn
               </label>
@@ -518,7 +540,7 @@ export function ChatPage() {
                 onKeyDown={handleComposerKeyDown}
                 disabled={isAsking}
                 placeholder="Hỏi quy trình, chính sách nội bộ..."
-                className="flex-1 resize-none border-0 bg-transparent px-3 py-2 max-h-36 font-body text-body-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:ring-0 focus:outline-none"
+                className="flex-1 resize-none border-0 bg-transparent px-3 py-2 max-h-36 font-body text-body-md text-slate-900 dark:text-neutral-100 placeholder:text-slate-400 focus:ring-0 focus:outline-none"
               />
               <Button
                 type="submit"

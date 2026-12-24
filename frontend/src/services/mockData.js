@@ -22,6 +22,8 @@ export const VALIDITY_STATUS_OPTIONS = [
   { value: 'EXPIRED', label: 'Hết hiệu lực' },
   { value: 'UPCOMING', label: 'Chưa có hiệu lực' },
   { value: 'NO_EXPIRY', label: 'Không thời hạn' },
+  { value: 'UNKNOWN', label: 'Chưa rõ thời hạn' },
+  { value: 'CONFLICT', label: 'Xung đột ngày' },
 ];
 
 export const DEPARTMENT_OPTIONS = [
@@ -375,4 +377,11 @@ export const INITIAL_SETTINGS = {
     remindStaleDocuments: true,
   },
   ragConfig: { ...DEFAULT_RAG_CONFIG },
+  branding: {
+    orgProfile: 'vinhuni',
+    orgName: 'Trường Đại học Vinh',
+    orgShortName: 'ĐH Vinh',
+    assistantDisplayName: 'KnowDesk AI',
+    orgDomainConfig: {},
+  },
 };

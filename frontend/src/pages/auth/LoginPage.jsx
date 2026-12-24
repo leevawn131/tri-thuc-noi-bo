@@ -74,9 +74,9 @@ export function LoginPage() {
   }
 
   return (
-    <div className="min-h-[100dvh] grid grid-cols-1 lg:grid-cols-12 bg-[#F7F8FC] dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100">
+    <div className="min-h-[100dvh] grid grid-cols-1 lg:grid-cols-12 bg-[#F7F8FC] dark:bg-[#0A0A0A] text-slate-900 dark:text-neutral-100">
       {/* Left Brand Showcase Panel (Desktop) */}
-      <aside className="hidden lg:flex lg:col-span-6 xl:col-span-7 relative overflow-hidden bg-[#090E1D] text-white p-10 xl:p-14 flex-col justify-between">
+      <aside className="hidden lg:flex lg:col-span-6 xl:col-span-7 relative overflow-hidden bg-[#070707] text-white p-10 xl:p-14 flex-col justify-between">
         {/* Ambient Grid & Radial Glows */}
         <div
           className="pointer-events-none absolute inset-0 opacity-20"
@@ -182,7 +182,7 @@ export function LoginPage() {
           type="button"
           onClick={toggleTheme}
           aria-label={isDark ? 'Chuyển sang giao diện sáng' : 'Chuyển sang giao diện tối'}
-          className="absolute top-4 right-4 sm:top-6 sm:right-6 w-10 h-10 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 shadow-xs flex items-center justify-center transition-colors"
+          className="absolute top-4 right-4 sm:top-6 sm:right-6 w-10 h-10 rounded-xl bg-white dark:bg-neutral-900 border border-slate-200 dark:border-neutral-800 text-slate-600 dark:text-neutral-300 hover:bg-slate-50 dark:hover:bg-neutral-800 shadow-xs flex items-center justify-center transition-colors"
         >
           <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
             {isDark ? 'light_mode' : 'dark_mode'}
@@ -201,18 +201,18 @@ export function LoginPage() {
               <h1 className="font-display text-headline-lg text-slate-900 dark:text-white">
                 KnowDesk AI
               </h1>
-              <p className="font-body text-body-md text-slate-500 dark:text-slate-400">
+              <p className="font-body text-body-md text-slate-500 dark:text-neutral-400">
                 Trợ lý tra cứu văn bản &amp; tri thức Trường Đại học Vinh
               </p>
             </div>
           </div>
 
-          <section className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-6 sm:p-8 shadow-card flex flex-col gap-5">
+          <section className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-6 sm:p-8 shadow-card flex flex-col gap-5">
             <div className="flex flex-col gap-1">
               <h2 className="font-display text-headline-md text-slate-900 dark:text-white">
                 Đăng nhập hệ thống
               </h2>
-              <p className="font-body text-body-md text-slate-500 dark:text-slate-400">
+              <p className="font-body text-body-md text-slate-500 dark:text-neutral-400">
                 Sử dụng tài khoản nội bộ Trường Đại học Vinh để bắt đầu tra cứu.
               </p>
             </div>
@@ -221,7 +221,7 @@ export function LoginPage() {
 
             <form onSubmit={handleSubmit} className="flex flex-col gap-4">
               <label className="flex flex-col gap-1.5" htmlFor="login-email">
-                <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+                <span className="font-label text-label-md text-slate-700 dark:text-neutral-200">
                   Email nội bộ
                 </span>
                 <input
@@ -233,12 +233,12 @@ export function LoginPage() {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="ten.nhanvien@knowdesk.vn"
-                  className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 font-body text-body-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-900 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none transition-colors"
+                  className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3.5 py-2.5 font-body text-body-md text-slate-900 dark:text-neutral-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-neutral-900 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none transition-colors"
                 />
               </label>
 
               <label className="flex flex-col gap-1.5" htmlFor="login-password">
-                <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+                <span className="font-label text-label-md text-slate-700 dark:text-neutral-200">
                   Mật khẩu
                 </span>
                 <div className="relative flex items-center">
@@ -251,13 +251,13 @@ export function LoginPage() {
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Nhập mật khẩu của bạn"
-                    className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 pl-3.5 pr-11 py-2.5 font-body text-body-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-900 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none transition-colors"
+                    className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 pl-3.5 pr-11 py-2.5 font-body text-body-md text-slate-900 dark:text-neutral-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-neutral-900 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none transition-colors"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword((prev) => !prev)}
                     aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
-                    className="absolute right-2.5 w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                    className="absolute right-2.5 w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-neutral-200 hover:bg-slate-100 dark:hover:bg-neutral-800 transition-colors"
                   >
                     <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
                       {showPassword ? 'visibility_off' : 'visibility'}
@@ -278,47 +278,49 @@ export function LoginPage() {
               </Button>
             </form>
 
-            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-col gap-2.5">
-              <span className="font-label text-label-sm text-slate-500 dark:text-slate-400">
-                {IS_MOCK_MODE
-                  ? 'Đăng nhập nhanh (Chế độ demo phân quyền):'
-                  : 'Tài khoản mẫu đồ án (bấm để đăng nhập kiểm thử):'}
-              </span>
-              <div className="flex flex-col gap-2">
-                {demoAccounts.map((acc) => (
-                  <button
-                    key={acc.id}
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleDemoLogin(acc.email)}
-                    className="group w-full text-left px-3.5 py-2.5 rounded-xl bg-slate-50/80 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 hover:border-blue-400 dark:hover:border-blue-500/60 hover:bg-blue-50/40 dark:hover:bg-blue-500/10 flex items-center justify-between gap-3 transition-all disabled:opacity-50"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-8 h-8 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-blue-600 dark:text-blue-400 flex items-center justify-center font-label text-label-sm shrink-0">
-                        {acc.initials || 'KD'}
-                      </div>
-                      <div className="flex flex-col min-w-0">
-                        <span className="font-label text-label-md text-slate-900 dark:text-slate-100 truncate">
-                          {acc.fullName} · {acc.roleLabel}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {acc.email}
-                          {!IS_MOCK_MODE && DEMO_PASSWORDS[acc.email]
-                            ? ` · ${DEMO_PASSWORDS[acc.email]}`
-                            : ''}
-                        </span>
-                      </div>
-                    </div>
-                    <span
-                      className="material-symbols-outlined text-[18px] text-slate-400 group-hover:text-blue-600 dark:group-hover:text-blue-400 group-hover:translate-x-0.5 transition-all shrink-0"
-                      aria-hidden="true"
+            {(IS_MOCK_MODE || import.meta.env.VITE_ENABLE_DEMO_LOGIN === 'true') && (
+              <div className="pt-4 border-t border-slate-100 dark:border-neutral-800 flex flex-col gap-2.5">
+                <span className="font-label text-label-sm text-slate-500 dark:text-neutral-400">
+                  {IS_MOCK_MODE
+                    ? 'Đăng nhập nhanh (Chế độ demo phân quyền):'
+                    : 'Tài khoản mẫu đồ án (bấm để đăng nhập kiểm thử):'}
+                </span>
+                <div className="flex flex-col gap-2">
+                  {demoAccounts.map((acc) => (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleDemoLogin(acc.email)}
+                      className="group w-full text-left px-3.5 py-2.5 rounded-xl bg-slate-50/80 dark:bg-neutral-900/70 border border-slate-200/80 dark:border-neutral-800 hover:border-blue-400 dark:hover:border-blue-500/60 hover:bg-blue-50/40 dark:hover:bg-blue-500/10 flex items-center justify-between gap-3 transition-all disabled:opacity-50"
                     >
-                      arrow_forward
-                    </span>
-                  </button>
-                ))}
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-8 h-8 rounded-full bg-white dark:bg-neutral-800 border border-slate-200 dark:border-neutral-700 text-blue-600 dark:text-blue-400 flex items-center justify-center font-label text-label-sm shrink-0">
+                          {acc.initials || 'KD'}
+                        </div>
+                        <div className="flex flex-col min-w-0">
+                          <span className="font-label text-label-md text-slate-900 dark:text-neutral-100 truncate">
+                            {acc.fullName} · {acc.roleLabel}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500 dark:text-neutral-400 truncate">
+                            {acc.email}
+                            {!IS_MOCK_MODE && DEMO_PASSWORDS[acc.email]
+                              ? ` · ${DEMO_PASSWORDS[acc.email]}`
+                              : ''}
+                          </span>
+                        </div>
+                      </div>
+                      <span
+                        className="material-symbols-outlined text-[18px] text-slate-400 group-hover:text-blue-600 dark:group-hover:text-blue-400 group-hover:translate-x-0.5 transition-all shrink-0"
+                        aria-hidden="true"
+                      >
+                        arrow_forward
+                      </span>
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
           </section>
         </div>
       </main>

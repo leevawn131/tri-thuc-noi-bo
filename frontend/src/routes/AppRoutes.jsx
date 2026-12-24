@@ -14,7 +14,7 @@ function RequireAuth({ children }) {
   const { isAuthenticated, authLoading } = useAuth();
   if (authLoading) {
     return (
-      <div className="min-h-[100dvh] bg-[#F7F8FC] dark:bg-[#0B0F19] app-ambient-canvas flex items-center justify-center px-6">
+      <div className="min-h-[100dvh] bg-[#F7F8FC] dark:bg-[#0A0A0A] app-ambient-canvas flex items-center justify-center px-6">
         <div className="w-full max-w-md">
           <LoadingState message="Đang khôi phục phiên đăng nhập..." />
         </div>

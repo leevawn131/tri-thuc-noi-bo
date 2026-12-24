@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useKnowledge } from '../../contexts/KnowledgeContext.jsx';
 import { DEFAULT_RAG_CONFIG } from '../../services/mockData.js';
+import { ORG_PROFILES } from '../../utils/orgProfiles.js';
 import Button from '../../components/Button.jsx';
 import StatusBadge from '../../components/StatusBadge.jsx';
 import ToggleSwitch from '../../components/ToggleSwitch.jsx';
@@ -29,6 +30,13 @@ function normalizeSettingsDraft(source) {
     ragConfig: {
       ...DEFAULT_RAG_CONFIG,
       ...(source?.ragConfig || {}),
+    },
+    branding: {
+      orgProfile: source?.branding?.orgProfile || 'vinhuni',
+      orgName: source?.branding?.orgName || 'Trường Đại học Vinh',
+      orgShortName: source?.branding?.orgShortName || 'ĐH Vinh',
+      assistantDisplayName: source?.branding?.assistantDisplayName || 'KnowDesk AI',
+      orgDomainConfig: source?.branding?.orgDomainConfig || {},
     },
   };
 }
@@ -71,13 +79,13 @@ function RagNumberControl({
   }
 
   return (
-    <div className="rounded-2xl bg-slate-50/75 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-4 flex flex-col gap-2.5">
+    <div className="rounded-2xl bg-slate-50/75 dark:bg-neutral-900/60 border border-slate-200/80 dark:border-neutral-800 p-4 flex flex-col gap-2.5">
       <div className="flex items-start justify-between gap-3">
         <div className="flex flex-col gap-0.5 min-w-0">
           <label htmlFor={id} className="font-label text-label-md text-slate-900 dark:text-white">
             {label}
           </label>
-          <p className="font-body text-label-sm text-slate-500 dark:text-slate-400 text-pretty">
+          <p className="font-body text-label-sm text-slate-500 dark:text-neutral-400 text-pretty">
             {hint}
           </p>
         </div>
@@ -92,17 +100,17 @@ function RagNumberControl({
             value={value}
             onChange={handleNumberChange}
             onBlur={handleBlur}
-            className="w-20 text-right font-mono text-mono-sm bg-white dark:bg-[#0B0F19] border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+            className="w-20 text-right font-mono text-mono-sm bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-neutral-700 rounded-xl px-2.5 py-1.5 text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
           />
           {unit && (
-            <span className="font-label text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+            <span className="font-label text-[11px] text-slate-500 dark:text-neutral-400 whitespace-nowrap">
               {unit}
             </span>
           )}
         </div>
       </div>
       <div className="flex items-center gap-3">
-        <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
+        <span className="font-mono text-[11px] text-slate-400 dark:text-neutral-500 tabular-nums shrink-0">
           {min}
         </span>
         <input
@@ -117,7 +125,7 @@ function RagNumberControl({
           }
           className="w-full accent-blue-600 cursor-pointer"
         />
-        <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
+        <span className="font-mono text-[11px] text-slate-400 dark:text-neutral-500 tabular-nums shrink-0">
           {max}
         </span>
       </div>
@@ -250,7 +258,7 @@ export function SettingsPage() {
       setBanner({
         tone: 'success',
         message:
-          'Đã lưu cài đặt hệ thống và thông số RAG. Các thay đổi áp dụng ngay cho toàn Trường Đại học Vinh.',
+          'Đã lưu cài đặt hệ thống và thông số RAG. Không tự động chạy lại kho tài liệu; các tham số chia đoạn/OCR chỉ áp dụng cho tài liệu tải mới hoặc xử lý lại.',
       });
       window.setTimeout(() => setBanner(null), 3500);
     } catch (err) {
@@ -272,7 +280,7 @@ export function SettingsPage() {
           <h1 className="font-display text-headline-lg text-slate-900 dark:text-white text-balance">
             Cài đặt hệ thống &amp; Nguồn dữ liệu
           </h1>
-          <p className="font-body text-body-md text-slate-500 dark:text-slate-400 text-pretty">
+          <p className="font-body text-body-md text-slate-500 dark:text-neutral-400 text-pretty">
             Kết nối nơi lưu trữ tài liệu của Trường Đại học Vinh và tùy chỉnh cách trợ lý AI trả lời cán bộ, giảng viên.
           </p>
         </div>
@@ -285,13 +293,71 @@ export function SettingsPage() {
         <StatusBanner tone={banner.tone} message={banner.message} onClose={() => setBanner(null)} />
       )}
 
+      {/* Section 0: Organization Branding Profile */}
+      <section className="flex flex-col gap-3.5">
+        <div className="flex flex-col gap-1">
+          <h2 className="font-headline text-headline-md text-slate-900 dark:text-white">
+            Hồ sơ tổ chức &amp; thương hiệu hiển thị
+          </h2>
+          <p className="font-body text-body-md text-slate-500 dark:text-neutral-400">
+            Đổi tên hiển thị và câu hỏi mẫu giữa hồ sơ Trường Đại học Vinh hoặc doanh nghiệp trung tính (không làm thay đổi quyền hay trộn dữ liệu kho).
+          </p>
+        </div>
+        <article className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 shadow-card grid grid-cols-1 md:grid-cols-2 gap-4">
+          <label className="flex flex-col gap-1.5" htmlFor="org-profile-select">
+            <span className="font-label text-label-md text-slate-900 dark:text-white">
+              Hồ sơ mặc định
+            </span>
+            <select
+              id="org-profile-select"
+              value={draft.branding.orgProfile}
+              onChange={(e) => {
+                const code = e.target.value;
+                const preset = ORG_PROFILES[code] || ORG_PROFILES.vinhuni;
+                setDraft((prev) => ({
+                  ...prev,
+                  branding: {
+                    ...prev.branding,
+                    orgProfile: code,
+                    orgName: preset.orgName,
+                    orgShortName: preset.orgShortName,
+                    assistantDisplayName: preset.assistantDisplayName,
+                  },
+                }));
+              }}
+              className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 pl-3.5 pr-10 py-2.5 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+            >
+              <option value="vinhuni">Trường Đại học Vinh</option>
+              <option value="enterprise">Doanh nghiệp trung tính</option>
+            </select>
+          </label>
+          <label className="flex flex-col gap-1.5" htmlFor="org-name-input">
+            <span className="font-label text-label-md text-slate-900 dark:text-white">
+              Tên tổ chức hiển thị
+            </span>
+            <input
+              id="org-name-input"
+              type="text"
+              value={draft.branding.orgName}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  branding: { ...prev.branding, orgName: e.target.value },
+                }))
+              }
+              className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 px-3.5 py-2.5 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+            />
+          </label>
+        </article>
+      </section>
+
       {/* Section 1: Data Sources */}
       <section className="flex flex-col gap-3.5">
         <div className="flex flex-col gap-1">
           <h2 className="font-headline text-headline-md text-slate-900 dark:text-white">
             Nguồn dữ liệu đồng bộ tự động
           </h2>
-          <p className="font-body text-body-md text-slate-500 dark:text-slate-400">
+          <p className="font-body text-body-md text-slate-500 dark:text-neutral-400">
             Khi bạn sửa file trên các kho lưu trữ bên dưới, trợ lý AI sẽ tự động cập nhật kiến thức
             mới mà không cần tải lại thủ công.
           </p>
@@ -310,14 +376,14 @@ export function SettingsPage() {
             return (
               <article
                 key={src.id}
-                className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-card flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 shadow-card flex flex-col sm:flex-row sm:items-center justify-between gap-4"
               >
                 <div className="flex items-start gap-3.5">
                   <div
                     className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${
                       src.connected
                         ? 'bg-blue-50 dark:bg-blue-500/15 border-blue-200/70 dark:border-blue-500/25 text-blue-600 dark:text-blue-400'
-                        : 'bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-400'
+                        : 'bg-slate-100 dark:bg-neutral-800/80 border-slate-200 dark:border-neutral-700 text-slate-400 dark:text-neutral-400'
                     }`}
                   >
                     <span className="material-symbols-outlined text-[22px]" aria-hidden="true">
@@ -340,15 +406,15 @@ export function SettingsPage() {
                       )}
                     </div>
                     {src.connected ? (
-                      <p className="font-body text-body-md text-slate-500 dark:text-slate-400">
+                      <p className="font-body text-body-md text-slate-500 dark:text-neutral-400">
                         {src.pathLabel}{' '}
-                        <span className="font-mono text-mono-sm text-slate-800 dark:text-slate-200">
+                        <span className="font-mono text-mono-sm text-slate-800 dark:text-neutral-200">
                           {src.pathValue}
                         </span>{' '}
                         · Cập nhật {src.lastSynced}
                       </p>
                     ) : (
-                      <p className="font-body text-body-md text-slate-500 dark:text-slate-400">
+                      <p className="font-body text-body-md text-slate-500 dark:text-neutral-400">
                         {src.description}
                       </p>
                     )}
@@ -357,7 +423,7 @@ export function SettingsPage() {
 
                 <div className="flex items-center gap-3 shrink-0">
                   {src.available === false ? (
-                    <span className="font-label text-label-sm px-3.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
+                    <span className="font-label text-label-sm px-3.5 py-1.5 rounded-xl bg-slate-100 dark:bg-neutral-800 text-slate-500 dark:text-neutral-400 border border-slate-200 dark:border-neutral-700">
                       Chưa hỗ trợ
                     </span>
                   ) : src.connected ? (
@@ -400,12 +466,12 @@ export function SettingsPage() {
           <h2 className="font-headline text-headline-md text-slate-900 dark:text-white">
             Cách trợ lý AI trả lời
           </h2>
-          <p className="font-body text-body-md text-slate-500 dark:text-slate-400">
+          <p className="font-body text-body-md text-slate-500 dark:text-neutral-400">
             Chọn mức độ an toàn và phong cách ngôn ngữ phù hợp với đội ngũ của bạn.
           </p>
         </div>
 
-        <article className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 sm:p-6 shadow-card flex flex-col gap-5">
+        <article className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-card flex flex-col gap-5">
           {/* Strictness Radio Group */}
           <div className="flex flex-col gap-2.5">
             <span className="font-title text-title-md text-slate-900 dark:text-white">
@@ -416,7 +482,7 @@ export function SettingsPage() {
                 className={`h-full rounded-2xl p-4 flex items-start gap-3 cursor-pointer transition-all ${
                   draft.aiBehavior.strictness === 'strict'
                     ? 'bg-blue-50/70 dark:bg-blue-500/15 border-2 border-blue-600 dark:border-blue-500'
-                    : 'bg-slate-50/60 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 hover:border-blue-400'
+                    : 'bg-slate-50/60 dark:bg-neutral-900/60 border border-slate-200 dark:border-neutral-800 hover:border-blue-400'
                 }`}
               >
                 <input
@@ -437,7 +503,7 @@ export function SettingsPage() {
                   <span className="font-label text-label-lg text-slate-900 dark:text-white">
                     Chỉ trả lời đúng theo tài liệu
                   </span>
-                  <span className="font-body text-body-md text-slate-600 dark:text-slate-300 text-pretty">
+                  <span className="font-body text-body-md text-slate-600 dark:text-neutral-300 text-pretty">
                     An toàn nhất. Nếu tài liệu không đề cập, AI sẽ báo chưa có thông tin thay vì tự
                     suy đoán.
                   </span>
@@ -448,7 +514,7 @@ export function SettingsPage() {
                 className={`h-full rounded-2xl p-4 flex items-start gap-3 cursor-pointer transition-all ${
                   draft.aiBehavior.strictness === 'flexible'
                     ? 'bg-blue-50/70 dark:bg-blue-500/15 border-2 border-blue-600 dark:border-blue-500'
-                    : 'bg-slate-50/60 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 hover:border-blue-400'
+                    : 'bg-slate-50/60 dark:bg-neutral-900/60 border border-slate-200 dark:border-neutral-800 hover:border-blue-400'
                 }`}
               >
                 <input
@@ -469,7 +535,7 @@ export function SettingsPage() {
                   <span className="font-label text-label-lg text-slate-900 dark:text-white">
                     Linh hoạt gợi ý cách diễn đạt
                   </span>
-                  <span className="font-body text-body-md text-slate-600 dark:text-slate-300 text-pretty">
+                  <span className="font-body text-body-md text-slate-600 dark:text-neutral-300 text-pretty">
                     Dựa trên tài liệu gốc và gợi ý thêm cách giải đáp rõ ràng cho sinh viên, người học.
                   </span>
                 </div>
@@ -478,7 +544,7 @@ export function SettingsPage() {
           </div>
 
           {/* Tone & Citations Row */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-4 border-t border-slate-100 dark:border-slate-800">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-4 border-t border-slate-100 dark:border-neutral-800">
             <label className="flex flex-col gap-1.5" htmlFor="ai-tone-select">
               <span className="font-label text-label-lg text-slate-900 dark:text-white">
                 Giọng điệu trả lời
@@ -493,7 +559,7 @@ export function SettingsPage() {
                     aiBehavior: { ...prev.aiBehavior, tone: e.target.value },
                   }))
                 }
-                className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 pl-3.5 pr-10 py-2.5 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 pl-3.5 pr-10 py-2.5 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               >
                 <option value="friendly">Thân thiện, lịch sự (Khuyên dùng)</option>
                 <option value="concise">Ngắn gọn, đi thẳng vào ý chính</option>
@@ -501,12 +567,12 @@ export function SettingsPage() {
               </select>
             </label>
 
-            <div className="flex items-center justify-between gap-4 bg-slate-50/80 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 rounded-2xl px-4 py-3">
+            <div className="flex items-center justify-between gap-4 bg-slate-50/80 dark:bg-neutral-900/60 border border-slate-200/80 dark:border-neutral-800 rounded-2xl px-4 py-3">
               <div className="flex flex-col gap-0.5">
                 <span className="font-label text-label-lg text-slate-900 dark:text-white">
                   Luôn đính kèm nguồn trích dẫn
                 </span>
-                <span className="font-body text-label-sm text-slate-500 dark:text-slate-400">
+                <span className="font-body text-label-sm text-slate-500 dark:text-neutral-400">
                   Hiện tên file và số trang để kiểm chứng
                 </span>
               </div>
@@ -533,7 +599,7 @@ export function SettingsPage() {
             <h2 id="rag-config-heading" className="font-headline text-headline-md text-slate-900 dark:text-white">
               Thông số RAG chi tiết
             </h2>
-            <p className="font-body text-body-md text-slate-500 dark:text-slate-400">
+            <p className="font-body text-body-md text-slate-500 dark:text-neutral-400">
               Tinh chỉnh độ nhạy tìm kiếm vector, tham số sinh câu trả lời Ollama, độ dài đoạn văn bản và mật độ quét OCR.
             </p>
           </div>
@@ -542,7 +608,7 @@ export function SettingsPage() {
           </Button>
         </div>
 
-        <article className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 sm:p-6 shadow-card flex flex-col gap-6">
+        <article className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-card flex flex-col gap-6">
           {/* Group 1: Retrieval */}
           <div className="flex flex-col gap-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -620,7 +686,7 @@ export function SettingsPage() {
           </div>
 
           {/* Group 2: LLM Generation */}
-          <div className="flex flex-col gap-3.5 pt-5 border-t border-slate-100 dark:border-slate-800">
+          <div className="flex flex-col gap-3.5 pt-5 border-t border-slate-100 dark:border-neutral-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="material-symbols-outlined text-[20px] text-indigo-600 dark:text-indigo-400" aria-hidden="true">
@@ -657,12 +723,12 @@ export function SettingsPage() {
                 step={0.05}
               />
 
-              <div className="rounded-2xl bg-slate-50/75 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 p-4 flex flex-col justify-between gap-2.5">
+              <div className="rounded-2xl bg-slate-50/75 dark:bg-neutral-900/60 border border-slate-200/80 dark:border-neutral-800 p-4 flex flex-col justify-between gap-2.5">
                 <div className="flex flex-col gap-0.5">
                   <label htmlFor="rag-num-ctx" className="font-label text-label-md text-slate-900 dark:text-white">
                     Cửa sổ ngữ cảnh Ollama (num_ctx)
                   </label>
-                  <p className="font-body text-label-sm text-slate-500 dark:text-slate-400 text-pretty">
+                  <p className="font-body text-label-sm text-slate-500 dark:text-neutral-400 text-pretty">
                     Dung lượng token tối đa cho prompt và câu trả lời (tăng sẽ tốn RAM/VRAM hơn).
                   </p>
                 </div>
@@ -671,7 +737,7 @@ export function SettingsPage() {
                   name="ragNumCtx"
                   value={rag.numCtx}
                   onChange={(e) => handleRagChange('numCtx', parseInt(e.target.value, 10))}
-                  className="w-full rounded-xl bg-white dark:bg-[#0B0F19] border border-slate-200 dark:border-slate-700 pl-3.5 pr-10 py-2 font-mono text-mono-sm text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                  className="w-full rounded-xl bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-neutral-700 pl-3.5 pr-10 py-2 font-mono text-mono-sm text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
                 >
                   {numCtxOptions.map((ctxVal) => (
                     <option key={ctxVal} value={ctxVal}>
@@ -697,7 +763,7 @@ export function SettingsPage() {
           </div>
 
           {/* Group 3: Chunking & OCR */}
-          <div className="flex flex-col gap-3.5 pt-5 border-t border-slate-100 dark:border-slate-800">
+          <div className="flex flex-col gap-3.5 pt-5 border-t border-slate-100 dark:border-neutral-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="material-symbols-outlined text-[20px] text-amber-600 dark:text-amber-400" aria-hidden="true">
@@ -762,7 +828,7 @@ export function SettingsPage() {
           </h2>
         </div>
 
-        <article className="bg-white dark:bg-[#0F1523] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 sm:p-6 shadow-card grid grid-cols-1 md:grid-cols-2 gap-5">
+        <article className="bg-white dark:bg-[#121212] border border-slate-200/90 dark:border-neutral-800 rounded-2xl p-5 sm:p-6 shadow-card grid grid-cols-1 md:grid-cols-2 gap-5">
           <label className="flex flex-col gap-1.5" htmlFor="upload-permission-select">
             <span className="font-label text-label-lg text-slate-900 dark:text-white">
               Ai được phép tải tài liệu mới?
@@ -777,19 +843,19 @@ export function SettingsPage() {
                   governance: { ...prev.governance, uploadPermission: e.target.value },
                 }))
               }
-              className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 pl-3.5 pr-10 py-2.5 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+              className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 pl-3.5 pr-10 py-2.5 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
             >
               <option value="leaders">Chỉ Ban Giám hiệu &amp; Quản lý tri thức</option>
               <option value="all">Tất cả cán bộ, giảng viên</option>
             </select>
           </label>
 
-          <div className="flex items-center justify-between gap-4 bg-slate-50/80 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 rounded-2xl px-4 py-3">
+          <div className="flex items-center justify-between gap-4 bg-slate-50/80 dark:bg-neutral-900/60 border border-slate-200/80 dark:border-neutral-800 rounded-2xl px-4 py-3">
             <div className="flex flex-col gap-0.5">
               <span className="font-label text-label-lg text-slate-900 dark:text-white">
                 Nhắc kiểm tra tài liệu cũ
               </span>
-              <span className="font-body text-label-sm text-slate-500 dark:text-slate-400">
+              <span className="font-body text-label-sm text-slate-500 dark:text-neutral-400">
                 Báo Admin khi tài liệu quá 6 tháng chưa sửa
               </span>
             </div>
@@ -809,7 +875,7 @@ export function SettingsPage() {
       </section>
 
       {/* Bottom Save Action Bar */}
-      <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-200/70 dark:border-slate-800/80">
+      <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-200/70 dark:border-neutral-800/80">
         <Button variant="subtle" icon="restart_alt" onClick={handleResetRagDefaults}>
           Khôi phục mặc định RAG
         </Button>

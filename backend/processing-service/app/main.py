@@ -43,8 +43,16 @@ async def _consume_loop() -> None:
             try:
                 event = json.loads(message.body.decode("utf-8"))
                 doc_id = event["document_id"]
-                mode = event.get("mode", "full")
-                await process_document_event(doc_id, mode=mode)
+                mode = event.get("mode")
+                if not mode:
+                    raise ValueError("Sự kiện thiếu trường 'mode'.")
+                await process_document_event(
+                    doc_id,
+                    mode=mode,
+                    expected_version=event.get("expected_version"),
+                    override_manual=bool(event.get("override_manual", False)),
+                    target_pages=event.get("target_pages"),
+                )
                 await message.ack()
             except asyncio.CancelledError:
                 raise

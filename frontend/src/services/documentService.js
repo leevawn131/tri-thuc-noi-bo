@@ -17,6 +17,33 @@ export const documentService = {
     return apiClient.get(`/documents/${docId}`);
   },
 
+  async getDocumentExcerpt(docId, { sectionId, location } = {}) {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(120);
+      return null;
+    }
+    const params = {};
+    if (sectionId) params.section_id = sectionId;
+    if (location) params.location = location;
+    return apiClient.get(`/documents/${docId}/excerpt`, { params });
+  },
+
+  async getDocumentRevisions(docId) {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(120);
+      return [];
+    }
+    return apiClient.get(`/documents/${docId}/revisions`);
+  },
+
+  async updateDocumentWorkflow(docId, payload) {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(200);
+      return null;
+    }
+    return apiClient.post(`/documents/${docId}/workflow`, payload);
+  },
+
   async uploadDocument({ title, accessScope, file, needsOcr = false }) {
     const lowerName = (file?.name || '').toLowerCase();
     const isImageFile = ['.png', '.jpg', '.jpeg'].some((ext) => lowerName.endsWith(ext));
@@ -82,7 +109,7 @@ export const documentService = {
     formData.append('needs_ocr', String(Boolean(needsOcr)));
     if (file) formData.append('file', file);
     return apiClient.post('/documents/upload', formData, {
-      timeout: 60000,
+      timeout: 240000,
       headers: { 'Content-Type': 'multipart/form-data' },
     });
   },
@@ -95,12 +122,16 @@ export const documentService = {
     return apiClient.put(`/documents/${docId}`, payload);
   },
 
-  async reprocessDocument(docId, { forceOcr = false } = {}) {
+  async reprocessDocument(docId, { mode = 'full', forceOcr = false, overrideManual = false } = {}) {
     if (IS_MOCK_MODE) {
       await simulateLatency(200);
       return { id: docId, status: 'PENDING', ocrUsed: Boolean(forceOcr), needsOcr: Boolean(forceOcr) };
     }
-    return apiClient.post(`/documents/${docId}/reprocess`, { forceOcr: Boolean(forceOcr) });
+    return apiClient.post(`/documents/${docId}/reprocess`, {
+      mode,
+      forceOcr: Boolean(forceOcr),
+      overrideManual: Boolean(overrideManual),
+    });
   },
 
   async deleteDocument(docId) {

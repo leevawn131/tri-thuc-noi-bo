@@ -9,7 +9,7 @@ Hệ thống quản lý và hỏi đáp tri thức nội bộ doanh nghiệp ứ
 | **Frontend** | React 18 + Vite + Tailwind CSS | `5173` | Giao diện đăng nhập, hỏi đáp AI, quản lý tài liệu, quản lý người dùng, cài đặt |
 | **API Gateway** | Python + FastAPI | `8000` | Điểm vào duy nhất, CORS, định tuyến REST, tổng hợp `/api/metrics` & `/health` |
 | **Identity Service** | Python + FastAPI + PostgreSQL (`identity`) | `8001` | Đăng nhập JWT (`HS256`), `bcrypt`, RBAC, quản lý người dùng và cài đặt hệ thống |
-| **Document Service** | Python + FastAPI + PostgreSQL (`documents`) + MinIO | `8002` | Upload (≤25 MB), lưu trữ MinIO, metadata/sections/logs, phát event RabbitMQ |
+| **Document Service** | Python + FastAPI + PostgreSQL (`documents`) + MinIO | `8002` | Upload (≤50 MB, ≤100 tệp/lượt), lưu trữ MinIO, vòng đời/phiên bản/provenance, metadata/sections/logs, phát event RabbitMQ |
 | **Processing Service** | Python + FastAPI + RabbitMQ Worker | `8003` | Trích xuất PDF/DOCX/TXT/XLSX, gọi OCR có điều kiện, làm sạch, chunking & indexing |
 | **OCR Service** | Python + FastAPI + Tesseract (`vie+eng`) | `8004` | Nhận dạng văn bản tiếng Việt từ PDF scan và hình ảnh PNG/JPG |
 | **Embedding Service** | Python + FastAPI + FastEmbed (`ONNX`) / Ollama | `8005` | Tạo vector embedding cho tài liệu và câu hỏi |
@@ -135,9 +135,30 @@ done
 .venv/bin/pytest -v tests/e2e/test_full_rag_pipeline.py
 ```
 
+### Kiểm kê & nâng cấp kho tài liệu an toàn (`--dry-run` mặc định)
+Xem chi tiết đầy đủ quy trình sao lưu, kiểm kê chỉ đọc, áp dụng theo lô pilot, `verify` và `rollback` tại [docs/operations/upgrade-and-backup-runbook.md](docs/operations/upgrade-and-backup-runbook.md).
+
+```bash
+# Kiểm kê chỉ đọc (không ghi DB/Qdrant/MinIO)
+.venv/bin/python scripts/knowledge_upgrade.py inventory --dry-run \
+  --postgres-dsn "postgresql://knowdesk:<MAT_KHAU>@localhost:5432/knowdesk_ai" \
+  --qdrant-host localhost --qdrant-port 6333 --qdrant-collection knowdesk_documents
+
+# Kiểm tra manifest VinhUni ngoại tuyến -> vùng chờ duyệt PENDING_REVIEW (không gọi mạng)
+.venv/bin/python scripts/crawl_vinhuni_docs.py \
+  --import-manifest data/vinhuni-docs/manifest.json \
+  --stage-dir data/staging-import
+```
+
+### Lưu ý giấy phép mô hình Ollama
+- `qwen2.5:3b` (cấu hình mặc định cho đồ án máy cấu hình vừa) chịu **Qwen Research License** (phi thương mại).
+- Khi triển khai thương mại (`DEPLOYMENT_LICENSE_MODE=commercial`), hệ thống từ chối chạy `qwen2.5:3b` trừ khi chuyển sang mô hình Apache 2.0 (ví dụ `qwen2.5:7b` nếu máy đủ RAM/VRAM) hoặc đặt `ALLOW_NON_COMMERCIAL_MODELS=true`.
+- Hệ thống kiểm tra tên tag mô hình **chính xác** (`qwen2.5:7b` không nhận nhầm `qwen2.5:3b`).
+
 ## 7. Tài liệu tham khảo trong `docs/`
 - [Yêu cầu chức năng](docs/requirements/functional-requirements.md)
 - [Kiến trúc hệ thống](docs/architecture/system-architecture.md)
 - [Biểu đồ tuần tự](docs/uml/sequence-diagrams.md)
 - [Đặc tả API & Event](docs/api-specifications/api-reference.md)
+- [Quy trình Sao lưu & Nâng cấp kho 500 tài liệu](docs/operations/upgrade-and-backup-runbook.md)
 - [Báo cáo kiểm thử & Kịch bản demo](docs/reports/demo-and-test-report.md)

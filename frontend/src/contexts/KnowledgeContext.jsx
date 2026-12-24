@@ -29,14 +29,27 @@ export function KnowledgeProvider({ children }) {
   const [users, setUsers] = useState(() => (IS_MOCK_MODE ? DEMO_USERS : []));
   const [settings, setSettings] = useState(INITIAL_SETTINGS);
   const [realMetrics, setRealMetrics] = useState({
-    indexedCount: 0,
-    processingCount: 0,
-    totalDocuments: 0,
-    totalAnsweredCount: 0,
-    satisfactionRate: 100,
-    activeUsersCount: 0,
+    metricsStatus: 'loading',
+    indexedCount: null,
+    processingCount: null,
+    totalDocuments: null,
+    needsReviewCount: 0,
+    conflictCount: 0,
+    revokedCount: 0,
+    totalAnsweredCount: null,
+    totalTurns: null,
+    verifiedAnsweredCount: 0,
+    refusedCount: 0,
+    errorCount: 0,
+    citedTurnsCount: 0,
+    satisfactionRate: null,
+    feedbackCount: 0,
+    positiveFeedbackCount: 0,
+    negativeFeedbackCount: 0,
+    uniqueFeedbackUsersCount: 0,
+    activeUsersCount: null,
   });
-  const [totalAnsweredCount, setTotalAnsweredCount] = useState(1284);
+  const [totalAnsweredCount, setTotalAnsweredCount] = useState(0);
   const [loadingStates, setLoadingStates] = useState({
     documents: false,
     conversations: false,
@@ -62,6 +75,8 @@ export function KnowledgeProvider({ children }) {
       }
       if (m) {
         setRealMetrics(m);
+      } else {
+        setRealMetrics((prev) => ({ ...prev, metricsStatus: 'error' }));
       }
       setErrorStates((prev) => ({ ...prev, documents: '' }));
     } catch (err) {
@@ -111,6 +126,7 @@ export function KnowledgeProvider({ children }) {
       .then(([docs, m]) => {
         if (Array.isArray(docs)) setDocuments(docs);
         if (m) setRealMetrics(m);
+        else setRealMetrics((prev) => ({ ...prev, metricsStatus: 'error' }));
         setErrorStates((prev) => ({ ...prev, documents: '' }));
       })
       .catch((err) => {
@@ -149,7 +165,16 @@ export function KnowledgeProvider({ children }) {
           .finally(() => setLoadingStates((prev) => ({ ...prev, settings: false })))
       : Promise.resolve();
 
-    await Promise.all([convPromise, docsPromise, usersPromise, settingsPromise]);
+    const profilePromise = settingsService
+      .getPublicProfile()
+      .then((branding) => {
+        if (branding) {
+          setSettings((prev) => ({ ...prev, branding }));
+        }
+      })
+      .catch(() => {});
+
+    await Promise.all([convPromise, docsPromise, usersPromise, settingsPromise, profilePromise]);
   }, [user, permissions]);
 
   useEffect(() => {
@@ -182,6 +207,14 @@ export function KnowledgeProvider({ children }) {
       });
     }
     return detail;
+  }, []);
+
+  const updateDocumentWorkflow = useCallback(async (docId, payload) => {
+    const updated = await documentService.updateDocumentWorkflow(docId, payload);
+    if (updated) {
+      setDocuments((prev) => prev.map((d) => (d.id === docId ? updated : d)));
+    }
+    return updated;
   }, []);
 
   const uploadDocument = useCallback(
@@ -287,7 +320,7 @@ export function KnowledgeProvider({ children }) {
   );
 
   const askQuestion = useCallback(
-    async ({ question, user: currentUser }) => {
+    async ({ question, asOf = null, user: currentUser }) => {
       const trimmed = question.trim();
       if (!trimmed) return null;
 
@@ -337,6 +370,7 @@ export function KnowledgeProvider({ children }) {
         const aiMessage = await chatService.askQuestion({
           question: trimmed,
           conversationId: targetConvId,
+          asOf,
           documents,
           user: currentUser,
           settings,
@@ -399,6 +433,7 @@ export function KnowledgeProvider({ children }) {
         const result = await chatService.askQuestion({
           question: trimmed,
           conversationId: hadExistingConv ? activeConversationId : null,
+          asOf,
         });
 
         setConversations((prev) =>
@@ -531,23 +566,7 @@ export function KnowledgeProvider({ children }) {
   }, []);
 
   const syncDataSource = useCallback(async (sourceId) => {
-    const res = await settingsService.syncDataSource(sourceId);
-    setSettings((prev) => ({
-      ...prev,
-      dataSources: prev.dataSources.map((src) =>
-        src.id === sourceId
-          ? {
-              ...src,
-              connected: true,
-              autoSync: true,
-              statusLabel: 'Đang đồng bộ tự động',
-              lastSynced: res.lastSynced,
-              pathLabel: src.pathLabel || 'Trang hỗ trợ:',
-              pathValue: src.pathValue || 'https://help.knowdesk.vn',
-            }
-          : src
-      ),
-    }));
+    await settingsService.syncDataSource(sourceId);
   }, []);
 
   const metrics = useMemo(() => {
@@ -558,9 +577,15 @@ export function KnowledgeProvider({ children }) {
       ).length;
       return {
         ...realMetrics,
-        indexedCount: realMetrics.indexedCount || indexedCount,
+        indexedCount:
+          realMetrics.indexedCount !== null && realMetrics.indexedCount !== undefined
+            ? realMetrics.indexedCount
+            : indexedCount,
         processingCount,
-        totalDocuments: documents.length || realMetrics.totalDocuments,
+        totalDocuments:
+          realMetrics.totalDocuments !== null && realMetrics.totalDocuments !== undefined
+            ? realMetrics.totalDocuments
+            : documents.length,
       };
     }
 
@@ -569,15 +594,30 @@ export function KnowledgeProvider({ children }) {
       (d) => d.status === 'PENDING' || d.status === 'PROCESSING'
     ).length;
     const activeUsersCount = users.filter((u) => u.status === 'ACTIVE').length;
+    const allAssistantMsgs = conversations.flatMap((c) =>
+      (c.messages || []).filter((m) => m.role === 'assistant')
+    );
+    const rated = allAssistantMsgs.filter((m) => m.feedback === 'up' || m.feedback === 'down');
+    const upCount = rated.filter((m) => m.feedback === 'up').length;
+    const satisfactionRate = rated.length > 0 ? Math.round((upCount / rated.length) * 100) : null;
     return {
+      metricsStatus: 'ok',
       indexedCount,
       processingCount,
       totalDocuments: documents.length,
-      totalAnsweredCount,
-      satisfactionRate: 94,
+      totalAnsweredCount: totalAnsweredCount || allAssistantMsgs.length,
+      totalTurns: totalAnsweredCount || allAssistantMsgs.length,
+      verifiedAnsweredCount: allAssistantMsgs.filter((m) => m.grounded).length,
+      refusedCount: allAssistantMsgs.filter((m) => !m.grounded).length,
+      errorCount: 0,
+      satisfactionRate,
+      feedbackCount: rated.length,
+      positiveFeedbackCount: upCount,
+      negativeFeedbackCount: rated.length - upCount,
+      uniqueFeedbackUsersCount: rated.length > 0 ? 1 : 0,
       activeUsersCount,
     };
-  }, [documents, users, totalAnsweredCount, realMetrics]);
+  }, [documents, users, conversations, totalAnsweredCount, realMetrics]);
 
   const value = useMemo(
     () => ({
@@ -593,6 +633,7 @@ export function KnowledgeProvider({ children }) {
       reloadAll: loadInitialRealData,
       refreshDocuments,
       getDocumentDetail,
+      updateDocumentWorkflow,
       uploadDocument,
       updateDocument,
       reprocessDocument,
@@ -618,6 +659,7 @@ export function KnowledgeProvider({ children }) {
       loadInitialRealData,
       refreshDocuments,
       getDocumentDetail,
+      updateDocumentWorkflow,
       uploadDocument,
       updateDocument,
       reprocessDocument,

@@ -1,10 +1,11 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from pydantic import BaseModel, EmailStr, Field, model_validator
 
 
 RoleCode = Literal["ADMIN", "KNOWLEDGE_MANAGER", "EMPLOYEE"]
 UserStatus = Literal["ACTIVE", "INACTIVE"]
+OrgProfileCode = Literal["vinhuni", "enterprise"]
 
 
 class LoginRequest(BaseModel):
@@ -21,9 +22,24 @@ class UserResponse(BaseModel):
     role: RoleCode
     roleLabel: str
     department: str
+    departmentCode: str = ""
+    defaultScopeCode: str = "ALL"
+    tokenVersion: int = 1
     status: UserStatus
     lastActive: str
     permissions: list[str] = []
+
+
+class InternalUserInfo(BaseModel):
+    id: str
+    email: str
+    fullName: str
+    role: RoleCode
+    department: str
+    departmentCode: str = ""
+    defaultScopeCode: str = "ALL"
+    tokenVersion: int = 1
+    status: UserStatus
 
 
 class LoginResponse(BaseModel):
@@ -77,6 +93,14 @@ class GovernanceSettings(BaseModel):
     remindStaleDocuments: bool = True
 
 
+class BrandingSettings(BaseModel):
+    orgProfile: OrgProfileCode = "vinhuni"
+    orgName: str = "Trường Đại học Vinh"
+    orgShortName: str = "ĐH Vinh"
+    assistantDisplayName: str = "KnowDesk AI"
+    orgDomainConfig: dict[str, Any] = Field(default_factory=dict)
+
+
 class RagConfigSettings(BaseModel):
     """Fine-grained RAG pipeline parameters persisted in system settings."""
 
@@ -107,6 +131,7 @@ class SystemSettingsResponse(BaseModel):
     aiBehavior: AIBehaviorSettings
     governance: GovernanceSettings
     ragConfig: RagConfigSettings = Field(default_factory=RagConfigSettings)
+    branding: BrandingSettings = Field(default_factory=BrandingSettings)
 
 
 class UpdateSettingsRequest(BaseModel):
@@ -114,12 +139,14 @@ class UpdateSettingsRequest(BaseModel):
     aiBehavior: AIBehaviorSettings
     governance: GovernanceSettings
     ragConfig: RagConfigSettings | None = None
+    branding: BrandingSettings | None = None
 
 
 class InternalSettingsResponse(BaseModel):
     aiBehavior: AIBehaviorSettings
     governance: GovernanceSettings
     ragConfig: RagConfigSettings = Field(default_factory=RagConfigSettings)
+    branding: BrandingSettings = Field(default_factory=BrandingSettings)
 
 
 class UserStatsResponse(BaseModel):

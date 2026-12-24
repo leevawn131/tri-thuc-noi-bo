@@ -48,9 +48,9 @@ def resolve_upstream(path: str) -> tuple[str, float]:
     if path.startswith(("/api/auth", "/api/users", "/api/settings")):
         return settings.identity_service_url, 30.0
     if path.startswith("/api/documents"):
-        return settings.document_service_url, 60.0
+        return settings.document_service_url, 240.0
     if path.startswith("/api/qa"):
-        return settings.ai_qa_service_url, 130.0
+        return settings.ai_qa_service_url, 300.0
     if path.startswith("/api/conversations"):
         return settings.conversation_service_url, 30.0
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint không tồn tại.")
@@ -121,20 +121,39 @@ async def get_metrics(authorization: str | None = Header(default=None)):
         conv_req = client.get(f"{settings.conversation_service_url.rstrip('/')}/internal/stats", headers=internal_headers)
         doc_res, user_res, conv_res = await asyncio.gather(doc_req, user_req, conv_req, return_exceptions=True)
 
-    doc_data = doc_res.json() if isinstance(doc_res, httpx.Response) and doc_res.status_code == 200 else {}
-    user_data = user_res.json() if isinstance(user_res, httpx.Response) and user_res.status_code == 200 else {}
-    conv_data = conv_res.json() if isinstance(conv_res, httpx.Response) and conv_res.status_code == 200 else {}
+    doc_ok = isinstance(doc_res, httpx.Response) and doc_res.status_code == 200
+    user_ok = isinstance(user_res, httpx.Response) and user_res.status_code == 200
+    conv_ok = isinstance(conv_res, httpx.Response) and conv_res.status_code == 200
+    doc_data = doc_res.json() if doc_ok else {}
+    user_data = user_res.json() if user_ok else {}
+    conv_data = conv_res.json() if conv_ok else {}
+
+    ok_count = sum((doc_ok, user_ok, conv_ok))
+    metrics_status = "ok" if ok_count == 3 else ("error" if ok_count == 0 else "partial")
 
     return {
-        "indexedCount": doc_data.get("indexedCount", 0),
-        "processingCount": doc_data.get("processingCount", 0),
-        "failedCount": doc_data.get("failedCount", 0),
-        "totalDocuments": doc_data.get("totalDocuments", 0),
-        "totalAnsweredCount": conv_data.get("totalAnsweredCount", 0),
-        "satisfactionRate": conv_data.get("satisfactionRate", 100),
-        "activeUsersCount": user_data.get("activeUsersCount", 0),
-        "totalUsers": user_data.get("totalUsers", 0),
-        "managerCount": user_data.get("managerCount", 0),
+        "metricsStatus": metrics_status,
+        "indexedCount": doc_data.get("indexedCount", 0) if doc_ok else None,
+        "processingCount": doc_data.get("processingCount", 0) if doc_ok else None,
+        "failedCount": doc_data.get("failedCount", 0) if doc_ok else None,
+        "totalDocuments": doc_data.get("totalDocuments", 0) if doc_ok else None,
+        "needsReviewCount": doc_data.get("needsReviewCount", 0) if doc_ok else None,
+        "conflictCount": doc_data.get("conflictCount", 0) if doc_ok else None,
+        "revokedCount": doc_data.get("revokedCount", 0) if doc_ok else None,
+        "totalAnsweredCount": conv_data.get("totalAnsweredCount", 0) if conv_ok else None,
+        "totalTurns": conv_data.get("totalTurns", 0) if conv_ok else None,
+        "verifiedAnsweredCount": conv_data.get("verifiedAnsweredCount", 0) if conv_ok else None,
+        "refusedCount": conv_data.get("refusedCount", 0) if conv_ok else None,
+        "errorCount": conv_data.get("errorCount", 0) if conv_ok else None,
+        "citedTurnsCount": conv_data.get("citedTurnsCount", 0) if conv_ok else None,
+        "satisfactionRate": conv_data.get("satisfactionRate") if conv_ok else None,
+        "feedbackCount": conv_data.get("feedbackCount", 0) if conv_ok else None,
+        "positiveFeedbackCount": conv_data.get("positiveFeedbackCount", 0) if conv_ok else None,
+        "negativeFeedbackCount": conv_data.get("negativeFeedbackCount", 0) if conv_ok else None,
+        "uniqueFeedbackUsersCount": conv_data.get("uniqueFeedbackUsersCount", 0) if conv_ok else None,
+        "activeUsersCount": user_data.get("activeUsersCount", 0) if user_ok else None,
+        "totalUsers": user_data.get("totalUsers", 0) if user_ok else None,
+        "managerCount": user_data.get("managerCount", 0) if user_ok else None,
     }
 
 

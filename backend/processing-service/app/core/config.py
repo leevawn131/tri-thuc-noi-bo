@@ -26,7 +26,14 @@ class Settings(BaseSettings):
     processing_max_concurrency: int = 2
     ollama_base_url: str = "http://host.docker.internal:11435"
     ollama_llm_model: str = "qwen2.5:3b"
-    ollama_timeout_seconds: float = 90.0
+    ollama_metadata_model: str = ""
+    ollama_timeout_seconds: float = 240.0
+    deployment_license_mode: str = "academic"  # "academic" or "commercial"
+    allow_non_commercial_models: bool = False
+
+    @property
+    def effective_metadata_model(self) -> str:
+        return (self.ollama_metadata_model or "").strip() or self.ollama_llm_model
 
     @property
     def rabbitmq_url(self) -> str:

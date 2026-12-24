@@ -438,79 +438,197 @@ def _extract_signer_and_recipients(tail_text: str) -> tuple[str | None, str | No
     return signer, recipients
 
 
-def _extract_validity_dates(full_text: str) -> tuple[str | None, str | None, str | None]:
+_DATE_RE_DMY = r"(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{4})"
+
+
+def _parse_dmy_tuple(d_s: str, m_s: str, y_s: str) -> date | None:
+    try:
+        return date(int(y_s), int(m_s), int(d_s))
+    except ValueError:
+        return None
+
+
+def _extract_milestones(full_text: str) -> list[dict[str, Any]]:
+    """Extract non-validity business milestones (exam schedules, deadlines, referenced dates)."""
     if not full_text:
-        return None, None, None
-
-    explicit_range = re.search(
-        r"(?:hiệu lực|áp dụng|thực hiện|thời hạn)\s*(?:từ ngày|kể từ ngày)?\s*"
-        r"(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{4})\s*(?:đến|tới|-|–)\s*(?:ngày)?\s*"
-        r"(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{4})",
-        full_text,
-        flags=re.IGNORECASE,
+        return []
+    milestones: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    patterns = (
+        ("EXAM_DATE", r"(?:lịch thi|ngày thi|tổ chức thi)[^.\n]{0,80}?(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{4})"),
+        ("SUBMISSION_DEADLINE", r"(?:hạn nộp|nộp hồ sơ|hạn cuối|chậm nhất)[^.\n]{0,80}?(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{4})"),
+        ("REFERENCED_DATE", r"(?:căn cứ|theo|viện dẫn)[^.\n]{0,80}?ng[àa]y\s+(\d{1,2})\s*(?:th[áa]ng|[/-])\s*(\d{1,2})\s*(?:n[ăa]m|[/-])\s*(\d{4})"),
     )
-    if explicit_range:
-        try:
-            d_from = date(int(explicit_range.group(3)), int(explicit_range.group(2)), int(explicit_range.group(1)))
-            d_to = date(int(explicit_range.group(6)), int(explicit_range.group(5)), int(explicit_range.group(4)))
-            if d_from <= d_to:
-                note = f"{d_from.strftime('%d/%m/%Y')} – {d_to.strftime('%d/%m/%Y')}"
-                return d_from.isoformat(), d_to.isoformat(), note
-        except ValueError:
-            pass
+    for kind, pat in patterns:
+        for m in re.finditer(pat, full_text, flags=re.IGNORECASE):
+            d = _parse_dmy_tuple(m.group(1), m.group(2), m.group(3))
+            if not d:
+                continue
+            key = (kind, d.isoformat())
+            if key in seen:
+                continue
+            seen.add(key)
+            milestones.append(
+                {
+                    "kind": kind,
+                    "date": d.isoformat(),
+                    "evidence": _clean_line(m.group(0))[:220],
+                }
+            )
+            if len(milestones) >= 20:
+                return milestones
+    return milestones
 
-    parsed_dates: list[date] = []
-    # Match full dates like 15 /11/2026
-    for m in re.finditer(r"(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{4})", full_text):
-        try:
-            parsed_dates.append(date(int(m.group(3)), int(m.group(2)), int(m.group(1))))
-        except ValueError:
-            continue
 
-    # Match short start dates in ranges like "26 - 27/11/2026" or "29/11 - 01/12/2026"
-    for m in re.finditer(
-        r"(\d{1,2})\s*(?:/\s*(\d{1,2})\s*)?[-–]\s*(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{4})",
-        full_text,
-    ):
-        year = int(m.group(5))
-        month_end = int(m.group(4))
-        month_start = int(m.group(2)) if m.group(2) else month_end
-        try:
-            parsed_dates.append(date(year, month_start, int(m.group(1))))
-            parsed_dates.append(date(year, month_end, int(m.group(3))))
-        except ValueError:
-            continue
+def _extract_validity_dates(
+    full_text: str,
+    *,
+    issued_date: str | None = None,
+) -> tuple[str | None, str | None, str | None, str, dict[str, Any]]:
+    """Context-aware semantic validity date extraction.
 
+    NEVER computes min/max across all dates in the document!
+    Returns (effective_from, effective_to, validity_note, validity_mode, evidence_dict).
+    """
+    if not full_text:
+        return None, None, None, "UNKNOWN", {}
+
+    evidence: dict[str, Any] = {}
     period_match = re.search(
         r"(học kỳ\s+[IVX0-9]+\s+năm học\s+\d{4}\s*[-–]\s*\d{4})",
         full_text,
         flags=re.IGNORECASE,
     )
-    period_suffix = f" ({_clean_line(period_match.group(1))})" if period_match else ""
+    period_note = _clean_line(period_match.group(1)) if period_match else ""
 
-    if len(parsed_dates) >= 2:
-        d_min = min(parsed_dates)
-        d_max = max(parsed_dates)
-        if d_min <= d_max:
-            note = f"{d_min.strftime('%d/%m/%Y')} – {d_max.strftime('%d/%m/%Y')}{period_suffix}"
-            return d_min.isoformat(), d_max.isoformat(), note
+    # 1. Explicit bounded range tied to validity/application/implementation phrase
+    explicit_range = re.search(
+        r"(?:có\s+hiệu\s+lực|hiệu\s+lực|áp\s+dụng|thời\s+hạn(?:\s+áp\s+dụng|\s+thực\s+hiện)?)"
+        r"[^.\n]{0,40}?(?:kể\s+từ|từ)\s*(?:ngày)?\s*"
+        + _DATE_RE_DMY
+        + r"\s*(?:đến\s+hết|đến|tới|-|–)\s*(?:ngày)?\s*"
+        + _DATE_RE_DMY,
+        full_text,
+        flags=re.IGNORECASE,
+    )
+    if explicit_range:
+        d_from = _parse_dmy_tuple(explicit_range.group(1), explicit_range.group(2), explicit_range.group(3))
+        d_to = _parse_dmy_tuple(explicit_range.group(4), explicit_range.group(5), explicit_range.group(6))
+        snippet = _clean_line(explicit_range.group(0))[:240]
+        if d_from and d_to:
+            suffix = f" ({period_note})" if period_note else ""
+            if d_from > d_to:
+                evidence["effective_from"] = {"excerpt": snippet, "method": "rule"}
+                evidence["effective_to"] = {"excerpt": snippet, "method": "rule"}
+                return (
+                    d_from.isoformat(),
+                    d_to.isoformat(),
+                    f"Xung đột khoảng ngày: {d_from.strftime('%d/%m/%Y')} > {d_to.strftime('%d/%m/%Y')}",
+                    "CONFLICT",
+                    evidence,
+                )
+            note = f"{d_from.strftime('%d/%m/%Y')} – {d_to.strftime('%d/%m/%Y')}{suffix}"
+            evidence["effective_from"] = {"excerpt": snippet, "method": "rule"}
+            evidence["effective_to"] = {"excerpt": snippet, "method": "rule"}
+            return d_from.isoformat(), d_to.isoformat(), note, "BOUNDED", evidence
 
-    if period_match:
-        return None, None, _clean_line(period_match.group(1))
-
+    # 2. Independent "có hiệu lực từ ngày ..." / "áp dụng từ ngày ..."
+    eff_from: date | None = None
+    eff_to: date | None = None
     eff_from_match = re.search(
-        r"(?:có hiệu lực|áp dụng)\s*(?:kể từ|từ)\s*ngày\s*(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{4})",
+        r"(?:có\s+hiệu\s+lực|hiệu\s+lực\s+thi\s+hành|bắt\s+đầu\s+áp\s+dụng|áp\s+dụng)"
+        r"[^.\n]{0,30}?(?:kể\s+từ|từ)\s*ngày\s*" + _DATE_RE_DMY,
         full_text,
         flags=re.IGNORECASE,
     )
     if eff_from_match:
-        try:
-            d_from = date(int(eff_from_match.group(3)), int(eff_from_match.group(2)), int(eff_from_match.group(1)))
-            return d_from.isoformat(), None, f"Hiệu lực từ {d_from.strftime('%d/%m/%Y')}"
-        except ValueError:
-            pass
+        eff_from = _parse_dmy_tuple(eff_from_match.group(1), eff_from_match.group(2), eff_from_match.group(3))
+        if eff_from:
+            evidence["effective_from"] = {"excerpt": _clean_line(eff_from_match.group(0))[:240], "method": "rule"}
 
-    return None, None, None
+    # 3. "có hiệu lực kể từ ngày ký" (only resolve if issued_date is explicitly known)
+    if eff_from is None:
+        from_signing = re.search(
+            r"(?:có\s+hiệu\s+lực|áp\s+dụng)[^.\n]{0,30}?kể\s+từ\s+ngày\s+ký",
+            full_text,
+            flags=re.IGNORECASE,
+        )
+        if from_signing:
+            resolved_issued = _parse_valid_iso_date(issued_date)
+            if resolved_issued:
+                eff_from = date.fromisoformat(resolved_issued)
+                evidence["effective_from"] = {
+                    "excerpt": _clean_line(from_signing.group(0))[:240],
+                    "method": "rule_from_issued_date",
+                }
+            else:
+                evidence["validity_note"] = {"excerpt": _clean_line(from_signing.group(0))[:240], "method": "rule"}
+
+    # 4. Independent "hết hiệu lực ngày ..." / "áp dụng đến hết ngày ..."
+    eff_to_match = re.search(
+        r"(?:hết\s+hiệu\s+lực|hết\s+hạn|đến\s+hết\s+ngày|hiệu\s+lực\s+đến(?:\s+hết)?\s+ngày|"
+        r"áp\s+dụng\s+đến(?:\s+hết)?\s+ngày|thực\s+hiện\s+đến(?:\s+hết)?\s+ngày)\s*" + _DATE_RE_DMY,
+        full_text,
+        flags=re.IGNORECASE,
+    )
+    if eff_to_match:
+        eff_to = _parse_dmy_tuple(eff_to_match.group(1), eff_to_match.group(2), eff_to_match.group(3))
+        if eff_to:
+            evidence["effective_to"] = {"excerpt": _clean_line(eff_to_match.group(0))[:240], "method": "rule"}
+
+    if eff_from and eff_to:
+        if eff_from > eff_to:
+            return (
+                eff_from.isoformat(),
+                eff_to.isoformat(),
+                f"Xung đột khoảng ngày: {eff_from.strftime('%d/%m/%Y')} > {eff_to.strftime('%d/%m/%Y')}",
+                "CONFLICT",
+                evidence,
+            )
+        suffix = f" ({period_note})" if period_note else ""
+        return (
+            eff_from.isoformat(),
+            eff_to.isoformat(),
+            f"{eff_from.strftime('%d/%m/%Y')} – {eff_to.strftime('%d/%m/%Y')}{suffix}",
+            "BOUNDED",
+            evidence,
+        )
+
+    if eff_from and not eff_to:
+        suffix = f" ({period_note})" if period_note else ""
+        return (
+            eff_from.isoformat(),
+            None,
+            f"Hiệu lực từ {eff_from.strftime('%d/%m/%Y')}{suffix}",
+            "START_ONLY",
+            evidence,
+        )
+
+    if eff_to and not eff_from:
+        suffix = f" ({period_note})" if period_note else ""
+        return (
+            None,
+            eff_to.isoformat(),
+            f"Đến hết {eff_to.strftime('%d/%m/%Y')}{suffix}",
+            "BOUNDED",
+            evidence,
+        )
+
+    # 5. Explicitly confirmed unlimited / permanent phrasing (NOT missing dates!)
+    no_exp_match = re.search(
+        r"(?:không\s+thời\s+hạn|vô\s+thời\s+hạn|hiệu\s+lực\s+lâu\s+dài|cho\s+đến\s+khi\s+có\s+văn\s+bản\s+thay\s+thế)",
+        full_text,
+        flags=re.IGNORECASE,
+    )
+    if no_exp_match:
+        snippet = _clean_line(no_exp_match.group(0))[:240]
+        evidence["validity_mode"] = {"excerpt": snippet, "method": "rule"}
+        return None, None, snippet, "CONFIRMED_NO_EXPIRY", evidence
+
+    if period_match:
+        return None, None, period_note, "UNKNOWN", {"validity_note": {"excerpt": period_note, "method": "rule"}}
+
+    return None, None, None, "UNKNOWN", evidence
 
 
 def _build_extractive_summary(title: str, full_text: str, sections: list[dict]) -> str:
@@ -552,11 +670,48 @@ def extract_metadata_by_rules(
         filename,
         secondary_head_text=header_ocr_text,
     )
-    effective_from, effective_to, validity_note = _extract_validity_dates(full_text)
+    effective_from, effective_to, validity_note, validity_mode, validity_evidence = _extract_validity_dates(
+        full_text,
+        issued_date=issued_date,
+    )
+    milestones = _extract_milestones(full_text)
     signer, recipients = _extract_signer_and_recipients(full_text)
     if recipients:
         recipients = re.sub(r"\s*;\s*", "; ", recipients).strip(" ;.,")[:1000] or None
     summary = _build_extractive_summary(title, full_text, sections)
+
+    field_provenance: dict[str, Any] = {}
+    if doc_code:
+        field_provenance["document_code"] = {
+            "value": doc_code,
+            "source": "header_annotation_or_ocr" if header_ocr_text else "body_rule",
+            "method": "rule",
+            "status": "PROPOSED",
+        }
+    if issued_date:
+        field_provenance["issued_date"] = {
+            "value": issued_date,
+            "source": "header_annotation_or_ocr" if header_ocr_text else "body_rule",
+            "method": "rule",
+            "status": "PROPOSED",
+        }
+    for key, val in (("effective_from", effective_from), ("effective_to", effective_to)):
+        if val is not None:
+            ev = validity_evidence.get(key, {})
+            field_provenance[key] = {
+                "value": val,
+                "source": "document_text",
+                "evidence_excerpt": ev.get("excerpt"),
+                "method": ev.get("method", "rule"),
+                "status": "CONFLICT" if validity_mode == "CONFLICT" else "PROPOSED",
+            }
+    if summary:
+        field_provenance["summary"] = {
+            "value": summary,
+            "source": "extractive_rule",
+            "method": "rule",
+            "status": "PROPOSED",
+        }
 
     return {
         "document_code": doc_code,
@@ -568,8 +723,14 @@ def extract_metadata_by_rules(
         "effective_from": effective_from,
         "effective_to": effective_to,
         "validity_note": validity_note,
+        "validity_mode": validity_mode,
         "signer": signer,
         "recipients": recipients,
+        "extracted_milestones": milestones,
+        "field_provenance": field_provenance,
+        "conflicts": ["Khoảng ngày hiệu lực bị đảo ngược (effective_from > effective_to)."]
+        if validity_mode == "CONFLICT"
+        else [],
     }
 
 
@@ -578,9 +739,20 @@ def merge_metadata(
     llm_meta: dict[str, Any] | None,
     *,
     full_text: str = "",
+    existing_doc: dict[str, Any] | None = None,
+    manual_locked_fields: list[str] | set[str] | None = None,
+    override_manual: bool = False,
 ) -> dict[str, Any]:
     merged = dict(rule_meta)
     llm = llm_meta or {}
+    locked = set(manual_locked_fields or ())
+    if existing_doc and not locked and existing_doc.get("manual_locked_fields"):
+        locked = set(existing_doc.get("manual_locked_fields") or [])
+    provenance: dict[str, Any] = {
+        k: dict(v) if isinstance(v, dict) else v
+        for k, v in (rule_meta.get("field_provenance") or {}).items()
+    }
+    conflicts: list[str] = list(rule_meta.get("conflicts") or [])
 
     if llm:
         for text_key, limit in (
@@ -594,8 +766,14 @@ def merge_metadata(
             val = _clean_nullable(llm.get(text_key), max_len=limit)
             if val:
                 merged[text_key] = val
+                provenance[text_key] = {
+                    "value": val,
+                    "source": "llm_suggestion",
+                    "method": "llm",
+                    "status": "PROPOSED",
+                }
 
-        # Ưu tiên mã văn bản đã xác thực từ annotation/rule; chỉ dùng LLM nếu rule chưa trích được mã hợp lệ
+        # Ưu tiên mã văn bản đã xác thực từ annotation/rule; nếu LLM khác -> ghi nhận xung đột, không ghi đè im lặng
         rule_code = _normalize_doc_code(merged.get("document_code"))
         if rule_code:
             merged["document_code"] = rule_code
@@ -604,15 +782,37 @@ def merge_metadata(
             llm_code = _reconcile_code_suffix_with_body(llm_code, full_text)
         if llm_code and not _has_valid_doc_code(merged.get("document_code")):
             merged["document_code"] = llm_code
+            provenance["document_code"] = {
+                "value": llm_code,
+                "source": "llm_suggestion",
+                "method": "llm",
+                "status": "PROPOSED",
+            }
+        elif llm_code and rule_code and _strip_accents(llm_code).upper() != _strip_accents(rule_code).upper():
+            conflicts.append(f"Xung đột mã văn bản: rule='{rule_code}', llm='{llm_code}'.")
+            provenance.setdefault("document_code", {})["conflict_candidate"] = llm_code
 
         llm_type = _clean_nullable(llm.get("document_type"))
         if llm_type:
             merged["document_type"] = normalize_document_type(llm_type, fallback=merged.get("document_type", "Khác"))
 
+        # Date fields: detect rule vs LLM conflicts instead of silently overwriting rule values!
         for date_key in ("issued_date", "effective_from", "effective_to"):
             llm_date = _parse_valid_iso_date(llm.get(date_key))
-            if llm_date:
+            rule_date = _parse_valid_iso_date(merged.get(date_key))
+            if llm_date and rule_date and llm_date != rule_date:
+                conflicts.append(f"Xung đột {date_key}: rule='{rule_date}', llm='{llm_date}'.")
+                provenance.setdefault(date_key, {})["conflict_candidate"] = llm_date
+                provenance[date_key]["status"] = "CONFLICT"
+            elif llm_date and not rule_date:
+                # Only adopt LLM effective_from/effective_to when rule found nothing
                 merged[date_key] = llm_date
+                provenance[date_key] = {
+                    "value": llm_date,
+                    "source": "llm_suggestion",
+                    "method": "llm",
+                    "status": "PROPOSED",
+                }
 
     if merged.get("issuing_body"):
         merged["issuing_body"] = _smart_title_case_agency(merged["issuing_body"])[:255]
@@ -621,14 +821,60 @@ def merge_metadata(
             re.sub(r"\s*;\s*", "; ", str(merged["recipients"])).strip(" ;.,")[:1000] or None
         )
 
-    # Enforce logical date ordering
-    if merged.get("effective_from") and merged.get("effective_to"):
-        if merged["effective_from"] > merged["effective_to"]:
-            merged["effective_to"] = None
+    # NEVER silently erase effective_to to hide inverted date ranges! Mark CONFLICT instead.
+    eff_from = _parse_valid_iso_date(merged.get("effective_from"))
+    eff_to = _parse_valid_iso_date(merged.get("effective_to"))
+    if eff_from and eff_to and eff_from > eff_to:
+        merged["validity_mode"] = "CONFLICT"
+        msg = f"Khoảng ngày hiệu lực bị đảo ngược ({eff_from} > {eff_to})."
+        if msg not in conflicts:
+            conflicts.append(msg)
+    elif eff_from and eff_to:
+        merged["validity_mode"] = "BOUNDED"
+    elif eff_to:
+        merged["validity_mode"] = "BOUNDED"
+    elif eff_from:
+        merged["validity_mode"] = "START_ONLY"
+    elif rule_meta.get("validity_mode") == "CONFIRMED_NO_EXPIRY":
+        merged["validity_mode"] = "CONFIRMED_NO_EXPIRY"
+    else:
+        merged["validity_mode"] = "UNKNOWN"
+
+    # Protect manually edited / locked fields against silent AI overwrites
+    if existing_doc and not override_manual:
+        for field_key in locked:
+            if field_key not in existing_doc:
+                continue
+            human_val = existing_doc.get(field_key)
+            ai_val = merged.get(field_key)
+            if ai_val != human_val:
+                if ai_val is not None:
+                    conflicts.append(
+                        f"Trường đã duyệt '{field_key}' được giữ nguyên ('{human_val}'); gợi ý AI mới là '{ai_val}'."
+                    )
+                    provenance[field_key] = {
+                        **(provenance.get(field_key) or {}),
+                        "value": human_val,
+                        "conflict_candidate": ai_val,
+                        "source": "human_approved",
+                        "method": "manual",
+                        "status": "APPROVED",
+                    }
+                merged[field_key] = human_val
+
+        # Re-evaluate validity_mode after restoring locked dates
+        eff_from_final = _parse_valid_iso_date(merged.get("effective_from"))
+        eff_to_final = _parse_valid_iso_date(merged.get("effective_to"))
+        if eff_from_final and eff_to_final and eff_from_final > eff_to_final:
+            merged["validity_mode"] = "CONFLICT"
+        elif "validity_mode" in locked and existing_doc.get("validity_mode"):
+            merged["validity_mode"] = existing_doc["validity_mode"]
 
     merged["document_type"] = normalize_document_type(merged.get("document_type"), fallback="Khác")
     if not _clean_nullable(merged.get("summary")):
         merged["summary"] = rule_meta.get("summary") or f"Tài liệu {merged['document_type']}: {merged.get('title', '')}."
+    merged["field_provenance"] = provenance
+    merged["conflicts"] = conflicts
     return merged
 
 
@@ -689,6 +935,9 @@ async def extract_document_metadata_with_ai(
     ollama_base_url: str,
     ollama_model: str,
     timeout_seconds: float = 60.0,
+    existing_doc: dict[str, Any] | None = None,
+    manual_locked_fields: list[str] | set[str] | None = None,
+    override_manual: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     rule_meta = extract_metadata_by_rules(
         full_text,
@@ -725,8 +974,28 @@ async def extract_document_metadata_with_ai(
             raw_content = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_content.strip())
             parsed_json = json.loads(raw_content)
             if isinstance(parsed_json, dict):
-                return merge_metadata(rule_meta, parsed_json, full_text=full_text), True
+                return (
+                    merge_metadata(
+                        rule_meta,
+                        parsed_json,
+                        full_text=full_text,
+                        existing_doc=existing_doc,
+                        manual_locked_fields=manual_locked_fields,
+                        override_manual=override_manual,
+                    ),
+                    True,
+                )
     except Exception:
         pass
 
-    return rule_meta, False
+    return (
+        merge_metadata(
+            rule_meta,
+            None,
+            full_text=full_text,
+            existing_doc=existing_doc,
+            manual_locked_fields=manual_locked_fields,
+            override_manual=override_manual,
+        ),
+        False,
+    )

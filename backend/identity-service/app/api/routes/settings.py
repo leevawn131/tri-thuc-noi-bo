@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.api.dependencies import get_identity_service, require_roles, verify_internal_token
 from app.schemas.identity import (
+    BrandingSettings,
     InternalSettingsResponse,
     SystemSettingsResponse,
     UpdateSettingsRequest,
@@ -11,6 +12,11 @@ from app.schemas.identity import (
 from app.services.identity_service import IdentityService
 
 router = APIRouter(tags=["settings"])
+
+
+@router.get("/api/settings/public-profile", response_model=BrandingSettings)
+def get_public_profile(service: IdentityService = Depends(get_identity_service)):
+    return service.get_public_profile()
 
 
 @router.get("/api/settings", response_model=SystemSettingsResponse)

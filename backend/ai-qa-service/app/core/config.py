@@ -16,7 +16,10 @@ class Settings(BaseSettings):
 
     ollama_base_url: str = "http://host.docker.internal:11435"
     ollama_llm_model: str = "qwen2.5:3b"
-    ollama_timeout_seconds: float = 120.0
+    ollama_answer_model: str = ""
+    ollama_timeout_seconds: float = 240.0
+    deployment_license_mode: str = "academic"  # "academic" or "commercial"
+    allow_non_commercial_models: bool = False
 
     retrieval_top_k: int = 5
     retrieval_score_threshold: float = 0.30
@@ -24,6 +27,10 @@ class Settings(BaseSettings):
     jwt_secret: str = "knowdesk-dev-jwt-secret-change-in-production-2026"
     jwt_algorithm: str = "HS256"
     internal_service_token: str = "knowdesk-internal-service-token-change-me"
+
+    @property
+    def effective_answer_model(self) -> str:
+        return (self.ollama_answer_model or "").strip() or self.ollama_llm_model
 
 
 @lru_cache

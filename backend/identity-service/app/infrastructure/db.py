@@ -65,41 +65,42 @@ def run_migrations_and_seed() -> None:
                 (sql_file.name,),
             )
 
-        for email, raw_password, full_name, title, role_code, dept_name, status in SEED_DEMO_USERS:
-            existing = conn.execute(
-                "SELECT id FROM identity.users WHERE email = %s",
-                (email,),
-            ).fetchone()
-            if existing:
-                continue
-            dept = conn.execute(
-                "SELECT id FROM identity.departments WHERE name = %s",
-                (dept_name,),
-            ).fetchone()
-            if not dept:
+        if get_settings().should_seed_demo_users:
+            for email, raw_password, full_name, title, role_code, dept_name, status in SEED_DEMO_USERS:
+                existing = conn.execute(
+                    "SELECT id FROM identity.users WHERE email = %s",
+                    (email,),
+                ).fetchone()
+                if existing:
+                    continue
                 dept = conn.execute(
-                    "INSERT INTO identity.departments (name) VALUES (%s) RETURNING id",
+                    "SELECT id FROM identity.departments WHERE name = %s",
                     (dept_name,),
                 ).fetchone()
-            conn.execute(
-                """
-                INSERT INTO identity.users (
-                    email, password_hash, full_name, initials, title, role_code, department_id, status
+                if not dept:
+                    dept = conn.execute(
+                        "INSERT INTO identity.departments (name) VALUES (%s) RETURNING id",
+                        (dept_name,),
+                    ).fetchone()
+                conn.execute(
+                    """
+                    INSERT INTO identity.users (
+                        email, password_hash, full_name, initials, title, role_code, department_id, status
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (email) DO NOTHING
+                    """,
+                    (
+                        email,
+                        hash_password(raw_password),
+                        full_name,
+                        build_initials(full_name),
+                        title,
+                        role_code,
+                        dept["id"],
+                        status,
+                    ),
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (email) DO NOTHING
-                """,
-                (
-                    email,
-                    hash_password(raw_password),
-                    full_name,
-                    build_initials(full_name),
-                    title,
-                    role_code,
-                    dept["id"],
-                    status,
-                ),
-            )
         conn.commit()
 
 

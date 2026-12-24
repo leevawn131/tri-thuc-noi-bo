@@ -17,8 +17,15 @@ class Settings(BaseSettings):
 
     jwt_secret: str = "knowdesk-dev-jwt-secret-change-in-production-2026"
     jwt_algorithm: str = "HS256"
-    jwt_access_token_expire_minutes: int = 120
+    jwt_access_token_expire_minutes: int = 10080  # 1 week
     internal_service_token: str = "knowdesk-internal-service-token-change-me"
+    enable_demo_seed: bool | None = None
+
+    @property
+    def should_seed_demo_users(self) -> bool:
+        if self.enable_demo_seed is not None:
+            return bool(self.enable_demo_seed)
+        return self.app_env.lower() in {"development", "dev", "demo", "test"}
 
     @property
     def database_dsn(self) -> str:

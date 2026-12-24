@@ -66,6 +66,10 @@ class ConversationRepository:
                     m.role,
                     m.text,
                     m.grounded,
+                    COALESCE(m.answer_status, 'LEGACY_UNVERIFIED') AS answer_status,
+                    m.as_of_date,
+                    COALESCE(m.hide_citations_ui, FALSE) AS hide_citations_ui,
+                    COALESCE(m.verification_meta, '{}'::jsonb) AS verification_meta,
                     m.badge_label,
                     m.lead,
                     m.summary,
@@ -92,7 +96,16 @@ class ConversationRepository:
                     doc_title,
                     location,
                     preview,
-                    excerpt
+                    excerpt,
+                    chunk_id,
+                    section_id,
+                    COALESCE(document_version, 1) AS document_version,
+                    COALESCE(source_kind, 'LEGACY_UNKNOWN') AS source_kind,
+                    sheet_name,
+                    row_start,
+                    row_end,
+                    page_number,
+                    access_scope
                 FROM conversations.citations
                 WHERE message_id::text = ANY(%s)
                 """,
@@ -197,7 +210,10 @@ class ConversationRepository:
                 """
                 INSERT INTO conversations.messages (conversation_id, role, text)
                 VALUES (%s::uuid, 'user', %s)
-                RETURNING id::text AS id, role, text, grounded, badge_label, lead, summary, bullets, created_at
+                RETURNING id::text AS id, role, text, grounded,
+                          COALESCE(answer_status, 'LEGACY_UNVERIFIED') AS answer_status,
+                          as_of_date, hide_citations_ui, verification_meta,
+                          badge_label, lead, summary, bullets, created_at
                 """,
                 (conv_id, question),
             ).fetchone()
@@ -205,14 +221,21 @@ class ConversationRepository:
             assistant_msg = conn.execute(
                 """
                 INSERT INTO conversations.messages (
-                    conversation_id, role, grounded, badge_label, lead, summary, bullets
+                    conversation_id, role, grounded, answer_status, as_of_date,
+                    hide_citations_ui, verification_meta, badge_label, lead, summary, bullets
                 )
-                VALUES (%s::uuid, 'assistant', %s, %s, %s, %s, %s::jsonb)
-                RETURNING id::text AS id, role, text, grounded, badge_label, lead, summary, bullets, created_at
+                VALUES (%s::uuid, 'assistant', %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb)
+                RETURNING id::text AS id, role, text, grounded,
+                          answer_status, as_of_date, hide_citations_ui, verification_meta,
+                          badge_label, lead, summary, bullets, created_at
                 """,
                 (
                     conv_id,
                     bool(assistant_payload["grounded"]),
+                    assistant_payload.get("answerStatus") or "LEGACY_UNVERIFIED",
+                    assistant_payload.get("asOfDate"),
+                    bool(assistant_payload.get("hideCitationsUi", False)),
+                    json.dumps(assistant_payload.get("verificationMeta") or {}, ensure_ascii=False),
                     assistant_payload["badgeLabel"],
                     assistant_payload["lead"],
                     assistant_payload["summary"],
@@ -226,9 +249,11 @@ class ConversationRepository:
                 conn.execute(
                     """
                     INSERT INTO conversations.citations (
-                        message_id, document_id, doc_title, location, preview, excerpt
+                        message_id, document_id, doc_title, location, preview, excerpt,
+                        chunk_id, section_id, document_version, source_kind,
+                        sheet_name, row_start, row_end, page_number, access_scope
                     )
-                    VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s)
+                    VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         assistant_msg["id"],
@@ -237,6 +262,15 @@ class ConversationRepository:
                         cit["location"],
                         cit["preview"],
                         cit["excerpt"],
+                        cit.get("chunkId"),
+                        cit.get("sectionId"),
+                        int(cit.get("documentVersion") or 1),
+                        cit.get("sourceKind") or "LEGACY_UNKNOWN",
+                        cit.get("sheetName"),
+                        cit.get("rowStart"),
+                        cit.get("rowEnd"),
+                        cit.get("pageNumber"),
+                        cit.get("accessScope"),
                     ),
                 )
                 saved_citations.append(cit)
@@ -255,12 +289,19 @@ class ConversationRepository:
             "citations": saved_citations,
         }
 
-    def get_stats(self) -> dict[str, int]:
+    def get_stats(self) -> dict[str, Any]:
         with self.pool.connection() as conn:
-            ans_row = conn.execute(
+            msg_row = conn.execute(
                 """
-                SELECT COUNT(*)::int AS total_answered
-                FROM conversations.messages
+                SELECT
+                    COUNT(*)::int AS total_turns,
+                    COUNT(*) FILTER (WHERE grounded = TRUE OR answer_status = 'VERIFIED')::int AS verified_answered,
+                    COUNT(*) FILTER (WHERE answer_status IN ('INSUFFICIENT_EVIDENCE', 'NEED_CLARIFICATION', 'CONFLICT'))::int AS refused_count,
+                    COUNT(*) FILTER (WHERE answer_status = 'TECHNICAL_ERROR')::int AS error_count,
+                    COUNT(*) FILTER (
+                        WHERE EXISTS (SELECT 1 FROM conversations.citations c WHERE c.message_id = m.id)
+                    )::int AS cited_turns
+                FROM conversations.messages m
                 WHERE role = 'assistant'
                 """
             ).fetchone()
@@ -268,16 +309,36 @@ class ConversationRepository:
                 """
                 SELECT
                     COUNT(*)::int AS total_fb,
-                    COUNT(*) FILTER (WHERE rating = 'up')::int AS up_fb
+                    COUNT(*) FILTER (WHERE rating = 'up')::int AS up_fb,
+                    COUNT(*) FILTER (WHERE rating = 'down')::int AS down_fb,
+                    COUNT(DISTINCT user_id)::int AS unique_users
                 FROM conversations.feedback
                 """
             ).fetchone()
 
-            total_answered = ans_row["total_answered"] if ans_row else 0
+            total_turns = msg_row["total_turns"] if msg_row else 0
+            verified_answered = msg_row["verified_answered"] if msg_row else 0
+            refused_count = msg_row["refused_count"] if msg_row else 0
+            error_count = msg_row["error_count"] if msg_row else 0
+            cited_turns = msg_row["cited_turns"] if msg_row else 0
+
             total_fb = fb_row["total_fb"] if fb_row else 0
             up_fb = fb_row["up_fb"] if fb_row else 0
-            satisfaction_rate = round((up_fb / total_fb) * 100) if total_fb > 0 else 100
+            down_fb = fb_row["down_fb"] if fb_row else 0
+            unique_users = fb_row["unique_users"] if fb_row else 0
+
+            # Honest metrics: None when 0 feedback (NEVER fabricate 100%!)
+            satisfaction_rate = round((up_fb / total_fb) * 100) if total_fb > 0 else None
             return {
-                "total_answered": total_answered,
+                "total_answered": total_turns,
+                "total_turns": total_turns,
+                "verified_answered": verified_answered,
+                "refused_count": refused_count,
+                "error_count": error_count,
+                "cited_turns": cited_turns,
                 "satisfaction_rate": satisfaction_rate,
+                "feedback_count": total_fb,
+                "positive_feedback_count": up_fb,
+                "negative_feedback_count": down_fb,
+                "unique_feedback_users_count": unique_users,
             }

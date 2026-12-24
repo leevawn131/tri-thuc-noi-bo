@@ -6,8 +6,9 @@ import { ACCESS_SCOPES } from '../../services/mockData.js';
 import { IS_MOCK_MODE } from '../../services/apiClient.js';
 import { getFileVisual } from '../../utils/fileVisuals.js';
 
-const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
-const MAX_BATCH_FILES = 20;
+const MAX_FILE_SIZE_MB = 50;
+const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024; // 50MB
+const MAX_BATCH_FILES = 100;
 const UPLOAD_CONCURRENCY = 3;
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.xlsx', '.png', '.jpg', '.jpeg'];
 
@@ -32,7 +33,7 @@ function validateSelectedFile(file) {
     return 'Tệp đang trống (0 bytes).';
   }
   if (file.size > MAX_FILE_SIZE_BYTES) {
-    return 'Dung lượng tệp vượt quá giới hạn 25MB.';
+    return `Dung lượng tệp vượt quá giới hạn ${MAX_FILE_SIZE_MB}MB.`;
   }
   return '';
 }
@@ -328,7 +329,7 @@ export function UploadDocumentModal({
       open={open}
       onClose={handleResetAndClose}
       title="Tải tài liệu mới"
-      subtitle={`Hỗ trợ tối đa ${MAX_BATCH_FILES} tệp mỗi lần (tối đa 25MB/tệp)`}
+      subtitle={`Hỗ trợ tối đa ${MAX_BATCH_FILES} tệp mỗi lần (tối đa ${MAX_FILE_SIZE_MB}MB/tệp)`}
       maxWidth="max-w-xl"
     >
       <form onSubmit={handleFormSubmit} className="flex flex-col gap-4">
@@ -361,7 +362,7 @@ export function UploadDocumentModal({
           className={`rounded-2xl border-2 border-dashed p-4 transition-all duration-state-change flex flex-col gap-3 ${
             isDraggingOver
               ? 'bg-blue-50/70 dark:bg-blue-500/15 border-blue-500'
-              : 'bg-slate-50/80 dark:bg-slate-900/60 border-slate-300 dark:border-slate-700'
+              : 'bg-slate-50/80 dark:bg-neutral-900/60 border-slate-300 dark:border-neutral-700'
           }`}
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -375,7 +376,7 @@ export function UploadDocumentModal({
                 <span className="font-label text-label-md text-slate-900 dark:text-white">
                   Kéo thả nhiều tệp vào đây hoặc chọn từ máy
                 </span>
-                <span className="font-body text-label-sm text-slate-500 dark:text-slate-400">
+                <span className="font-body text-label-sm text-slate-500 dark:text-neutral-400">
                   PDF, Word (.docx), TXT, Excel (.xlsx), ảnh PNG/JPG — chọn nhiều lượt được cộng dồn
                 </span>
               </div>
@@ -398,8 +399,8 @@ export function UploadDocumentModal({
               <span
                 className={`font-label text-label-sm px-3.5 py-2 rounded-xl border transition-colors ${
                   submitting || items.length >= MAX_BATCH_FILES
-                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 border-slate-200 dark:border-slate-700 cursor-not-allowed'
-                    : 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 border-slate-200 dark:border-slate-700 hover:bg-blue-50/50 dark:hover:bg-slate-800 cursor-pointer shadow-2xs'
+                    ? 'bg-slate-100 dark:bg-neutral-800 text-slate-400 border-slate-200 dark:border-neutral-700 cursor-not-allowed'
+                    : 'bg-white dark:bg-neutral-900 text-blue-600 dark:text-blue-400 border-slate-200 dark:border-neutral-700 hover:bg-blue-50/50 dark:hover:bg-neutral-800 cursor-pointer shadow-2xs'
                 }`}
               >
                 + Chọn nhiều tệp ({items.length}/{MAX_BATCH_FILES})
@@ -412,7 +413,7 @@ export function UploadDocumentModal({
         {items.length > 0 ? (
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between">
-              <span className="font-label text-label-md text-slate-900 dark:text-slate-100">
+              <span className="font-label text-label-md text-slate-900 dark:text-neutral-100">
                 Danh sách tài liệu ({items.length} tệp)
               </span>
               {!submitting && items.some((i) => i.status !== 'success') && (
@@ -432,7 +433,7 @@ export function UploadDocumentModal({
                 return (
                   <li
                     key={item.key}
-                    className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/60 p-2.5 flex flex-col gap-1.5"
+                    className="rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50/60 dark:bg-neutral-900/60 p-2.5 flex flex-col gap-1.5"
                   >
                     <div className="flex items-center gap-2">
                       <div
@@ -451,9 +452,9 @@ export function UploadDocumentModal({
                         aria-label={`Tên tài liệu cho ${item.file.name}`}
                         onChange={(e) => handleItemTitleChange(item.key, e.target.value)}
                         placeholder="Nhập tên tài liệu..."
-                        className="flex-1 min-w-0 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none disabled:opacity-65"
+                        className="flex-1 min-w-0 rounded-lg bg-white dark:bg-neutral-900 border border-slate-200 dark:border-neutral-700 px-2.5 py-1.5 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none disabled:opacity-65"
                       />
-                      <span className="hidden sm:inline font-mono text-[11px] text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
+                      <span className="hidden sm:inline font-mono text-[11px] text-slate-500 dark:text-neutral-400 shrink-0 tabular-nums">
                         {formatBytes(item.file.size)}
                       </span>
                       <div className="shrink-0">{renderItemStatusBadge(item)}</div>
@@ -482,7 +483,7 @@ export function UploadDocumentModal({
         ) : (
           IS_MOCK_MODE && (
             <label className="flex flex-col gap-1.5" htmlFor="upload-mock-quick-title">
-              <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+              <span className="font-label text-label-md text-slate-700 dark:text-neutral-200">
                 Hoặc nhập nhanh 1 tên tài liệu demo
               </span>
               <input
@@ -492,7 +493,7 @@ export function UploadDocumentModal({
                 value={mockQuickTitle}
                 onChange={(e) => setMockQuickTitle(e.target.value)}
                 placeholder="Ví dụ: Quy định tích điểm thành viên 2026.pdf"
-                className="w-full rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                className="w-full rounded-xl bg-slate-50 dark:bg-neutral-900 border border-slate-200 dark:border-neutral-700 px-3.5 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
               />
             </label>
           )
@@ -501,7 +502,7 @@ export function UploadDocumentModal({
         {/* Access Scope */}
         <div className="flex flex-col gap-3">
           <label className="flex flex-col gap-1.5" htmlFor="upload-batch-scope">
-            <span className="font-label text-label-md text-slate-700 dark:text-slate-200">
+            <span className="font-label text-label-md text-slate-700 dark:text-neutral-200">
               Phạm vi đơn vị / người dùng được xem
             </span>
             <select
@@ -510,7 +511,7 @@ export function UploadDocumentModal({
               value={accessScope}
               disabled={submitting}
               onChange={(e) => setAccessScope(e.target.value)}
-              className="w-full rounded-xl bg-slate-50/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 pl-3.5 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none disabled:opacity-60"
+              className="w-full rounded-xl bg-slate-50/70 dark:bg-neutral-900/70 border border-slate-200 dark:border-neutral-700 pl-3.5 pr-10 py-2 font-body text-body-md text-slate-900 dark:text-neutral-100 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none disabled:opacity-60"
             >
               {ACCESS_SCOPES.map((scope) => (
                 <option key={scope.value} value={scope.value}>
@@ -519,7 +520,7 @@ export function UploadDocumentModal({
               ))}
             </select>
           </label>
-          <p className="font-body text-label-sm text-slate-500 dark:text-slate-400">
+          <p className="font-body text-label-sm text-slate-500 dark:text-neutral-400">
             Mẹo: Giữ nguyên tên tệp mặc định trong danh sách nếu muốn hệ thống tự cập nhật tiêu đề chính thức trích xuất từ nội dung văn bản.
           </p>
         </div>
@@ -536,7 +537,7 @@ export function UploadDocumentModal({
             <span className="font-label text-label-md text-slate-900 dark:text-white">
               Tự động OCR, phân loại văn bản &amp; trích xuất tóm tắt AI
             </span>
-            <span className="font-body text-label-sm text-slate-600 dark:text-slate-300">
+            <span className="font-body text-label-sm text-slate-600 dark:text-neutral-300">
               Hệ thống tự nhận diện bản scan/dấu số đầu trang (OCR), phân loại{' '}
               <strong>Loại văn bản</strong> và tự điền <strong>Mã văn bản, Đơn vị ban hành, Ngày ban hành, Thời hạn, Người ký, Nơi nhận</strong> cùng <strong>Tóm tắt nội dung</strong>.
             </span>
@@ -546,7 +547,7 @@ export function UploadDocumentModal({
         {/* Upload Progress Bar */}
         {(submitting || (hasFinishedBatch && progress.total > 0)) && (
           <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between font-label text-label-sm text-slate-600 dark:text-slate-300">
+            <div className="flex items-center justify-between font-label text-label-sm text-slate-600 dark:text-neutral-300">
               <span>
                 {submitting
                   ? `Đang tải lên ${progress.done} / ${progress.total} tệp...`
@@ -556,7 +557,7 @@ export function UploadDocumentModal({
               </span>
               <span className="font-mono tabular-nums">{progressPct}%</span>
             </div>
-            <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+            <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-neutral-800 overflow-hidden">
               <div
                 className="h-full bg-gradient-to-r from-blue-600 to-indigo-600 transition-all duration-300"
                 style={{ width: `${progressPct}%` }}
