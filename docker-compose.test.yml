@@ -1,0 +1,108 @@
+# Completely isolated test environment for KnowDesk AI remediation & upgrade verification.
+# Uses separate project/container names, network, volumes, host ports, bucket, collection, and queue
+# so it NEVER touches the real tri-thuc-noi-bo_* volumes or containers.
+#
+# Usage:
+#   docker compose -f docker-compose.test.yml -p knowdesk-test up -d test-postgres test-qdrant
+#   docker compose -f docker-compose.test.yml -p knowdesk-test down -v
+
+services:
+  test-postgres:
+    image: postgres:16-alpine
+    container_name: knowdesk-test-postgres
+    restart: "no"
+    environment:
+      POSTGRES_DB: knowdesk_ai_test
+      POSTGRES_USER: knowdesk_test
+      POSTGRES_PASSWORD: knowdesk_test_password
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - knowdesk_test_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U knowdesk_test -d knowdesk_ai_test"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    networks:
+      - knowdesk-test-network
+
+  test-qdrant:
+    image: qdrant/qdrant:latest
+    container_name: knowdesk-test-qdrant
+    restart: "no"
+    ports:
+      - "127.0.0.1:16333:6333"
+      - "127.0.0.1:16334:6334"
+    volumes:
+      - knowdesk_test_qdrant_data:/qdrant/storage
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q 200",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    networks:
+      - knowdesk-test-network
+
+  test-minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: knowdesk-test-minio
+    restart: "no"
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: knowdesk_test_minio
+      MINIO_ROOT_PASSWORD: knowdesk_test_minio_password
+    ports:
+      - "127.0.0.1:19000:9000"
+      - "127.0.0.1:19001:9001"
+    volumes:
+      - knowdesk_test_minio_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /minio/health/live HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && IFS= read -r line <&3 && [[ \"$$line\" == *\"200\"* ]]",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    networks:
+      - knowdesk-test-network
+
+  test-rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: knowdesk-test-rabbitmq
+    restart: "no"
+    environment:
+      RABBITMQ_DEFAULT_USER: knowdesk_test
+      RABBITMQ_DEFAULT_PASS: knowdesk_test_password
+    ports:
+      - "127.0.0.1:25672:5672"
+      - "127.0.0.1:25673:15672"
+    volumes:
+      - knowdesk_test_rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    networks:
+      - knowdesk-test-network
+
+volumes:
+  knowdesk_test_postgres_data:
+  knowdesk_test_qdrant_data:
+  knowdesk_test_minio_data:
+  knowdesk_test_rabbitmq_data:
+
+networks:
+  knowdesk-test-network:
+    driver: bridge
