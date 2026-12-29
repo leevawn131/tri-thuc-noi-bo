@@ -1,7 +1,28 @@
 import axios from 'axios';
 
-export const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api';
+function resolveApiBaseUrl() {
+  const configured = (import.meta.env.VITE_API_BASE_URL || '').trim();
+  if (!configured) {
+    return '/api';
+  }
+  if (typeof window !== 'undefined') {
+    const pageHost = window.location.hostname;
+    const isPageLocal = pageHost === 'localhost' || pageHost === '127.0.0.1';
+    if (!isPageLocal) {
+      try {
+        const parsed = new URL(configured);
+        if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+          return '/api';
+        }
+      } catch {
+        // Giữ nguyên nếu VITE_API_BASE_URL là đường dẫn tương đối như '/api'
+      }
+    }
+  }
+  return configured;
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 // Mặc định bật chế độ mô phỏng khi chưa cấu hình VITE_USE_MOCK_API=false
 // để giao diện có thể chạy độc lập trong giai đoạn phát triển song song với Backend.

@@ -36,14 +36,46 @@ const PROD_CSP = [
   "frame-ancestors 'none'",
 ].join('; ');
 
+const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'http://localhost:8000';
+const LOCAL_ALLOWED_ORIGIN = 'http://localhost:5173';
+
+function normalizeSameOriginHeader(proxyReq, req, headerName) {
+  const raw = req.headers[headerName];
+  const reqHost = req.headers.host;
+  if (!raw || !reqHost) return;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.host.toLowerCase() === reqHost.toLowerCase()) {
+      proxyReq.setHeader(headerName, LOCAL_ALLOWED_ORIGIN);
+    }
+  } catch {
+    // Giữ nguyên header nếu không parse được URL hợp lệ để API Gateway tự chặn
+  }
+}
+
 export default defineConfig({
   plugins: [react()],
   server: {
     host: '0.0.0.0',
     port: 5173,
+    allowedHosts: true,
     headers: {
       ...BASE_SECURITY_HEADERS,
       'Content-Security-Policy': DEV_CSP,
+    },
+    proxy: {
+      '/api': {
+        target: apiProxyTarget,
+        changeOrigin: true,
+        timeout: 300000,
+        proxyTimeout: 300000,
+        configure(proxy) {
+          proxy.on('proxyReq', (proxyReq, req) => {
+            normalizeSameOriginHeader(proxyReq, req, 'origin');
+            normalizeSameOriginHeader(proxyReq, req, 'referer');
+          });
+        },
+      },
     },
   },
   preview: {
