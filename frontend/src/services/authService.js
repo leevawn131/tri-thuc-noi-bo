@@ -20,7 +20,8 @@ export const authService = {
     }
 
     const data = await apiClient.post('/auth/login', { email, password });
-    setStoredToken(data.access_token || data.accessToken);
+    // Xóa token cũ trong localStorage nếu có; phiên thực tế dùng HttpOnly cookie từ API Gateway.
+    setStoredToken(null);
     return data;
   },
 

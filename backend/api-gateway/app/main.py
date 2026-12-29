@@ -1,22 +1,121 @@
 import asyncio
+import json
 from typing import Any
 from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 import httpx
 import jwt
 
 from app.core.config import get_settings
+from app.core.security import (
+    AUTH_COOKIE_NAME,
+    CSRF_COOKIE_NAME,
+    CSRF_HEADER_NAME,
+    STATE_CHANGING_METHODS,
+    SlidingWindowRateLimiter,
+    build_security_headers,
+    extract_client_ip,
+    generate_csrf_token,
+    has_bearer_auth,
+    is_origin_allowed,
+    verify_csrf_double_submit,
+)
 
 settings = get_settings()
 
 app = FastAPI(title="KnowDesk AI — API Gateway", version="1.0.0")
 
+login_rate_limiter = SlidingWindowRateLimiter(
+    max_requests=settings.gateway_login_rate_limit_per_minute,
+    window_seconds=60,
+)
+api_rate_limiter = SlidingWindowRateLimiter(
+    max_requests=settings.gateway_api_rate_limit_per_minute,
+    window_seconds=60,
+)
+
+ALLOWED_CORS_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+ALLOWED_CORS_HEADERS = ["Authorization", "Content-Type", "X-CSRF-Token", "Accept"]
+
+
+@app.middleware("http")
+async def security_and_csrf_middleware(request: Request, call_next):
+    path = request.url.path
+    method = request.method.upper()
+    client_ip = extract_client_ip(
+        request.client.host if request.client else None,
+        request.headers.get("x-forwarded-for"),
+        trust_proxy=settings.trust_proxy_headers,
+    )
+
+    def _apply_headers(resp: Response) -> Response:
+        for header_name, header_val in build_security_headers(path=path).items():
+            resp.headers.setdefault(header_name, header_val)
+        return resp
+
+    if method != "OPTIONS" and path.startswith("/api/") and path != "/api/health":
+        if path == "/api/auth/login" and method == "POST":
+            allowed, retry_after = login_rate_limiter.allow(client_ip)
+            if not allowed:
+                return _apply_headers(
+                    JSONResponse(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        content={"detail": "Quá nhiều yêu cầu đăng nhập. Vui lòng thử lại sau."},
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                )
+        else:
+            allowed, retry_after = api_rate_limiter.allow(client_ip)
+            if not allowed:
+                return _apply_headers(
+                    JSONResponse(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        content={"detail": "Quá nhiều yêu cầu trong thời gian ngắn. Vui lòng thử lại sau."},
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                )
+
+    if method in STATE_CHANGING_METHODS and path.startswith("/api/"):
+        if not is_origin_allowed(
+            request.headers.get("origin"),
+            request.headers.get("referer"),
+            settings.cors_origin_list,
+        ):
+            return _apply_headers(
+                JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"detail": "Nguồn yêu cầu (Origin/Referer) không được phép."},
+                )
+            )
+
+        is_login = path == "/api/auth/login"
+        auth_cookie = request.cookies.get(AUTH_COOKIE_NAME)
+        using_cookie_auth = bool(auth_cookie) and not has_bearer_auth(request.headers.get("authorization"))
+        if using_cookie_auth and not is_login:
+            if not verify_csrf_double_submit(
+                request.cookies.get(CSRF_COOKIE_NAME),
+                request.headers.get(CSRF_HEADER_NAME),
+            ):
+                return _apply_headers(
+                    JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        content={"detail": "Yêu cầu bị từ chối do thiếu hoặc sai mã chống CSRF."},
+                    )
+                )
+
+    response = await call_next(request)
+    return _apply_headers(response)
+
+
+# Add CORSMiddleware AFTER the HTTP security middleware so CORS headers are applied
+# even on early 403/429 responses from the security middleware.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=ALLOWED_CORS_METHODS,
+    allow_headers=ALLOWED_CORS_HEADERS,
 )
 
 HOP_BY_HOP_HEADERS = {
@@ -30,18 +129,78 @@ HOP_BY_HOP_HEADERS = {
     "upgrade",
     "host",
     "content-length",
+    "cookie",
     "x-internal-token",
+    "x-real-ip",
+    "x-forwarded-for",
+    "x-csrf-token",
 }
 
 
-def sanitize_forward_headers(headers: Any) -> dict[str, str]:
+def sanitize_forward_headers(headers: Any, *, client_ip: str | None = None, bearer_token: str | None = None) -> dict[str, str]:
     cleaned: dict[str, str] = {}
+    has_auth = False
     for key, val in headers.items():
         lower = key.lower()
         if lower in HOP_BY_HOP_HEADERS or lower.startswith("x-user-"):
             continue
+        if lower == "authorization":
+            has_auth = True
         cleaned[key] = val
+    if not has_auth and bearer_token:
+        cleaned["Authorization"] = f"Bearer {bearer_token}"
+    if client_ip:
+        cleaned["X-Real-IP"] = client_ip
     return cleaned
+
+
+def _resolve_authorization(request: Request) -> str | None:
+    auth_header = request.headers.get("authorization")
+    if has_bearer_auth(auth_header):
+        return auth_header
+    cookie_token = request.cookies.get(AUTH_COOKIE_NAME)
+    if cookie_token:
+        return f"Bearer {cookie_token}"
+    return None
+
+
+def _set_auth_cookies(response: Response, access_token: str) -> None:
+    max_age = settings.auth_cookie_max_age_seconds
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=access_token,
+        max_age=max_age,
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
+        path="/",
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=generate_csrf_token(),
+        max_age=max_age,
+        httponly=False,
+        samesite="lax",
+        secure=settings.cookie_secure,
+        path="/",
+    )
+
+
+def _clear_auth_cookies(response: Response) -> None:
+    response.delete_cookie(
+        key=AUTH_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
+    )
+    response.delete_cookie(
+        key=CSRF_COOKIE_NAME,
+        path="/",
+        httponly=False,
+        samesite="lax",
+        secure=settings.cookie_secure,
+    )
 
 
 def resolve_upstream(path: str) -> tuple[str, float]:
@@ -110,8 +269,7 @@ async def health():
     }
 
 
-@app.get("/api/metrics", tags=["metrics"])
-async def get_metrics(authorization: str | None = Header(default=None)):
+async def collect_metrics(authorization: str | None) -> dict[str, Any]:
     verify_bearer_jwt(authorization)
     internal_headers = {"X-Internal-Token": settings.internal_service_token}
 
@@ -157,6 +315,12 @@ async def get_metrics(authorization: str | None = Header(default=None)):
     }
 
 
+@app.get("/api/metrics", tags=["metrics"])
+async def get_metrics(request: Request, authorization: str | None = Header(default=None)):
+    resolved_auth = authorization if has_bearer_auth(authorization) else _resolve_authorization(request)
+    return await collect_metrics(resolved_auth)
+
+
 @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
 async def proxy_api(rest: str, request: Request):
     path = f"/api/{rest}"
@@ -166,7 +330,17 @@ async def proxy_api(rest: str, request: Request):
         target_url = f"{target_url}?{request.url.query}"
 
     body = await request.body()
-    forward_headers = sanitize_forward_headers(request.headers)
+    client_ip = extract_client_ip(
+        request.client.host if request.client else None,
+        request.headers.get("x-forwarded-for"),
+        trust_proxy=settings.trust_proxy_headers,
+    )
+    cookie_token = request.cookies.get(AUTH_COOKIE_NAME)
+    forward_headers = sanitize_forward_headers(
+        request.headers,
+        client_ip=client_ip,
+        bearer_token=cookie_token,
+    )
 
     try:
         async with httpx.AsyncClient(timeout=timeout_s) as client:
@@ -190,11 +364,40 @@ async def proxy_api(rest: str, request: Request):
     response_headers = {
         k: v
         for k, v in upstream_resp.headers.items()
-        if k.lower() not in {"content-encoding", "transfer-encoding", "connection", "content-length"}
+        if k.lower() not in {"content-encoding", "transfer-encoding", "connection", "content-length", "set-cookie"}
     }
-    return Response(
+    response = Response(
         content=upstream_resp.content,
         status_code=upstream_resp.status_code,
         headers=response_headers,
         media_type=upstream_resp.headers.get("content-type"),
     )
+
+    if path == "/api/auth/login" and request.method.upper() == "POST" and upstream_resp.status_code == 200:
+        try:
+            payload = json.loads(upstream_resp.content)
+            token = payload.get("access_token") or payload.get("accessToken")
+            if isinstance(token, str) and token:
+                _set_auth_cookies(response, token)
+        except Exception:
+            pass
+    elif path == "/api/auth/logout" and request.method.upper() == "POST":
+        _clear_auth_cookies(response)
+    elif (
+        path == "/api/auth/me"
+        and request.method.upper() == "GET"
+        and upstream_resp.status_code == 200
+        and cookie_token
+        and not request.cookies.get(CSRF_COOKIE_NAME)
+    ):
+        response.set_cookie(
+            key=CSRF_COOKIE_NAME,
+            value=generate_csrf_token(),
+            max_age=settings.auth_cookie_max_age_seconds,
+            httponly=False,
+            samesite="lax",
+            secure=settings.cookie_secure,
+            path="/",
+        )
+
+    return response

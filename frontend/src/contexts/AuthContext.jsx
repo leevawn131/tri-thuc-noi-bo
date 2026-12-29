@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { authService } from '../services/authService.js';
 import { DEMO_USERS } from '../services/mockData.js';
-import { getStoredToken, IS_MOCK_MODE, setStoredToken } from '../services/apiClient.js';
+import { IS_MOCK_MODE, setStoredToken } from '../services/apiClient.js';
 
 const AuthContext = createContext(null);
 
@@ -9,7 +9,7 @@ export function AuthProvider({ children }) {
   // Trong chế độ demo, đăng nhập sẵn tài khoản Quản trị hệ thống ĐH Vinh để xem ngay giao diện chính,
   // đồng thời vẫn cho phép đăng xuất để kiểm tra màn hình /login và đổi vai trò nhanh.
   const [user, setUser] = useState(() => (IS_MOCK_MODE ? DEMO_USERS[0] : null));
-  const [authLoading, setAuthLoading] = useState(() => !IS_MOCK_MODE && Boolean(getStoredToken()));
+  const [authLoading, setAuthLoading] = useState(() => !IS_MOCK_MODE);
 
   const demoAccounts = useMemo(() => DEMO_USERS.slice(0, 3), []);
 
@@ -17,23 +17,19 @@ export function AuthProvider({ children }) {
     if (IS_MOCK_MODE) return undefined;
 
     let cancelled = false;
-    const token = getStoredToken();
-    if (token) {
-      authService
-        .getCurrentUser()
-        .then((me) => {
-          if (!cancelled) setUser(me);
-        })
-        .catch(() => {
-          setStoredToken(null);
-          if (!cancelled) setUser(null);
-        })
-        .finally(() => {
-          if (!cancelled) setAuthLoading(false);
-        });
-    } else {
-      setAuthLoading(false);
-    }
+    // Dọn JWT cũ nếu trước đây từng lưu trong localStorage rồi khôi phục phiên qua HttpOnly cookie.
+    setStoredToken(null);
+    authService
+      .getCurrentUser()
+      .then((me) => {
+        if (!cancelled) setUser(me);
+      })
+      .catch(() => {
+        if (!cancelled) setUser(null);
+      })
+      .finally(() => {
+        if (!cancelled) setAuthLoading(false);
+      });
 
     function handleUnauthorized() {
       setUser(null);

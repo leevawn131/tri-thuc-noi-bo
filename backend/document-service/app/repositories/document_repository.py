@@ -113,12 +113,18 @@ class DocumentRepository:
         params: list[Any] = [allowed_scopes]
 
         if search and search.strip():
-            pattern = f"%{search.strip()}%"
+            raw_search = (
+                search.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pattern = f"%{raw_search}%"
             clauses.append(
-                "(d.title ILIKE %s OR COALESCE(d.document_code, '') ILIKE %s "
-                "OR d.document_type ILIKE %s OR COALESCE(d.summary, '') ILIKE %s "
-                "OR COALESCE(d.issuing_body, '') ILIKE %s OR COALESCE(d.signer, '') ILIKE %s "
-                "OR COALESCE(d.recipients, '') ILIKE %s OR COALESCE(d.validity_note, '') ILIKE %s)"
+                "(d.title ILIKE %s ESCAPE '\\' OR COALESCE(d.document_code, '') ILIKE %s ESCAPE '\\' "
+                "OR d.document_type ILIKE %s ESCAPE '\\' OR COALESCE(d.summary, '') ILIKE %s ESCAPE '\\' "
+                "OR COALESCE(d.issuing_body, '') ILIKE %s ESCAPE '\\' OR COALESCE(d.signer, '') ILIKE %s ESCAPE '\\' "
+                "OR COALESCE(d.recipients, '') ILIKE %s ESCAPE '\\' OR COALESCE(d.validity_note, '') ILIKE %s ESCAPE '\\')"
             )
             params.extend([pattern] * 8)
         effective_type = document_type or category

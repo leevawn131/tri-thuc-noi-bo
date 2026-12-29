@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     internal_service_token: str = "knowdesk-internal-service-token-change-me"
     enable_demo_seed: bool | None = None
 
+    login_max_attempts_per_account: int = 5
+    login_max_attempts_per_ip: int = 20
+    login_window_seconds: int = 300
+    login_lockout_seconds: int = 900
+
     @property
     def should_seed_demo_users(self) -> bool:
         if self.enable_demo_seed is not None:

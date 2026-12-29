@@ -9,12 +9,21 @@ export const IS_MOCK_MODE =
   String(import.meta.env.VITE_USE_MOCK_API ?? 'true').toLowerCase() !== 'false';
 
 const TOKEN_STORAGE_KEY = 'knowdesk_access_token';
+const CSRF_COOKIE_NAME = 'knowdesk_csrf_token';
+const STATE_CHANGING_METHODS = new Set(['post', 'put', 'patch', 'delete']);
 
+// Trong chế độ Real API, JWT được lưu ở HttpOnly cookie do API Gateway quản lý
+// (JS không đọc được token -> giảm thiểu đánh cắp token khi xảy ra XSS).
 export function getStoredToken() {
+  if (!IS_MOCK_MODE) return null;
   return window.localStorage.getItem(TOKEN_STORAGE_KEY);
 }
 
 export function setStoredToken(token) {
+  if (!IS_MOCK_MODE) {
+    window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    return;
+  }
   if (token) {
     window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
   } else {
@@ -22,18 +31,43 @@ export function setStoredToken(token) {
   }
 }
 
+export function getCsrfToken() {
+  if (typeof document === 'undefined') return null;
+  const prefix = `${CSRF_COOKIE_NAME}=`;
+  const parts = document.cookie.split(';');
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return null;
+}
+
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
   timeout: 30000,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
   },
 });
 
 apiClient.interceptors.request.use((config) => {
-  const token = getStoredToken();
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
+  if (IS_MOCK_MODE) {
+    const token = getStoredToken();
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+    return config;
+  }
+
+  const method = String(config.method || 'get').toLowerCase();
+  if (STATE_CHANGING_METHODS.has(method)) {
+    const csrfToken = getCsrfToken();
+    if (csrfToken) {
+      config.headers['X-CSRF-Token'] = csrfToken;
+    }
   }
   return config;
 });
@@ -44,7 +78,6 @@ apiClient.interceptors.response.use(
     if (error.response?.status === 401 && !IS_MOCK_MODE) {
       const reqUrl = String(error.config?.url || '');
       if (!reqUrl.includes('/auth/login')) {
-        setStoredToken(null);
         window.dispatchEvent(new CustomEvent('knowdesk:unauthorized'));
       }
     }

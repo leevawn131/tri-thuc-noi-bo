@@ -396,3 +396,38 @@ def test_workflow_delete_minio_failure_and_manual_lock_update(monkeypatch):
     assert exc_del.value.status_code == 502
     assert "doc-w" in repo.docs  # Postgres row kept so deletion can be retried!
     assert "error:" in repo.deletion_states["doc-w"]["minio"]
+
+
+def test_document_repository_escapes_ilike_and_parameterizes_sqli():
+    from app.repositories.document_repository import DocumentRepository
+
+    executed = []
+
+    class FakeCursor:
+        def fetchall(self):
+            return []
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+            return FakeCursor()
+
+    class FakePool:
+        def connection(self):
+            return FakeConn()
+
+    repo = DocumentRepository(FakePool())
+    payload = "100%_test' OR '1'='1; --"
+    repo.list_documents(allowed_scopes=["ALL"], search=payload)
+    assert len(executed) == 1
+    sql, params = executed[0]
+    assert payload not in sql
+    assert "ESCAPE '\\'" in sql
+    assert params[0] == ["ALL"]
+    assert params[1] == "%100\\%\\_test' OR '1'='1; --%"

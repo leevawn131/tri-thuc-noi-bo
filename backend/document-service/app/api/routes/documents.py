@@ -192,10 +192,15 @@ def download_internal_file(
     service: DocumentService = Depends(get_document_service),
 ):
     data, filename, mime_type = service.download_internal_file(doc_id)
+    encoded_name = quote(filename)
     return Response(
         content=data,
         media_type=mime_type,
-        headers={"X-Original-Filename": quote(filename)},
+        headers={
+            "X-Original-Filename": encoded_name,
+            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

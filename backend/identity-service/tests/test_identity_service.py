@@ -2,7 +2,9 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 import pytest
 
+from app.core.rate_limit import LoginRateLimiter
 from app.core.security import build_initials, create_access_token, decode_access_token, hash_password, verify_password
+from app.repositories.identity_repository import IdentityRepository
 from app.schemas.identity import (
     AIBehaviorSettings,
     BrandingSettings,
@@ -236,3 +238,69 @@ def test_rag_config_preserves_zero_values_and_branding_profile():
 
     with pytest.raises(ValidationError):
         RagConfigSettings(chunkMaxChars=500, chunkOverlapChars=500)
+
+
+def test_login_brute_force_lockout_and_reset_on_success():
+    now = [1000.0]
+    limiter = LoginRateLimiter(
+        max_attempts_per_account=3,
+        max_attempts_per_ip=10,
+        window_seconds=300,
+        lockout_seconds=600,
+        clock=lambda: now[0],
+    )
+    svc = IdentityService(FakeIdentityRepo(), login_limiter=limiter)
+
+    # 2 failed attempts -> 401
+    for _ in range(2):
+        with pytest.raises(HTTPException) as exc:
+            svc.authenticate("minh.anh@knowdesk.vn", "wrong", client_ip="203.0.113.10")
+        assert exc.value.status_code == 401
+
+    # 3rd failed attempt triggers lockout -> 429 with Retry-After
+    with pytest.raises(HTTPException) as locked:
+        svc.authenticate("minh.anh@knowdesk.vn", "wrong", client_ip="203.0.113.10")
+    assert locked.value.status_code == 429
+    assert int(locked.value.headers["Retry-After"]) >= 599
+
+    # Even right password is blocked during lockout
+    with pytest.raises(HTTPException) as still_locked:
+        svc.authenticate("minh.anh@knowdesk.vn", "Admin@123", client_ip="203.0.113.10")
+    assert still_locked.value.status_code == 429
+
+    # After lockout expires, valid login succeeds and resets counter
+    now[0] += 601.0
+    res = svc.authenticate("minh.anh@knowdesk.vn", "Admin@123", client_ip="203.0.113.10")
+    assert res.user.email == "minh.anh@knowdesk.vn"
+
+
+def test_identity_repository_uses_parameterized_queries_against_sqli():
+    executed = []
+
+    class FakeCursor:
+        def fetchone(self):
+            return None
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+            return FakeCursor()
+
+    class FakePool:
+        def connection(self):
+            return FakeConn()
+
+    repo = IdentityRepository(FakePool())
+    payload = "admin' OR '1'='1; --"
+    repo.get_user_by_email(payload)
+    assert len(executed) == 1
+    sql, params = executed[0]
+    assert payload not in sql
+    assert "%s" in sql
+    assert params == (payload,)

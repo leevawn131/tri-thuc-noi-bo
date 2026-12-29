@@ -1,7 +1,8 @@
 from typing import Any
 from fastapi import HTTPException, status
 
-from app.core.security import create_access_token, hash_password, verify_password
+from app.core.rate_limit import LoginRateLimiter
+from app.core.security import create_access_token, dummy_verify_password, hash_password, verify_password
 from app.repositories.identity_repository import IdentityRepository
 from app.schemas.identity import (
     AIBehaviorSettings,
@@ -133,12 +134,42 @@ def to_user_response(row: dict[str, Any]) -> UserResponse:
 
 
 class IdentityService:
-    def __init__(self, repo: IdentityRepository):
+    def __init__(self, repo: IdentityRepository, login_limiter: LoginRateLimiter | None = None):
         self.repo = repo
+        self.login_limiter = login_limiter
 
-    def authenticate(self, email: str, password: str) -> LoginResponse:
+    def authenticate(self, email: str, password: str, *, client_ip: str = "unknown") -> LoginResponse:
+        if self.login_limiter is not None:
+            decision = self.login_limiter.check(client_ip, email)
+            if not decision.allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=(
+                        f"Bạn đã thử đăng nhập sai quá nhiều lần. "
+                        f"Vui lòng thử lại sau {decision.retry_after_seconds} giây."
+                    ),
+                    headers={"Retry-After": str(decision.retry_after_seconds)},
+                )
+
         row = self.repo.get_user_by_email(email)
-        if not row or not verify_password(password, row["password_hash"]):
+        if not row:
+            dummy_verify_password(password)
+            password_ok = False
+        else:
+            password_ok = verify_password(password, row["password_hash"])
+
+        if not row or not password_ok:
+            if self.login_limiter is not None:
+                after_fail = self.login_limiter.record_failure(client_ip, email)
+                if not after_fail.allowed:
+                    raise HTTPException(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        detail=(
+                            f"Tài khoản tạm thời bị giới hạn đăng nhập do nhập sai nhiều lần. "
+                            f"Vui lòng thử lại sau {after_fail.retry_after_seconds} giây."
+                        ),
+                        headers={"Retry-After": str(after_fail.retry_after_seconds)},
+                    )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Email hoặc mật khẩu chưa chính xác.",
@@ -148,6 +179,9 @@ class IdentityService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Tài khoản này đang tạm khóa. Vui lòng liên hệ Quản trị viên.",
             )
+
+        if self.login_limiter is not None:
+            self.login_limiter.record_success(client_ip, email)
 
         self.repo.touch_last_active(row["id"])
         updated = self.repo.get_user_by_id(row["id"]) or row

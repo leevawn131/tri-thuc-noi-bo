@@ -20,7 +20,17 @@ class Settings(BaseSettings):
 
     jwt_secret: str = "knowdesk-dev-jwt-secret-change-in-production-2026"
     jwt_algorithm: str = "HS256"
+    jwt_access_token_expire_minutes: int = 120
     internal_service_token: str = "knowdesk-internal-service-token-change-me"
+
+    cookie_secure: bool = False
+    trust_proxy_headers: bool = False
+    gateway_login_rate_limit_per_minute: int = 30
+    gateway_api_rate_limit_per_minute: int = 300
+
+    @property
+    def auth_cookie_max_age_seconds(self) -> int:
+        return max(60, int(self.jwt_access_token_expire_minutes) * 60)
 
     @property
     def cors_origin_list(self) -> list[str]:

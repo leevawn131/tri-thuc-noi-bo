@@ -56,8 +56,14 @@ def build_warranty_txt() -> bytes:
 def build_delay_scan_png() -> bytes:
     img = Image.new("RGB", (1320, 440), color=(255, 255, 255))
     draw = ImageDraw.Draw(img)
-    font_path = "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
-    font = ImageFont.truetype(font_path, 30) if os.path.exists(font_path) else ImageFont.load_default()
+    font_candidates = [
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/tahoma.ttf",
+    ]
+    font_path = next((p for p in font_candidates if os.path.exists(p)), None)
+    font = ImageFont.truetype(font_path, 30) if font_path else ImageFont.load_default()
     lines = [
         "KỊCH BẢN XIN LỖI KHI GIAO HÀNG TRỄ HẸN",
         "Bước 1: Xin lỗi chân thành và nhận trách nhiệm, không đổ lỗi đối tác vận chuyển.",
@@ -136,7 +142,7 @@ def main() -> int:
                 "kich-ban-giao-cham-ocr.png",
                 "image/png",
                 "Kịch bản tư vấn",
-                "CSKH",
+                "PHONG_CT_HSSV",
                 "true",
                 build_delay_scan_png(),
             ),
