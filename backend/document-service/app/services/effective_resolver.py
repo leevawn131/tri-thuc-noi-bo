@@ -27,11 +27,27 @@ def _to_date(val: Any) -> date | None:
         return None
 
 
+def is_resolved_impact(rel: dict[str, Any]) -> bool:
+    return bool(
+        rel.get("approval_status") == "APPROVED"
+        and rel.get("resolution_status") == "RESOLVED"
+        and rel.get("source_document_id") and rel.get("target_document_id")
+        and rel.get("relation_type") in EFFECTIVE_IMPACT_TYPES
+        and (rel["relation_type"] != "SUPERSEDES" or rel.get("target_scope") == "DOCUMENT")
+    )
+
+
+def amendment_key(rel: dict[str, Any]) -> str:
+    if rel.get("target_scope") not in {"CLAUSE", "PHRASE"}:
+        return ""
+    if rel.get("relation_type") not in {"AMENDS", "SUPPLEMENTS", "REPEALS", "REPLACES_PHRASE", "CORRIGENDUM"}:
+        return ""
+    return rel.get("target_norm_clause_key") or normalize_clause_key(rel.get("target_clause_path"))
+
+
 def _rel_is_effective_at(rel: dict[str, Any], source_doc: dict[str, Any] | None, as_of: date) -> bool:
     """Only APPROVED relations from non-draft/non-revoked docs whose effective window covers as_of."""
-    if rel.get("approval_status") != "APPROVED":
-        return False
-    if rel.get("relation_type") not in EFFECTIVE_IMPACT_TYPES:
+    if not is_resolved_impact(rel):
         return False
     if not source_doc:
         return False
@@ -81,12 +97,22 @@ def resolve_effective_state(
     incoming_by_target: dict[str, list[dict[str, Any]]] = {}
     outgoing_by_source: dict[str, list[dict[str, Any]]] = {}
     for rel in relations:
+        if not is_resolved_impact(rel):
+            continue
         tgt = rel.get("target_document_id")
         src = rel.get("source_document_id")
         if tgt:
             incoming_by_target.setdefault(tgt, []).append(rel)
         if src:
             outgoing_by_source.setdefault(src, []).append(rel)
+
+    def _single_successor(ids: set[str]) -> bool:
+        replaced = {
+            r["target_document_id"] for src in ids for r in outgoing_by_source.get(src, [])
+            if r["target_document_id"] in ids and r["relation_type"] == "SUPERSEDES"
+            and r.get("target_scope") == "DOCUMENT" and _rel_is_effective_at(r, docs_by_id[src], as_of_date)
+        }
+        return len(ids - replaced) == 1
 
     visited_docs: set[str] = set()
     queue: deque[tuple[str, int]] = deque((did, 0) for did in root_doc_ids if did in docs_by_id)
@@ -113,6 +139,14 @@ def resolve_effective_state(
         if not doc_authorized:
             continue
 
+        # An amendment is an entry point to a clause, not a successor of the entire
+        # amending document. Never propagate the target's status to unrelated sections.
+        for rel in outgoing_by_source.get(cur_id, []):
+            target = rel["target_document_id"]
+            if (amendment_key(rel) and target not in visited_docs
+                    and docs_by_id.get(target, {}).get("access_scope") in allowed_scopes):
+                queue.append((target, depth + 1))
+
         active_supersedes: list[dict[str, Any]] = []
         future_supersedes: list[dict[str, Any]] = []
         active_clause_changes: list[dict[str, Any]] = []
@@ -122,14 +156,14 @@ def resolve_effective_state(
 
         for rel in in_rels:
             r_type = rel.get("relation_type")
-            if r_type not in EFFECTIVE_IMPACT_TYPES:
-                continue
-            if rel.get("approval_status") != "APPROVED":
-                continue
-
             src_id = rel.get("source_document_id")
             src_doc = docs_by_id.get(src_id)
             if not src_doc:
+                # A missing endpoint must never make a known change disappear.
+                if amendment_key(rel):
+                    withheld_restricted_clauses.append(amendment_key(rel))
+                else:
+                    withheld_restricted_doc = True
                 continue
             wf = src_doc.get("workflow_status") or "PUBLISHED"
             if wf in {"DRAFT", "PENDING_REVIEW", "REVOKED"}:
@@ -228,22 +262,12 @@ def resolve_effective_state(
                 slot = (ch["target_clause_key"] or "*", strip_accents(ch.get("audience_scope") or "").lower().strip())
                 by_slot.setdefault(slot, []).append(ch)
         for (slot_clause, slot_aud), items in by_slot.items():
+            if active_supersedes or withheld_restricted_doc:
+                continue
             distinct_docs = {it["by_document_id"] for it in items}
             if len(distinct_docs) < 2:
                 continue
-            # Check if one explicitly supersedes another among these amending docs
-            doc_pair_superseded = False
-            for r in relations:
-                if (
-                    r.get("relation_type") == "SUPERSEDES"
-                    and r.get("approval_status") == "APPROVED"
-                    and r.get("source_document_id") in distinct_docs
-                    and r.get("target_document_id") in distinct_docs
-                    and _rel_is_effective_at(r, docs_by_id.get(r.get("source_document_id")), as_of_date)
-                ):
-                    doc_pair_superseded = True
-                    break
-            if not doc_pair_superseded:
+            if not _single_successor(distinct_docs):
                 ck = f"clause_conflict:{cur_id}:{slot_clause}:{slot_aud}"
                 if ck not in seen_conflict_keys:
                     seen_conflict_keys.add(ck)
@@ -260,15 +284,7 @@ def resolve_effective_state(
         # Also check conflict among competing whole-doc supersedes
         sup_doc_ids = {s["by_document_id"] for s in active_supersedes}
         if len(sup_doc_ids) >= 2:
-            sup_resolved = any(
-                r.get("relation_type") == "SUPERSEDES"
-                and r.get("approval_status") == "APPROVED"
-                and r.get("source_document_id") in sup_doc_ids
-                and r.get("target_document_id") in sup_doc_ids
-                and _rel_is_effective_at(r, docs_by_id.get(r.get("source_document_id")), as_of_date)
-                for r in relations
-            )
-            if not sup_resolved:
+            if not _single_successor(sup_doc_ids):
                 ck = f"supersede_conflict:{cur_id}"
                 if ck not in seen_conflict_keys:
                     seen_conflict_keys.add(ck)
@@ -351,6 +367,12 @@ def resolve_effective_state(
                         ):
                             st["clause_withheld_restricted"] = True
                         changed = True
+
+    # Keep the old amendments for timeline queries only.
+    for state in doc_states.values():
+        if state["superseded_by"] or state["withheld_restricted"]:
+            state["historical_clause_changes"] = state["active_clause_changes"]
+            state["active_clause_changes"] = []
 
     if chain_truncated:
         for did in root_doc_ids:

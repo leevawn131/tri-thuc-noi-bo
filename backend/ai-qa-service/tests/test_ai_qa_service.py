@@ -321,3 +321,24 @@ def test_rag_orchestrator_conflict_and_ollama_error_paths(monkeypatch):
     )
     res_err = asyncio.run(orch.ask(question="Thời hạn?", conversation_id=None, user=FakeUser()))
     assert res_err["assistantMessage"]["answerStatus"] == "TECHNICAL_ERROR"
+
+
+def test_status_claim_requires_the_correct_cited_document_and_role():
+    chunks = [
+        _primary_chunk(document_code="1/QĐ-AA", effective_from="2025-01-01", validity_status="ACTIVE",
+                       evidence_role="ACTIVE_PRIMARY"),
+        _primary_chunk("d2", document_code="2/QĐ-AA", effective_from="2026-01-01", validity_status="UPCOMING",
+                       evidence_role="FUTURE_PENDING"),
+    ]
+
+    def verified(text):
+        return parse_llm_answer("TOM_TAT: " + text, chunks, True, "strict", as_of_date="2025-12-31")["grounded"]
+
+    assert verified("1/QĐ-AA đã áp dụng [S1], 2/QĐ-AA chưa áp dụng [S2].")
+    assert not verified("1/QĐ-AA chưa áp dụng [S1], 2/QĐ-AA đã áp dụng [S2].")
+    assert not verified("2/QĐ-AA đã có hiệu lực [S1] [S2].")
+    assert not verified("1/QĐ-AA không có hiệu lực [S1].")
+    assert not verified("2/QĐ-AA đã được áp dụng [S2].")
+    assert not verified("Số tiền là 123.456 [S1].")
+    chunks[0]["evidence_role"] = "HISTORICAL_SUPERSEDED"
+    assert not verified("1/QĐ-AA đang áp dụng [S1].")

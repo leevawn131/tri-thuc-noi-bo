@@ -127,7 +127,7 @@ def analyze_query(
     query_as_of_dates: list[date] = []
     for m in _EFFECTIVE_AS_OF_RE.finditer(q_text):
         dt = _safe_date(m.group(1), m.group(2), m.group(3))
-        if dt:
+        if dt and not any(s <= m.start(1) < e for s, e in doc_id_spans):
             query_as_of_dates.append(dt)
 
     # Leading standalone "Ngày 15/05/2024 học phí..." or bare date outside doc_id_spans
@@ -143,10 +143,11 @@ def analyze_query(
         re.search(r"\b(?:so sanh|khac nhau|truoc va sau|giua ngay|sau do doi ra sao|thay doi nhu the nao)\b", q_ascii)
     )
     is_change_history = bool(
-        re.search(r"\b(?:ban goc|sau do doi|lich su sua doi|da sua doi|thay doi ra sao|sua doi gi|hien con hieu luc)\b", q_ascii)
+        re.search(r"\b(?:ban goc|sau do doi|lich su sua doi|da sua doi|thay doi ra sao|sua doi gi)\b", q_ascii)
     )
     is_doc_applicability = bool(
-        re.search(r"\b(?:da ap dung chua|co hieu luc chua|con hieu luc khong|da het han chua|duoc ap dung chua)\b", q_ascii)
+        re.search(r"\b(?:(?:duoc )?ap dung (?:hay )?chua|(?:co|con) hieu luc (?:hay )?(?:chua|khong)|"
+                  r"het (?:han|hieu luc) chua|hien con hieu luc)\b", q_ascii)
     )
     is_basis = bool(re.search(r"\b(?:can cu|co so phap ly|dua vao van ban nao)\b", q_ascii))
     is_follow_up = bool(
@@ -161,7 +162,9 @@ def analyze_query(
 
     # Pick authoritative query validity date
     explicit_q_date: date | None = None
-    if query_as_of_dates:
+    if compare_dates:
+        explicit_q_date = date.fromisoformat(max(compare_dates))
+    elif query_as_of_dates:
         explicit_q_date = query_as_of_dates[0]
     elif all_dates_outside_doc_id and not is_compare:
         # Standalone date in a query like "Ngày 15/05/2024 học phí là bao nhiêu?"

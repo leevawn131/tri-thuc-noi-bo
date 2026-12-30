@@ -52,7 +52,9 @@ from app.schemas.document import (
     parse_iso_date,
 )
 from app.services.effective_resolver import (
+    amendment_key,
     classify_section_against_changes,
+    is_resolved_impact,
     resolve_effective_state,
     section_clause_keys,
     select_relevant_primary_sections,
@@ -1318,6 +1320,7 @@ class DocumentService:
         seed_doc_ids: list[str],
         docs_by_id: dict[str, dict[str, Any]],
         *,
+        allowed_scopes: set[str],
         max_hops: int = 6,
         max_docs: int = 25,
     ) -> tuple[list[dict[str, Any]], bool]:
@@ -1325,7 +1328,7 @@ class DocumentService:
         if not seed_doc_ids or not hasattr(self.repo, "get_relations_for_documents"):
             return [], False
         seen_docs: set[str] = set()
-        frontier: list[str] = sorted({did for did in seed_doc_ids if did})
+        frontier = sorted({did for did in seed_doc_ids if docs_by_id.get(did, {}).get("access_scope") in allowed_scopes})
         rels_by_id: dict[str, dict[str, Any]] = {}
         anon_rels: list[dict[str, Any]] = []
         truncated = False
@@ -1344,6 +1347,10 @@ class DocumentService:
             batch_rels = self.repo.get_relations_for_documents(frontier) or []
             next_ids: set[str] = set()
             for r in batch_rels:
+                if not is_resolved_impact(r):
+                    continue
+                if r["target_document_id"] not in frontier and not amendment_key(r):
+                    continue
                 rid = r.get("id")
                 if rid is not None:
                     if str(rid) in rels_by_id:
@@ -1356,11 +1363,18 @@ class DocumentService:
                     if eid and eid not in seen_docs:
                         next_ids.add(eid)
             if next_ids:
-                missing_docs = sorted(next_ids - set(docs_by_id.keys()))
+                remaining = max_docs - len(seen_docs)
+                if len(next_ids) > remaining or _hop == max_hops:
+                    truncated = True
+                    next_ids = set(sorted(next_ids)[:remaining]) if _hop < max_hops else set()
+                missing_docs = sorted(next_ids - docs_by_id.keys())
                 if missing_docs:
                     for extra_doc in self.repo.get_documents_by_ids(missing_docs):
                         docs_by_id[extra_doc["id"]] = extra_doc
-                frontier = sorted(next_ids)
+                frontier = sorted(
+                    did for did in next_ids
+                    if docs_by_id.get(did, {}).get("access_scope") in allowed_scopes
+                )
             else:
                 frontier = []
 
@@ -1556,7 +1570,7 @@ class DocumentService:
                 continue
             ok, reason, v_status, v_label = _is_doc_eligible(doc)
             if not ok:
-                dropped.append({"document_id": cand.document_id, "reason": reason})
+                dropped.append({"reason": reason} if reason == "ACCESS_DENIED" else {"document_id": cand.document_id, "reason": reason})
                 continue
 
             cur_version = int(doc.get("version_number") or 1)
@@ -1608,7 +1622,7 @@ class DocumentService:
                     dropped.append({"document_id": cand.document_id, "reason": "RECONCILED_NON_PRIMARY"})
                     continue
                 resolved_sec_id = matched_sec.get("stable_section_id") or matched_sec.get("id")
-                resolved_content = cand.content or matched_sec.get("content") or ""
+                resolved_content = matched_sec.get("content") or ""
                 resolved_location = cand.location or matched_sec.get("location") or ""
                 resolved_heading = cand.heading or matched_sec.get("heading") or ""
                 resolved_content_hash = matched_sec.get("content_hash")
@@ -1620,19 +1634,26 @@ class DocumentService:
                 if cand.source_kind not in PRIMARY_SOURCE_KINDS:
                     dropped.append({"document_id": cand.document_id, "reason": "NON_PRIMARY_SOURCE"})
                     continue
-                resolved_kind = cand.source_kind
                 resolved_sec_id = cand.stable_section_id or cand.section_id
-                resolved_content = cand.content
-                resolved_location = cand.location
-                resolved_heading = cand.heading
-                resolved_content_hash = next(
-                    (
-                        s.get("content_hash")
-                        for s in _get_doc_sections(cand.document_id)
-                        if (s.get("stable_section_id") == resolved_sec_id or s.get("id") == resolved_sec_id)
-                    ),
-                    None,
-                )
+                matched_sec = next((
+                    sec for sec in _get_doc_sections(cand.document_id)
+                    if resolved_sec_id in (sec.get("stable_section_id"), sec.get("id"))
+                ), None)
+                if not matched_sec or matched_sec.get("source_kind") not in PRIMARY_SOURCE_KINDS:
+                    dropped.append({"document_id": cand.document_id, "reason": "MISSING_PRIMARY_SECTION"})
+                    continue
+                resolved_sec_id = matched_sec.get("stable_section_id") or matched_sec["id"]
+                resolved_kind = matched_sec["source_kind"]
+                resolved_content = matched_sec.get("content") or ""
+                if not resolved_content.strip():
+                    dropped.append({"document_id": cand.document_id, "reason": "EMPTY_PRIMARY_SECTION"})
+                    continue
+                # Keep the ranked chunk only if it is still part of this section.
+                if cand.content and cand.content in resolved_content:
+                    resolved_content = cand.content
+                resolved_location = matched_sec.get("location") or cand.location
+                resolved_heading = matched_sec.get("heading") or cand.heading
+                resolved_content_hash = matched_sec.get("content_hash")
                 resolved_sheet = cand.sheet_name
                 resolved_rstart = cand.row_start
                 resolved_rend = cand.row_end
@@ -1702,7 +1723,7 @@ class DocumentService:
                 continue
             ok, reason, v_status, v_label = _is_doc_eligible(doc)
             if not ok:
-                dropped.append({"document_id": doc_id, "reason": f"SUMMARY_EXPAND_{reason}"})
+                dropped.append({"reason": reason} if reason == "ACCESS_DENIED" else {"document_id": doc_id, "reason": f"SUMMARY_EXPAND_{reason}"})
                 continue
             secs = select_relevant_primary_sections(
                 payload.question,
@@ -1737,7 +1758,7 @@ class DocumentService:
         if settings.enable_clause_effective_resolver and hasattr(self.repo, "get_relations_for_documents"):
             verified_doc_ids = sorted({v["document_id"] for v in verified})
             if verified_doc_ids:
-                rels, graph_truncated = self._load_bounded_relation_graph(verified_doc_ids, docs_by_id, max_hops=6, max_docs=25)
+                rels, graph_truncated = self._load_bounded_relation_graph(verified_doc_ids, docs_by_id, allowed_scopes=allowed_set)
                 eff_res = resolve_effective_state(
                     root_doc_ids=verified_doc_ids,
                     docs_by_id=docs_by_id,
@@ -1765,13 +1786,13 @@ class DocumentService:
                     """
                     seen_c = set(visited_chain or ())
                     if by_doc_id in seen_c or depth > 6:
-                        return [], False, False
+                        return [], False, True
                     seen_c.add(by_doc_id)
                     src_doc = docs_by_id.get(by_doc_id)
                     if not src_doc or src_doc.get("access_scope") not in allowed_set:
                         return [], True, False
                     src_state = effective_states.get(by_doc_id) or {}
-                    if src_state.get("withheld_restricted"):
+                    if not src_state or not _is_doc_eligible(src_doc)[0] or src_state.get("withheld_restricted"):
                         return [], True, False
 
                     src_secs = _get_doc_sections(by_doc_id)
@@ -1779,8 +1800,8 @@ class DocumentService:
                         return [], False, True
 
                     # Check whether src_doc itself is superseded by a deeper doc (e.g., B superseded by C)
+                    deep_items: list[dict[str, Any]] = []
                     if src_state.get("superseded_by"):
-                        deep_items: list[dict[str, Any]] = []
                         deep_withheld = False
                         deep_missing = False
                         for sup in src_state["superseded_by"]:
@@ -1800,10 +1821,10 @@ class DocumentService:
                             deep_missing = deep_missing or dm
                         if deep_withheld and not is_history_mode:
                             return [], True, False
-                        if deep_items and not is_history_mode:
-                            return deep_items, False, False
-                        if deep_missing and not is_history_mode:
+                        if deep_missing or not deep_items:
                             return [], False, True
+                        if not is_history_mode:
+                            return deep_items, False, False
 
                     # Pick real primary sections on src_doc matching the amending clause / question
                     preferred_sids: set[str] = set()
@@ -1823,13 +1844,18 @@ class DocumentService:
                         preferred_section_ids=preferred_sids if preferred_sids else None,
                         require_positive_match=is_whole_supersede,
                     )
+                    if not is_whole_supersede:
+                        chosen_secs = [s for s in chosen_secs if (s.get("stable_section_id") or s.get("id")) in preferred_sids]
+                    chosen_secs = [s for s in chosen_secs if (s.get("content") or "").strip()]
                     if not chosen_secs:
                         return [], False, True
 
-                    out_chunks: list[dict[str, Any]] = []
+                    out_chunks = deep_items
                     src_nodes_by_sec = _nodes_by_section(by_doc_id)
                     src_changes = src_state.get("active_clause_changes") or []
                     for cs in chosen_secs:
+                        if _withheld_section(cs, src_state):
+                            return [], True, False
                         cls_status, hit_changes = classify_section_against_changes(
                             cs, src_changes, structure_nodes_by_section=src_nodes_by_sec
                         )
@@ -1853,6 +1879,8 @@ class DocumentService:
                                 if dm:
                                     deeper_missing = True
                                 deeper_out.extend(di)
+                            if deeper_missing:
+                                return [], False, True
                             if deeper_out:
                                 out_chunks.extend(deeper_out)
                                 if cls_status == "PARTIAL" or is_history_mode:
@@ -1869,14 +1897,12 @@ class DocumentService:
                                         )
                                     )
                                 continue
-                            if deeper_missing and not is_history_mode:
-                                return [], False, True
 
                         out_chunks.append(
                             _build_verified_from_section(
                                 src_doc,
                                 cs,
-                                evidence_role=role_label,
+                                evidence_role="HISTORICAL_SUPERSEDED" if src_state.get("superseded_by") else role_label,
                                 is_mandatory_effect=True,
                                 supersedes_doc_id=base_doc_id,
                                 condition_note=rel_info.get("condition_note"),
@@ -1901,14 +1927,93 @@ class DocumentService:
                             "message": msg,
                         })
 
-                for v in verified:
+                def _withheld_section(sec: dict[str, Any], state: dict[str, Any]) -> bool:
+                    keys = state.get("withheld_clause_keys") or []
+                    if not keys:
+                        return False
+                    status, _ = classify_section_against_changes(
+                        sec, [{"target_clause_key": k} for k in keys],
+                        structure_nodes_by_section=_nodes_by_section(state["document_id"]),
+                    )
+                    return status != "UNAFFECTED"
+
+                # Route an amendment hit to the original clause before processing ANY
+                # branch. A hit on another section of the same document stays independent.
+                by_anchor: dict[tuple[str, str], list[dict[str, Any]]] = {}
+                unanchored = set()
+                for rel in rels:
+                    if not amendment_key(rel):
+                        continue
+                    src = rel["source_document_id"]
+                    if src not in effective_states:
+                        continue
+                    if not rel.get("source_stable_section_id"):
+                        # Manual relations may only carry a verbatim evidence excerpt.
+                        excerpt = _normalize_match_text(rel.get("evidence_excerpt") or "").rstrip(".")
+                        matches = [
+                            sec for sec in _get_doc_sections(src)
+                            if excerpt and excerpt in _normalize_match_text(sec.get("content") or "")
+                        ]
+                        if len(matches) != 1:
+                            unanchored.add(src)
+                            continue
+                        rel["source_stable_section_id"] = matches[0].get("stable_section_id") or matches[0]["id"]
+                    anchor = (src, str(rel["source_stable_section_id"]))
+                    by_anchor.setdefault(anchor, []).append(rel)
+
+                def _base_sections(item: dict[str, Any], path: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+                    did = item["document_id"]
+                    if did in path or len(path) > 6 or did in unanchored:
+                        return []
+                    edges = by_anchor.get((did, str(item["section_id"])))
+                    if not edges:
+                        return [item]
+                    roots = []
+                    for edge in edges:
+                        target_id = edge["target_document_id"]
+                        target = docs_by_id.get(target_id)
+                        state = effective_states.get(target_id)
+                        if not state or not target:
+                            return []
+                        if not _is_doc_eligible(target)[0] and not state["superseded_by"]:
+                            return []
+                        key = amendment_key(edge)
+                        matches = []
+                        target_nodes = _nodes_by_section(target_id)
+                        for sec in _get_doc_sections(target_id):
+                            if (sec.get("source_kind") not in PRIMARY_SOURCE_KINDS
+                                    or not (sec.get("content") or "").strip()):
+                                continue
+                            match, _ = classify_section_against_changes(
+                                sec, [{"target_clause_key": key}], structure_nodes_by_section=target_nodes,
+                            )
+                            if match != "UNAFFECTED":
+                                base = _build_verified_from_section(
+                                    target, sec, evidence_role="ACTIVE_PRIMARY", is_mandatory_effect=True,
+                                )
+                                matches.extend(_base_sections(base, (*path, did)))
+                        if not matches:
+                            return []
+                        roots.extend(matches)
+                    return roots
+
+                seeds: dict[tuple[str, str], dict[str, Any]] = {}
+                for hit in verified:
+                    roots = _base_sections(hit)
+                    if not roots:
+                        dropped.append({"document_id": hit["document_id"], "reason": "UNRESOLVED_AMENDMENT_CHAIN"})
+                    for root in roots:
+                        key = (root["document_id"], root["section_id"] or root["location"])
+                        seeds.setdefault(key, root)
+
+                for v in seeds.values():
                     vid = v["document_id"]
                     st = effective_states.get(vid) or {}
                     v["effective_status"] = st.get("effective_status", "ACTIVE")
                     v["active_clause_changes"] = st.get("active_clause_changes") or []
                     v["future_supersedes"] = st.get("future_supersedes") or []
 
-                    if st.get("withheld_restricted"):
+                    if not st or st.get("withheld_restricted") or _withheld_section(v, st):
                         dropped.append({"document_id": vid, "reason": "SUPERSEDED_BY_RESTRICTED_DOC"})
                         continue
 
@@ -1935,6 +2040,23 @@ class DocumentService:
                             continue
                         materialized_extra.extend(sup_chunks)
                         if is_history_mode:
+                            _, prior_changes = classify_section_against_changes(
+                                v, st.get("historical_clause_changes") or [],
+                                structure_nodes_by_section=_nodes_by_section(vid),
+                            )
+                            before = min((x["effective_from"] for x in st["superseded_by"] if x.get("effective_from")), default=None)
+                            v["applies_before"] = min(
+                                (x["effective_from"] for x in prior_changes if x.get("effective_from")), default=before,
+                            )
+                            for change in prior_changes:
+                                prior, hidden, missing = _materialize_amendment_chain(
+                                    change["by_document_id"], base_doc_id=vid, rel_info=change,
+                                    role_label="HISTORICAL_SUPERSEDED",
+                                )
+                                if not hidden and not missing:
+                                    for chunk in prior:
+                                        chunk["applies_before"] = before
+                                    materialized_extra.extend(prior)
                             v["evidence_role"] = "HISTORICAL_SUPERSEDED"
                             v["is_mandatory_effect"] = True
                             filtered_verified.append(v)
@@ -1993,6 +2115,9 @@ class DocumentService:
                                 if cls_status == "REPLACED":
                                     if is_history_mode:
                                         v["evidence_role"] = "HISTORICAL_BASE"
+                                        v["applies_before"] = min(
+                                            (x["effective_from"] for x in hit_changes if x.get("effective_from")), default=None,
+                                        )
                                         v["is_mandatory_effect"] = True
                                         filtered_verified.append(v)
                                     else:
@@ -2010,21 +2135,6 @@ class DocumentService:
                                     ]
                                     filtered_verified.append(v)
                             continue
-                    # Even if this specific chunk is UNAFFECTED, check if the doc-level requested clause is withheld
-                    if st.get("clause_withheld_restricted") and (
-                        not requested_clause_keys
-                        or any(wk == "*" for wk in st.get("withheld_clause_keys") or [])
-                    ):
-                        # Only suppress if this section itself overlaps the withheld clause key
-                        sec_keys = section_clause_keys(v, structure_nodes_by_section=_nodes_by_section(vid))
-                        wkeys = st.get("withheld_clause_keys") or []
-                        if "*" in wkeys or any(
-                            wk == sk or wk.startswith(f"{sk}.") or sk.startswith(f"{wk}.")
-                            for wk in wkeys for sk in sec_keys
-                        ):
-                            dropped.append({"document_id": vid, "reason": "SUPERSEDED_BY_RESTRICTED_DOC"})
-                            continue
-
                     filtered_verified.append(v)
 
                 # Merge materialized amendment/superseding sections cleanly (avoid duplicates, upgrade existing vector hit!)
@@ -2038,8 +2148,12 @@ class DocumentService:
                     mk = (extra["document_id"], int(extra.get("document_version") or 1), str(extra.get("section_id") or extra.get("location") or ""))
                     existing = by_merge_key.get(mk)
                     if existing is not None:
-                        existing["evidence_role"] = extra["evidence_role"]
+                        # Use the original section, never a stale or truncated search snippet.
+                        for field in ("content", "content_hash", "heading", "location", "clause_path", "page_number", "evidence_role"):
+                            existing[field] = extra[field]
                         existing["is_mandatory_effect"] = True
+                        if extra.get("applies_before"):
+                            existing["applies_before"] = extra["applies_before"]
                         if extra.get("supersedes_doc_id"):
                             existing["supersedes_doc_id"] = extra["supersedes_doc_id"]
                         if extra.get("condition_note") and not existing.get("condition_note"):
@@ -2053,7 +2167,7 @@ class DocumentService:
                         continue
                     by_merge_key[mk] = extra
                     final_verified.append(extra)
-                verified = final_verified
+                verified = [] if chain_truncated else final_verified
 
         # Detect un-superseded conflicting active documents sharing (norm_code, issuing_body)
         active_by_topic: dict[str, list[dict[str, Any]]] = {}
@@ -2637,16 +2751,12 @@ class DocumentService:
         )
         allowed = set(compute_allowed_scopes(temp_user))
         as_of = parse_iso_date(payload.as_of_date) if payload.as_of_date else business_today()
-        rels = self.repo.get_relations_for_documents(payload.document_ids)
-        all_ids = sorted(
-            {
-                *payload.document_ids,
-                *(r["source_document_id"] for r in rels if r.get("source_document_id")),
-                *(r["target_document_id"] for r in rels if r.get("target_document_id")),
-            }
+        docs_by_id = {d["id"]: d for d in self.repo.get_documents_by_ids(payload.document_ids)}
+        rels, truncated = self._load_bounded_relation_graph(
+            payload.document_ids, docs_by_id, allowed_scopes=allowed,
+            max_hops=payload.max_depth, max_docs=payload.max_sources,
         )
-        docs_by_id = {d["id"]: d for d in self.repo.get_documents_by_ids(all_ids)}
-        return resolve_effective_state(
+        result = resolve_effective_state(
             root_doc_ids=payload.document_ids,
             docs_by_id=docs_by_id,
             relations=rels,
@@ -2656,6 +2766,8 @@ class DocumentService:
             max_depth=payload.max_depth,
             max_sources=payload.max_sources,
         )
+        result["chain_truncated"] |= truncated
+        return result
 
     def increment_citation(self, doc_id: str) -> None:
         self.repo.increment_citation(doc_id)

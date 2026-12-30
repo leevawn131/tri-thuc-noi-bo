@@ -489,7 +489,15 @@ def test_02_real_backup_and_restore_rehearsal(tmp_path: Path):
         resp.release_conn()
 
 
-def test_03_legacy_cli_dual_detector_apply_surgical_rollback_and_verify(tmp_path: Path):
+@pytest.fixture
+def idle_test_queue(monkeypatch):
+    # This stack has no worker declaring a queue. Only the management API is mocked.
+    monkeypatch.setattr(upgrade_mod, "_check_rabbitmq_queue", lambda _: {
+        "status": "ok", "messages_ready": 0, "messages_unacknowledged": 0,
+    })
+
+
+def test_03_legacy_cli_dual_detector_apply_surgical_rollback_and_verify(tmp_path: Path, idle_test_queue):
     _apply_all_migrations(TEST_PG_DSN)
     _reset_test_documents()
     qclient = QdrantClient(host=TEST_QDRANT_HOST, port=TEST_QDRANT_PORT, timeout=30.0)
@@ -657,7 +665,7 @@ def test_03_legacy_cli_dual_detector_apply_surgical_rollback_and_verify(tmp_path
     assert any(d100 in iss and ("active_point_ids" in iss or "point_digests" in iss) for iss in v_swap["issues"])
 
 
-def test_04_four_step_cutover_crashes_concurrency_and_resume_budget(tmp_path: Path):
+def test_04_four_step_cutover_crashes_concurrency_and_resume_budget(tmp_path: Path, idle_test_queue):
     _apply_all_migrations(TEST_PG_DSN)
     _reset_test_documents()
     qclient = QdrantClient(host=TEST_QDRANT_HOST, port=TEST_QDRANT_PORT, timeout=30.0)
@@ -707,7 +715,7 @@ def test_04_four_step_cutover_crashes_concurrency_and_resume_budget(tmp_path: Pa
         res_stage = upgrade_mod.apply_plan(_base_ns(
             apply=True, plan_file=str(plan_path), backup_manifest=str(backup_manifest),
             confirm_env=TEST_PG_DB, run_id="cut-stage-crash", doc_ids=d_cut,
-            include_reembed=True, max_docs=1, max_embed_chunks=5, max_model_calls=2, max_point_writes=10,
+            pilot=False, include_reembed=True, max_docs=1, max_embed_chunks=5, max_model_calls=2, max_point_writes=10,
             embedding_endpoint=emb_url, simulate_crash_after_stage=True,
         ))
         assert res_stage["failed"] == 1
@@ -726,7 +734,7 @@ def test_04_four_step_cutover_crashes_concurrency_and_resume_budget(tmp_path: Pa
         res_resume = upgrade_mod.apply_plan(_base_ns(
             apply=True, resume=True, plan_file=str(plan_path), backup_manifest=str(backup_manifest),
             confirm_env=TEST_PG_DB, run_id="cut-stage-crash", doc_ids=d_cut,
-            include_reembed=True, max_docs=1, max_embed_chunks=5, max_model_calls=1, max_point_writes=10,
+            pilot=False, include_reembed=True, max_docs=1, max_embed_chunks=5, max_model_calls=1, max_point_writes=10,
             embedding_endpoint=emb_url,
         ))
         assert res_resume["spent"]["model_calls"] >= 1
@@ -749,7 +757,7 @@ def test_04_four_step_cutover_crashes_concurrency_and_resume_budget(tmp_path: Pa
         res_budget = upgrade_mod.apply_plan(_base_ns(
             apply=True, plan_file=str(plan_bud_path), backup_manifest=str(backup_manifest),
             confirm_env=TEST_PG_DB, run_id="cut-budget-zero", doc_ids=d_bud,
-            include_reembed=True, max_docs=1, max_embed_chunks=5, max_model_calls=0, max_point_writes=10,
+            pilot=False, include_reembed=True, max_docs=1, max_embed_chunks=5, max_model_calls=0, max_point_writes=10,
             embedding_endpoint=emb_url,
         ))
         assert res_budget["failed"] == 1
@@ -757,10 +765,11 @@ def test_04_four_step_cutover_crashes_concurrency_and_resume_budget(tmp_path: Pa
         assert embed_calls["count"] == calls_before_bud
 
         # (c) Crash after Qdrant activate before DB commit -> compensating rollback restores v1!
+        # The corpus now includes d_bud, so use the plan covering both IDs.
         res_act = upgrade_mod.apply_plan(_base_ns(
-            apply=True, plan_file=str(plan_path), backup_manifest=str(backup_manifest),
+            apply=True, plan_file=str(plan_bud_path), backup_manifest=str(backup_manifest),
             confirm_env=TEST_PG_DB, run_id="cut-activate-crash", doc_ids=d_cut,
-            include_reembed=True, max_docs=1, max_embed_chunks=5, max_model_calls=2, max_point_writes=10,
+            pilot=False, include_reembed=True, max_docs=1, max_embed_chunks=5, max_model_calls=2, max_point_writes=10,
             embedding_endpoint=emb_url, simulate_crash_after_activate=True,
         ))
         assert res_act["failed"] == 1

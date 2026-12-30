@@ -58,10 +58,14 @@ def _scroll_all_doc_points(
 
     collected: list[Any] = []
     offset = None
+    offsets = set()
     doc_filter = qmodels.Filter(
         must=[qmodels.FieldCondition(key="document_id", match=qmodels.MatchValue(value=doc_id))]
     )
     while True:
+        if offset in offsets:
+            raise ValueError("Qdrant scroll lặp offset.")
+        offsets.add(offset)
         recs, offset = qclient.scroll(
             collection_name=collection_name,
             scroll_filter=doc_filter,
@@ -103,7 +107,7 @@ MUTATING_ACTIONS = frozenset(
 DEFAULT_REPORT_DIR = Path("data/upgrade-reports")
 PILOT_MAX_DOCS = 5
 SUBSEQUENT_BATCH_MAX_DOCS = 20
-CONFIG_VERSION = "knowdesk-upgrade-v2"
+CONFIG_VERSION = "knowdesk-upgrade-v3"
 
 
 def _utc_now_iso() -> str:
@@ -175,7 +179,16 @@ def _check_rabbitmq_queue(args: argparse.Namespace) -> dict[str, Any]:
             }
         return {"status": "unknown", "reason": f"HTTP {resp.status_code}"}
     except Exception as exc:
-        return {"status": "unknown", "reason": str(exc)[:120]}
+        return {"status": "unknown", "reason": type(exc).__name__}
+
+
+def _target_db(dsn: str) -> str:
+    # Parse exactly as the PostgreSQL client does (including query overrides).
+    from psycopg.conninfo import conninfo_to_dict
+    try:
+        return conninfo_to_dict(dsn).get("dbname", "")
+    except Exception:
+        raise SystemExit("Không xác định được DB đích từ DSN.") from None
 
 
 def _connect_pg_readonly(dsn: str):
@@ -439,7 +452,7 @@ def classify_document(
 
 
 def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
-    """Strictly read-only inventory across PostgreSQL, Qdrant, optional MinIO & RabbitMQ."""
+    """Read-only inventory. Partial results are diagnostic only, never authorization to apply."""
     unverified_components: list[str] = []
     pg_conn = _connect_pg_readonly(args.postgres_dsn)
     try:
@@ -519,7 +532,11 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
             info = qclient.get_collection(args.qdrant_collection)
             qdrant_vector_size = getattr(info.config.params.vectors, "size", None)
             offset = None
+            offsets = set()
             while True:
+                if offset in offsets:
+                    raise ValueError("Qdrant scroll lặp offset.")
+                offsets.add(offset)
                 recs, offset = qclient.scroll(
                     collection_name=args.qdrant_collection,
                     limit=250,
@@ -538,12 +555,16 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
             qdrant_status = "collection_missing"
             unverified_components.append("qdrant")
     except Exception as exc:
-        qdrant_status = f"error:{str(exc)[:120]}"
+        qdrant_status = f"error:{type(exc).__name__}"
         unverified_components.append("qdrant")
 
     # Read-only MinIO stat_object (never downloads file contents!)
-    minio_client = _connect_minio(args.minio_endpoint, args.minio_user, args.minio_password, args.minio_secure)
-    minio_status = "ok" if minio_client else "unknown_skipped"
+    try:
+        minio_client = _connect_minio(args.minio_endpoint, args.minio_user, args.minio_password, args.minio_secure)
+        minio_status = "ok" if minio_client else "unknown_skipped"
+    except Exception as exc:
+        minio_client = None
+        minio_status = f"error:{type(exc).__name__}"
     if not minio_client:
         unverified_components.append("minio")
 
@@ -581,17 +602,21 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
             try:
                 stat = minio_client.stat_object(d["minio_bucket"], d["minio_object_key"])
                 minio_exists = True
-                minio_verified_ok += 1
                 etag = str(getattr(stat, "etag", "") or "")
                 minio_etag = etag or None
                 etag_is_multipart = "-" in etag
+                if not minio_etag or getattr(stat, "size", d["file_size_bytes"]) != d["file_size_bytes"]:
+                    minio_status = "missing_etag_or_size_mismatch"
+                else:
+                    minio_verified_ok += 1
             except Exception as exc:
                 err_s = str(exc)
                 if "NoSuchKey" in err_s or "NoSuchBucket" in err_s:
                     minio_exists = False
+                    minio_status = "object_missing"
                 else:
                     minio_exists = None
-                    minio_status = f"partial_error:{err_s[:80]}"
+                    minio_status = f"partial_error:{type(exc).__name__}"
                     if "minio" not in unverified_components:
                         unverified_components.append("minio")
 
@@ -668,20 +693,12 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
                 active_serving_versions.add(vk_int)
             else:
                 staged_point_ids.append(pt_id)
-            point_digests[pt_id] = _canonical_sha256({
-                "index_version": vk_int,
-                "is_active_version": is_active,
-                "access_scope": pl.get("access_scope"),
-                "workflow_status": pl.get("workflow_status"),
-                "source_kind": pl.get("source_kind"),
-                "section_id": pl.get("section_id"),
-                "stable_section_id": pl.get("stable_section_id"),
-                "chunk_hash": pl.get("chunk_hash") or _short_hash(str(pl.get("content") or "")),
-            })[:24]
+            # Hash the actual payload, including text even when its stored hash is stale.
+            point_digests[pt_id] = _canonical_sha256(pl)
         section_hashes = [
             [
                 str(s.get("stable_section_id") or s.get("id")),
-                str(s.get("content_hash") or _short_hash(str(s.get("content") or ""))),
+                _canonical_sha256(s),
                 str(s.get("source_kind") or "EXTRACTED_TEXT"),
             ]
             for s in d_secs
@@ -732,13 +749,19 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
             }
         )
 
-    orphan_doc_ids = sorted(did for did in points_by_doc.keys() if did and did not in doc_id_set)
-    orphan_points = sum(len(points_by_doc[did]) for did in orphan_doc_ids)
+    orphan_doc_ids = sorted(did for did in points_by_doc if did.strip() and did not in doc_id_set)
+    anonymous_points = sum(len(pts) for did, pts in points_by_doc.items() if not did.strip())
+    orphan_points = total_qdrant_points - sum(it["qdrant_point_count"] for it in items)
+    if minio_verified_ok != len(docs):
+        unverified_components.append("minio")
     rbmq_info = _check_rabbitmq_queue(args)
-    if rbmq_info.get("status") != "ok":
+    if rbmq_info.get("status") != "ok" or any(
+        type(rbmq_info.get(k)) is not int or rbmq_info[k] < 0
+        for k in ("messages_ready", "messages_unacknowledged")
+    ):
         unverified_components.append("rabbitmq")
 
-    target_db = args.postgres_dsn.rsplit("/", 1)[-1].split("?")[0]
+    target_db = _target_db(args.postgres_dsn)
     protected_ids = sorted(doc_id_set)
     expected_count = getattr(args, "expected_doc_count", None)
     count_mismatch = expected_count is not None and len(docs) != expected_count
@@ -751,39 +774,34 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     apply_block_reasons: list[str] = []
+    if not target_db or not args.qdrant_collection:
+        apply_block_reasons.append("Thiếu DB hoặc collection đích.")
+    if not protected_ids or len(protected_ids) != len(docs):
+        apply_block_reasons.append("Danh sách ID trống hoặc có ID trùng.")
     if count_mismatch:
         apply_block_reasons.append(f"Số tài liệu quan sát ({len(docs)}) khác mốc kỳ vọng ({expected_count}).")
     if qdrant_status != "ok":
         apply_block_reasons.append(f"Qdrant chưa xác minh được ({qdrant_status}).")
+    if minio_status != "ok" or minio_verified_ok != len(docs):
+        apply_block_reasons.append(f"MinIO chưa xác minh đủ file ({minio_status}, {minio_verified_ok}/{len(docs)}).")
+    if orphan_points:
+        apply_block_reasons.append(f"Qdrant có {orphan_points} point mồ côi, {anonymous_points} thiếu document_id.")
+    apply_block_reasons.extend(_queue_issues(rbmq_info))
+    if any(d["status"] not in {"INDEXED", "FAILED"} or d.get("pending_index_version") is not None for d in docs):
+        apply_block_reasons.append("PostgreSQL có job chờ, đang xử lý hoặc không rõ trạng thái.")
     if circuit_breaker:
         apply_block_reasons.append("Cầu chì an toàn: 100% tài liệu đều bị xếp nhóm sửa — cần kiểm tra bộ phân loại trước khi chạy.")
 
     run_id = f"plan-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
-    manifest_checksum = _canonical_sha256(
-        {
-            "env": target_db,
-            "collection": args.qdrant_collection,
-            "protected_ids": protected_ids,
-            "items_hashes": [(it["document_id"], it["version_number"], it["content_hash"]) for it in items],
-        }
-    )
-    plan_checksum = _canonical_sha256(
-        {
-            "manifest_checksum": manifest_checksum,
-            "git_commit": _git_head_sha(),
-            "config_version": CONFIG_VERSION,
-            "actions": [(it["document_id"], it["primary_action"], it["sub_actions"]) for it in items],
-        }
-    )
-
-    return {
+    head = _git_head_sha()
+    if not head or head == "unknown":
+        apply_block_reasons.append("Không xác định được Git HEAD.")
+    report = {
         "generated_at": _utc_now_iso(),
         "run_id": run_id,
-        "git_commit": _git_head_sha(),
+        "git_commit": head,
         "config_version": CONFIG_VERSION,
         "mode": "dry-run-readonly",
-        "manifest_checksum": manifest_checksum,
-        "plan_checksum": plan_checksum,
         "apply_allowed": len(apply_block_reasons) == 0,
         "apply_block_reasons": apply_block_reasons,
         "mass_classification_circuit_breaker": circuit_breaker,
@@ -791,6 +809,7 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
         "target": {
             "postgres_db": target_db,
             "qdrant_collection": args.qdrant_collection,
+            "rabbitmq_queue": getattr(args, "rabbitmq_queue", None),
             "minio_buckets": sorted({it["minio_bucket"] for it in items if it.get("minio_bucket")}),
             "qdrant_vector_size": qdrant_vector_size,
             "schema_has_004": schema_has_004,
@@ -810,6 +829,7 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
             "qdrant_points": total_qdrant_points,
             "orphan_qdrant_doc_ids": len(orphan_doc_ids),
             "orphan_qdrant_points": orphan_points,
+            "missing_document_id_points": anonymous_points,
             "estimated_files_to_download": total_downloads,
             "estimated_download_bytes": total_download_bytes,
             "estimated_pages_to_ocr": total_pages_ocr,
@@ -823,6 +843,9 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
         "orphan_qdrant_doc_ids_sample": orphan_doc_ids[:50],
         "items": items,
     }
+    report["manifest_checksum"] = _manifest_checksum(report)
+    report["plan_checksum"] = _plan_checksum(report)
+    return report
 
 
 def _write_report(report: dict[str, Any], out_dir: Path, prefix: str) -> tuple[Path, Path, Path]:
@@ -967,53 +990,53 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
     plan_path = Path(args.plan_file)
     if not plan_path.is_file():
         raise SystemExit(f"Từ chối ghi: không tìm thấy plan file '{plan_path}'.")
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise SystemExit("Từ chối ghi: không đọc được JSON của kế hoạch.") from None
+    if not isinstance(plan, dict):
+        raise SystemExit("Từ chối ghi: định dạng kế hoạch không hợp lệ.")
 
-    # Verify plan checksum integrity
-    if plan.get("plan_checksum"):
-        expected_cs = _canonical_sha256(
-            {
-                "manifest_checksum": plan["manifest_checksum"],
-                "git_commit": plan["git_commit"],
-                "config_version": plan["config_version"],
-                "actions": [(it["document_id"], it["primary_action"], it["sub_actions"]) for it in plan["items"]],
-            }
-        )
-        if expected_cs != plan["plan_checksum"]:
-            raise SystemExit("Từ chối ghi: plan_checksum không khớp (tệp kế hoạch đã bị sửa đổi).")
-
-    if plan.get("apply_allowed") is False:
-        raise SystemExit(
-            f"Từ chối ghi: kế hoạch đang bị khóa ({'; '.join(plan.get('apply_block_reasons') or ['unknown'])})."
-        )
-
-    target_db = args.postgres_dsn.rsplit("/", 1)[-1].split("?")[0]
-    if args.confirm_env != target_db:
-        raise SystemExit(f"Từ chối ghi: --confirm-env='{args.confirm_env}' != DB đích '{target_db}'.")
-    plan_target = plan.get("target") or {}
-    if plan_target.get("postgres_db") and plan_target["postgres_db"] != target_db:
-        raise SystemExit(
-            f"Từ chối ghi: kế hoạch lập cho môi trường '{plan_target['postgres_db']}', không khớp '{target_db}'."
-        )
-    if plan_target.get("qdrant_collection") and plan_target["qdrant_collection"] != args.qdrant_collection:
-        raise SystemExit(
-            f"Từ chối ghi: kế hoạch lập cho collection '{plan_target['qdrant_collection']}', không khớp '{args.qdrant_collection}'."
-        )
     current_head = _git_head_sha()
-    if plan.get("git_commit") and current_head != "unknown" and plan["git_commit"] != current_head:
-        raise SystemExit(
-            f"Từ chối ghi: kế hoạch lập từ commit cũ '{plan['git_commit']}', HEAD hiện tại là '{current_head}'. Hãy lập kế hoạch mới trên đúng HEAD."
-        )
+    if not current_head or current_head == "unknown" or not plan.get("git_commit"):
+        raise SystemExit("Từ chối ghi: không xác định được HEAD hoặc git_commit.")
+    if plan["git_commit"] != current_head:
+        raise SystemExit("Từ chối ghi: commit của plan khác HEAD, phải lập lại kế hoạch.")
 
+    target_db = _target_db(args.postgres_dsn)
+    plan_target = plan.get("target") or {}
+    if not target_db or args.confirm_env != target_db or plan_target.get("postgres_db") != target_db:
+        raise SystemExit("Từ chối ghi: DB đích, --confirm-env và kế hoạch không khớp.")
+    if not args.qdrant_collection or plan_target.get("qdrant_collection") != args.qdrant_collection:
+        raise SystemExit("Từ chối ghi: collection Qdrant không khớp kế hoạch.")
     _verify_backup_manifest(args.backup_manifest)
     allowed_ids = _load_allowlist(args)
+    for key in ("manifest_checksum", "plan_checksum"):
+        if not plan.get(key):
+            raise SystemExit(f"Từ chối ghi: thiếu {key}.")
+    if plan["plan_checksum"] != _plan_checksum(plan):
+        raise SystemExit("Từ chối ghi: plan_checksum không khớp.")
+    if plan.get("config_version") != CONFIG_VERSION:
+        raise SystemExit("Từ chối ghi: config_version khác, hãy lập kế hoạch mới.")
+    if plan["manifest_checksum"] != _manifest_checksum(plan):
+        raise SystemExit("Từ chối ghi: manifest_checksum không khớp.")
+    if plan.get("apply_allowed") is not True or plan.get("apply_block_reasons") or plan.get("unverified_components") != []:
+        reasons = plan.get("apply_block_reasons") or ["thiếu xác nhận apply_allowed"]
+        raise SystemExit(f"Từ chối ghi: {'; '.join(reasons)}")
 
-    # Check IDs are all inside plan
-    plan_by_id = {it["document_id"]: it for it in plan["items"]}
+    # Check IDs are all inside plan before accessing any live service.
+    plan_issues = []
+    plan_by_id = _index_report(plan, "plan", plan_issues)
+    if plan_issues:
+        raise SystemExit(f"Từ chối ghi: {'; '.join(plan_issues[:12])}")
     out_of_scope = sorted(allowed_ids - set(plan_by_id.keys()))
     if out_of_scope:
         raise SystemExit(f"Từ chối ghi: có ID ngoài kế hoạch: {out_of_scope[:10]}.")
 
+    if (args.resume or args.retry_failed_only) and not args.run_id:
+        raise SystemExit("Từ chối ghi: tiếp tục cần --run-id của lần chạy trước.")
+    if args.retry_failed_only and not args.resume:
+        raise SystemExit("Từ chối ghi: --retry-failed-only cần --resume.")
     run_id = args.run_id or f"upg-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     max_batch = PILOT_MAX_DOCS if args.pilot else SUBSEQUENT_BATCH_MAX_DOCS
     doc_budget = min(max_batch, max(1, int(args.max_docs or max_batch)))
@@ -1026,6 +1049,40 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
     }
     spent = {"docs": 0, "ocr_pages": 0, "embed_chunks": 0, "model_calls": 0, "point_writes": 0}
 
+    if args.max_docs <= 0 or len(allowed_ids) > doc_budget:
+        raise SystemExit(f"Từ chối ghi: danh sách vượt giới hạn {doc_budget} ID.")
+    if args.pilot:
+        if not plan_target.get("schema_has_005"):
+            raise SystemExit("Từ chối ghi: chưa xác minh được schema 005 cho pilot.")
+        if any(budget[k] for k in budget if k != "docs"):
+            raise SystemExit("Từ chối ghi: pilot yêu cầu ngân sách OCR, embedding, model và point bằng 0.")
+        for did in allowed_ids:
+            item = plan_by_id[did]
+            actions = {item["primary_action"], *item["sub_actions"]}
+            if item["auto_apply_allowed"] and actions - PILOT_ACTIONS:
+                raise SystemExit("Từ chối ghi: pilot chỉ cho phép STRUCTURE_ONLY và RELATIONS_ONLY.")
+
+    # Re-read all stores before opening the write connection, including on resume.
+    live = collect_inventory(args)
+    reasons = list(live.get("apply_block_reasons") or [])
+    if live.get("git_commit") != current_head:
+        reasons.append("HEAD thay đổi sau khi đọc kế hoạch")
+    if live.get("apply_allowed") is not True and not reasons:
+        reasons.append("kiểm kê lại không cho phép ghi")
+    # Explicit re-embedding/payload work may have left staged points. Structural
+    # batches, including resumes, must match the complete point inventory.
+    exceptions = {}
+    if not args.pilot:
+        for did in allowed_ids:
+            action = plan_by_id[did]["primary_action"]
+            if action == "REEMBED_FROM_SECTIONS" and args.include_reembed and args.resume:
+                exceptions[did] = {"qdrant_point_count", "qdrant_points_by_version", "staged_point_ids", "point_digests"}
+            elif action == "PAYLOAD_ONLY" and args.resume:
+                exceptions[did] = {"point_digests"}
+    reasons.extend(_reconcile(plan, live, exceptions, baseline_items=plan_by_id))
+    if reasons:
+        raise SystemExit(f"Từ chối ghi sau kiểm kê lại: {'; '.join(reasons[:12])}")
+
     pg_conn = _connect_pg_rw(args.postgres_dsn)
     qclient = _connect_qdrant(args.qdrant_host, args.qdrant_port)
     processed = 0
@@ -1036,16 +1093,27 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         cp_rows = pg_conn.execute(
-            "SELECT document_id, status, attempts, input_hash, COALESCE(evidence, '{}'::jsonb) AS evidence FROM documents.upgrade_checkpoints WHERE run_id = %s",
+            "SELECT document_id, status, attempts, input_hash, plan_checksum, COALESCE(evidence, '{}'::jsonb) AS evidence FROM documents.upgrade_checkpoints WHERE run_id = %s",
             (run_id,),
         ).fetchall()
         existing_cp = {r["document_id"]: dict(r) for r in cp_rows}
         # Accumulate prior spent budgets on --resume so restarts NEVER reset limits!
+        if cp_rows and not args.resume:
+            raise SystemExit("Từ chối ghi: run-id đã tồn tại, cần --resume.")
         if args.resume:
+            if not cp_rows or len(allowed_ids | existing_cp.keys()) > doc_budget:
+                raise SystemExit("Từ chối resume: thiếu checkpoint hoặc vượt giới hạn ID.")
             for r in cp_rows:
+                if r["plan_checksum"] != plan["plan_checksum"] or r["status"] not in {"SUCCEEDED", "SKIPPED", "FAILED"}:
+                    raise SystemExit("Từ chối resume: checkpoint khác plan hoặc trạng thái chưa xác định.")
                 prev_spent = (r.get("evidence") or {}).get("spent") or {}
                 for k in spent:
-                    spent[k] += int(prev_spent.get(k) or 0)
+                    value = prev_spent.get(k)
+                    if type(value) is not int or value < 0:
+                        raise SystemExit("Từ chối resume: không rõ ngân sách đã dùng.")
+                    spent[k] += value
+                    if spent[k] > budget[k]:
+                        raise SystemExit(f"Từ chối resume: đã vượt ngân sách {k}.")
 
         all_headers = pg_conn.execute(
             """
@@ -1100,8 +1168,7 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
                 (did,),
             ).fetchone()
             if not doc:
-                skipped += 1
-                continue
+                raise SystemExit(f"Từ chối ghi: không còn doc={did}.")
 
             # Pre-write drift guard
             if (
@@ -1111,22 +1178,7 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
                 or doc["workflow_status"] != it["workflow_status"]
                 or doc["status"] != it["status"]
             ):
-                pg_conn.execute(
-                    """
-                    INSERT INTO documents.upgrade_checkpoints (
-                        run_id, document_id, action, status, attempts,
-                        plan_checksum, manifest_checksum, error_message, updated_at
-                    )
-                    VALUES (%s, %s, %s, 'SKIPPED', 1, %s, %s, 'State drifted since plan generation', NOW())
-                    ON CONFLICT (run_id, document_id) DO UPDATE SET
-                        status='SKIPPED', error_message=EXCLUDED.error_message, updated_at=NOW()
-                    """,
-                    (run_id, did, action, plan.get("plan_checksum"), plan.get("manifest_checksum")),
-                )
-                pg_conn.commit()
-                skipped += 1
-                details.append({"document_id": did, "action": action, "status": "SKIPPED", "reason": "DRIFTED"})
-                continue
+                raise SystemExit(f"Từ chối ghi: trạng thái doc={did} đã thay đổi.")
 
             # Enforce explicit budgets for expensive operations BEFORE touching external services
             est = it.get("estimates") or {}
@@ -1177,6 +1229,9 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
                 "created_structure_node_ids": [],
             }
             doc_spent = {"docs": 1, "ocr_pages": 0, "embed_chunks": 0, "model_calls": 0, "point_writes": 0}
+            if cp:
+                for key, value in cp["evidence"]["spent"].items():
+                    doc_spent[key] += value
             pg_conn.execute(
                 """
                 INSERT INTO documents.upgrade_checkpoints (
@@ -1577,89 +1632,199 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+# A derived-data pilot may add nodes/relations, never change these source fields.
+PROTECTED_FIELDS = (
+    "content_hash", "section_hashes", "access_scope", "status", "workflow_status", "review_status",
+    "minio_exists", "minio_bucket", "minio_object_key", "minio_etag", "file_size_bytes",
+    "manual_locked_fields", "sections_manually_edited", "version_number", "active_index_version",
+    "pending_index_version", "qdrant_point_count", "qdrant_points_by_version", "active_point_ids",
+    "staged_point_ids", "active_serving_versions", "point_digests",
+)
+PILOT_ACTIONS = {"STRUCTURE_ONLY", "RELATIONS_ONLY"}
+
+
+def _queue_issues(info: dict[str, Any]) -> list[str]:
+    if info.get("status") != "ok":
+        return ["RabbitMQ chưa xác minh được hàng đợi."]
+    issues = []
+    for key in ("messages_ready", "messages_unacknowledged"):
+        n = info.get(key)
+        if type(n) is not int or n < 0:
+            issues.append(f"RabbitMQ không rõ {key}.")
+        elif n:
+            issues.append(f"RabbitMQ {key}={n}, kho chưa đứng yên.")
+    return issues
+
+
+def _manifest_checksum(report: dict[str, Any]) -> str:
+    return _canonical_sha256({key: report.get(key) for key in ("target", "protected_ids", "totals", "items")})
+
+
+def _plan_checksum(report: dict[str, Any]) -> str:
+    return _canonical_sha256({key: value for key, value in report.items() if key != "plan_checksum"})
+
+
+def _index_report(report: dict[str, Any], label: str, issues: list[str]) -> dict[str, dict]:
+    def error(message: str) -> None:
+        issues.append(f"{label}: {message}")
+
+    ids = report.get("protected_ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i.strip() for i in ids):
+        error("protected_ids thiếu hoặc không hợp lệ.")
+        ids = []
+    if len(set(ids)) != len(ids):
+        error("protected_ids có ID trùng.")
+    items = report.get("items")
+    if not isinstance(items, list) or not items:
+        error("thiếu items.")
+        items = []
+    if report.get("unverified_components") != []:
+        error(f"thành phần chưa xác minh: {report.get('unverified_components')}.")
+    target = report.get("target") or {}
+    if not target or not target.get("postgres_db") or not target.get("qdrant_collection"):
+        error("thiếu DB hoặc collection đích.")
+    else:
+        if target.get("minio_verified_ok_count") != len(ids):
+            error("MinIO chưa xác nhận đủ số file.")
+        for component in ("minio", "qdrant"):
+            if target.get(f"{component}_status") != "ok":
+                error(f"{component} chưa xác minh.")
+        for issue in _queue_issues(target.get("rabbitmq_status") or {}):
+            error(issue)
+    if report.get("config_version") == CONFIG_VERSION and not report.get("manifest_checksum"):
+        error("thiếu manifest_checksum.")
+    elif report.get("manifest_checksum") and report["manifest_checksum"] != _manifest_checksum(report):
+        error("manifest_checksum không khớp.")
+    totals = report.get("totals") or {}
+    if totals.get("documents") != len(ids) or totals.get("expected_documents") not in (None, len(ids)):
+        error("tổng documents không khớp tập ID.")
+    for key in ("orphan_qdrant_points", "orphan_qdrant_doc_ids", "missing_document_id_points"):
+        if totals.get(key) != 0:
+            error(f"{key}={totals.get(key)} (yêu cầu 0).")
+
+    by_id = {}
+    all_points = set()
+    total_points = 0
+    for item in items:
+        did = item.get("document_id") if isinstance(item, dict) else None
+        if not isinstance(did, str) or not did.strip():
+            error("item thiếu document_id.")
+            continue
+        if did in by_id:
+            error(f"doc={did}: item trùng ID.")
+        by_id[did] = item
+        missing = [k for k in PROTECTED_FIELDS if k not in item]
+        if missing:
+            error(f"doc={did}: thiếu trường {missing}.")
+            continue
+        if (item["minio_exists"] is not True or not item["minio_bucket"]
+                or not item["minio_object_key"] or not item["minio_etag"]
+                or type(item["file_size_bytes"]) is not int):
+            error(f"doc={did}: thiếu thông tin file MinIO.")
+        hashes = item["section_hashes"]
+        if (not item["access_scope"] or not item["content_hash"] or not isinstance(hashes, list)
+                or item.get("section_count", len(hashes)) != len(hashes)
+                or any(not isinstance(h, list) or len(h) != 3 or not all(h) for h in hashes)):
+            error(f"doc={did}: thiếu quyền hoặc hash.")
+        if any(type(item[k]) is not int or item[k] < 1 for k in ("version_number", "active_index_version")):
+            error(f"doc={did}: phiên bản không hợp lệ.")
+        if item["status"] not in {"INDEXED", "FAILED"} or item["pending_index_version"] is not None:
+            error(f"doc={did}: job đang chờ hoặc đang xử lý.")
+        count = item["qdrant_point_count"]
+        active, staged = item["active_point_ids"], item["staged_point_ids"]
+        digests = item["point_digests"]
+        versions = item["qdrant_points_by_version"]
+        if (type(count) is not int or count < 0 or not isinstance(digests, dict)
+                or not isinstance(active, list) or not isinstance(staged, list)
+                or not isinstance(versions, dict) or any(type(v) is not int or v < 0 for v in versions.values())
+                or not all(isinstance(pid, str) and pid for pid in active + staged)):
+            error(f"doc={did}: dữ liệu point không hợp lệ.")
+            continue
+        total_points += count
+        points = set(active + staged)
+        if (count != len(active) + len(staged) or count != len(points) or count != sum(versions.values())
+                or points != set(digests) or points & all_points or not all(digests.values())):
+            error(f"doc={did}: số lượng, danh sách hoặc digest point không khớp.")
+        all_points.update(points)
+        if ((count and not active) or item["active_serving_versions"] != ([item["active_index_version"]] if active else [])
+                or len(active) > versions.get(str(item["active_index_version"]), 0)):
+            error(f"doc={did}: active_serving_versions lệch active_index_version.")
+    for desc, diff in (("thiếu", set(ids) - by_id.keys()), ("thừa", by_id.keys() - set(ids))):
+        if diff:
+            error(f"items {desc} {len(diff)} ID: {sorted(diff)[:10]}")
+    if "sections" in totals and totals["sections"] != sum(len(it.get("section_hashes") or []) for it in by_id.values()):
+        error("tổng số đoạn không khớp section_hashes.")
+    if "sum_versions" in totals and totals["sum_versions"] != sum(
+        it.get("version_number", 0) for it in by_id.values() if type(it.get("version_number")) is int
+    ):
+        error("tổng phiên bản không khớp version_number.")
+    if totals.get("qdrant_points") != total_points:
+        error(f"qdrant_points={totals.get('qdrant_points')} lệch tổng từng ID ({total_points}).")
+    return by_id
+
+
+def _reconcile(
+    baseline: dict, current: dict, allowed: dict[str, set[str]], *, baseline_items: dict | None = None,
+) -> list[str]:
+    issues = []
+    # Preserve ID diagnostics even when the baseline item table is incomplete.
+    expected = {i for i in baseline.get("protected_ids") or [] if isinstance(i, str)}
+    observed = set(current.get("protected_ids") or [])
+    for desc, diff in (("Thiếu", expected - observed), ("Phát sinh", observed - expected)):
+        if diff:
+            issues.append(f"{desc} {len(diff)} ID so với baseline: {sorted(diff)[:10]}")
+    base = baseline_items if baseline_items is not None else _index_report(baseline, "baseline", issues)
+    live = _index_report(current, "inventory", issues)
+    for key in ("postgres_db", "qdrant_collection", "rabbitmq_queue", "qdrant_vector_size", "schema_has_005"):
+        if (baseline.get("target") or {}).get(key) != (current.get("target") or {}).get(key):
+            issues.append(f"Đích {key} khác baseline.")
+    for did in sorted(base.keys() & live.keys()):
+        if base[did].get("primary_action") in PILOT_ACTIONS and allowed.get(did):
+            issues.append(f"doc={did}: không cho phép ngoại lệ khi chỉ bổ sung cấu trúc hoặc quan hệ.")
+        changed = [
+            k for k in (*PROTECTED_FIELDS, "file_ext", "embedding_fingerprint")
+            if k not in allowed.get(did, ()) and base[did].get(k) != live[did].get(k)
+        ]
+        if changed:
+            issues.append(f"doc={did}: thay đổi ngoài kế hoạch {changed}.")
+    return issues
+
+
 def verify_against_baseline(args: argparse.Namespace) -> dict[str, Any]:
-    """Deep read-only reconciliation catching ID swaps, out-of-plan mutations, lost/swapped points & unverified stores."""
-    report = collect_inventory(args)
-    issues: list[str] = []
-    unverified = list(report.get("unverified_components") or [])
-    if "qdrant" in unverified or "minio" in unverified:
-        issues.append(f"Thành phần chưa xác minh được — cấm báo đạt: {unverified}")
-
-    multi_active_serving: list[str] = []
-    for it in report.get("items") or []:
-        asv = it.get("active_serving_versions")
-        if asv is not None and len(asv) > 1:
-            multi_active_serving.append(it["document_id"])
-            issues.append(f"doc={it['document_id']}: có nhiều hơn 1 phiên bản index đang phục vụ active ({asv}).")
-        if asv is not None and it.get("qdrant_point_count", 0) > 0 and it.get("active_index_version") is not None:
-            if asv != [int(it["active_index_version"])]:
-                issues.append(
-                    f"doc={it['document_id']}: active_serving_versions {asv} lệch active_index_version DB [{it['active_index_version']}]."
-                )
-
-    allowed_changes_by_id: dict[str, set[str]] = {}
-    if getattr(args, "allowed_changes_file", None):
-        allowed_changes_by_id = {
-            k: set(v)
-            for k, v in json.loads(Path(args.allowed_changes_file).read_text(encoding="utf-8")).items()
-        }
-
-    if getattr(args, "baseline_manifest", None):
+    """Verify is a reconciliation, not a stand-alone inventory."""
+    report = {}
+    issues = []
+    stage = "đọc --baseline-manifest"
+    try:
+        if not getattr(args, "baseline_manifest", None):
+            stage = "đối soát vì thiếu --baseline-manifest"
+            raise ValueError("--baseline-manifest")
         baseline = json.loads(Path(args.baseline_manifest).read_text(encoding="utf-8"))
-        expected_ids = set(baseline.get("protected_ids") or [])
-        actual_ids = set(report["protected_ids"])
-        missing_ids = sorted(expected_ids - actual_ids)
-        extra_ids = sorted(actual_ids - expected_ids)
-        if missing_ids:
-            issues.append(f"Thiếu {len(missing_ids)} ID so với đường cơ sở: {missing_ids[:10]}")
-        if extra_ids:
-            issues.append(f"Phát sinh {len(extra_ids)} ID ngoài đường cơ sở: {extra_ids[:10]}")
-
-        base_items = {it["document_id"]: it for it in (baseline.get("items") or [])}
-        cur_items = {it["document_id"]: it for it in (report.get("items") or [])}
-        compare_fields = (
-            "content_hash",
-            "section_hashes",
-            "access_scope",
-            "status",
-            "workflow_status",
-            "review_status",
-            "minio_bucket",
-            "minio_object_key",
-            "minio_etag",
-            "file_size_bytes",
-            "manual_locked_fields",
-            "sections_manually_edited",
-            "version_number",
-            "active_index_version",
-            "pending_index_version",
-            "qdrant_point_count",
-            "active_point_ids",
-            "active_serving_versions",
-            "point_digests",
-        )
-        for did, b_it in base_items.items():
-            c_it = cur_items.get(did)
-            if not c_it:
-                continue
-            allowed = allowed_changes_by_id.get(did, set())
-            for f in compare_fields:
-                if f in allowed or f not in b_it:
-                    continue
-                if b_it.get(f) != c_it.get(f):
-                    issues.append(
-                        f"doc={did}: trường '{f}' thay đổi ngoài kế hoạch."
-                    )
-
+        allowed = {}
+        if getattr(args, "allowed_changes_file", None):
+            stage = "đọc --allowed-changes-file"
+            changes = json.loads(Path(args.allowed_changes_file).read_text(encoding="utf-8"))
+            for did, fields in changes.items():
+                if not isinstance(fields, list) or set(fields) - set(PROTECTED_FIELDS) - {"file_ext", "embedding_fingerprint"}:
+                    raise ValueError("allowed-changes-file không hợp lệ")
+                allowed[did] = set(fields)
+        stage = "kiểm kê lại kho"
+        report = collect_inventory(args)
+        stage = "đối soát baseline và inventory"
+        issues.extend(_reconcile(baseline, report, allowed))
+    except Exception as exc:
+        # Do not include the connection string or raw client errors in CLI output.
+        issues.append(f"Không thể {stage} ({type(exc).__name__}).")
+    totals = report.get("totals") or {}
     return {
-        "ok": len(issues) == 0,
+        "ok": not issues,
         "issues": issues,
-        "documents": report["totals"]["documents"],
-        "distinct_protected_ids": len(report["protected_ids"]),
-        "qdrant_points": report["totals"]["qdrant_points"],
-        "multi_active_serving_docs": len(multi_active_serving),
-        "action_counts": report["action_counts"],
-        "unverified_components": unverified,
+        "documents": totals.get("documents"),
+        "distinct_protected_ids": len(set(report.get("protected_ids") or [])),
+        "qdrant_points": totals.get("qdrant_points"),
+        "multi_active_serving_docs": sum(len(it.get("active_serving_versions") or []) > 1 for it in report.get("items") or []),
+        "action_counts": report.get("action_counts", {}),
+        "unverified_components": report.get("unverified_components", []),
     }
 
 
@@ -1667,10 +1832,16 @@ def rollback_run(args: argparse.Namespace) -> dict[str, Any]:
     """Rollback a checkpointed run cleanly without restoring revoked documents or widened permissions."""
     if not (args.apply and args.run_id and args.confirm_env):
         raise SystemExit("Cần đủ --apply, --run-id <id> và --confirm-env <expected_db_name> để rollback.")
-    target_db = args.postgres_dsn.rsplit("/", 1)[-1].split("?")[0]
-    if args.confirm_env != target_db:
-        raise SystemExit(f"Từ chối rollback: --confirm-env='{args.confirm_env}' != '{target_db}'.")
+    target_db = _target_db(args.postgres_dsn)
+    if not target_db or args.confirm_env != target_db:
+        raise SystemExit("Từ chối rollback: --confirm-env khác DB đích.")
 
+    live = collect_inventory(args)
+    reasons = list(live.get("apply_block_reasons") or [])
+    _index_report(live, "inventory", reasons)
+    if live.get("apply_allowed") is not True or reasons:
+        reasons = reasons or ["không xác minh được kho"]
+        raise SystemExit(f"Từ chối rollback: {'; '.join(reasons)}")
     filter_ids = {x.strip() for x in (args.doc_ids or "").split(",") if x.strip()}
     pg_conn = _connect_pg_rw(args.postgres_dsn)
     qclient = _connect_qdrant(args.qdrant_host, args.qdrant_port)
@@ -1802,7 +1973,7 @@ def _add_conn_args(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="KnowDesk AI — Công cụ kiểm kê & nâng cấp kho tài liệu an toàn (v2)")
+    parser = argparse.ArgumentParser(description="KnowDesk AI — Công cụ kiểm kê & nâng cấp kho tài liệu an toàn (v3)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_inv = sub.add_parser("inventory", help="Kiểm kê chỉ đọc (--dry-run mặc định)")
@@ -1822,7 +1993,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--run-id", default=None)
     p_apply.add_argument("--doc-ids", default="")
     p_apply.add_argument("--allow-ids-file", default=None)
-    p_apply.add_argument("--pilot", action="store_true", help="Giới hạn lô pilot tối đa 5 tài liệu")
+    p_apply.add_argument("--pilot", action="store_true", help="Tối đa 5 ID, chỉ cấu trúc/quan hệ và ngân sách ngoài DB bằng 0")
     p_apply.add_argument("--max-docs", type=int, default=5)
     p_apply.add_argument("--max-ocr-pages", type=int, default=0)
     p_apply.add_argument("--max-embed-chunks", type=int, default=0)
@@ -1840,7 +2011,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ver = sub.add_parser("verify", help="Đối soát chỉ đọc theo tập protected_ids")
     _add_conn_args(p_ver)
-    p_ver.add_argument("--baseline-manifest", default=None)
+    p_ver.add_argument("--baseline-manifest", default=None, help="Bắt buộc để đối soát, thiếu trả mã 2")
     p_ver.add_argument("--allowed-changes-file", default=None)
 
     p_rb = sub.add_parser("rollback", help="Hoàn nguyên đợt nâng cấp (không khôi phục quyền/văn bản đã thu hồi)")
@@ -1875,7 +2046,7 @@ def main(argv: list[str] | None = None) -> int:
             "csv_report": str(c_path),
             "md_report": str(m_path),
         }, ensure_ascii=False, indent=2))
-        return 0
+        return 2 if args.command == "plan" and not report["apply_allowed"] else 0
 
     if args.command == "verify":
         res = verify_against_baseline(args)

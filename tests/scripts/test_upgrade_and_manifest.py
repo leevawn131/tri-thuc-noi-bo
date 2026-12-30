@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 import pytest
 
 
@@ -193,7 +194,8 @@ def test_qdrant_error_unknown_and_missing_fingerprint_not_blind_reembed():
     assert est_fp["chunks_to_embed"] == 0
 
 
-def test_apply_plan_refuses_missing_backup_empty_allowlist_and_tampered_checksum(tmp_path: Path):
+def test_apply_plan_refuses_missing_backup_empty_allowlist_and_tampered_checksum(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(upgrade_mod, "_git_head_sha", lambda: "a" * 40)
     import hashlib
 
     def _sha(p: Path) -> str:
@@ -256,12 +258,18 @@ def test_apply_plan_refuses_missing_backup_empty_allowlist_and_tampered_checksum
     # 2. Tampered plan checksum
     plan_file = tmp_path / "plan.json"
     head_sha = upgrade_mod._git_head_sha()
-    plan_file.write_text(json.dumps({
-        "manifest_checksum": "m1", "git_commit": head_sha, "config_version": "v2",
-        "plan_checksum": "BAD_CHECKSUM", "apply_allowed": True,
-        "target": {"postgres_db": "knowdesk_ai_test", "qdrant_collection": "col_test"},
-        "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
-    }), encoding="utf-8")
+
+    def write_plan(*, commit=head_sha, collection="col_test", tamper=False):
+        plan = {
+            "git_commit": commit, "config_version": upgrade_mod.CONFIG_VERSION, "apply_allowed": True,
+            "target": {"postgres_db": "knowdesk_ai_test", "qdrant_collection": collection},
+            "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
+        }
+        plan["manifest_checksum"] = upgrade_mod._manifest_checksum(plan)
+        plan["plan_checksum"] = "BAD_CHECKSUM" if tamper else upgrade_mod._plan_checksum(plan)
+        plan_file.write_text(json.dumps(plan), encoding="utf-8")
+
+    write_plan(tamper=True)
     ns_bad = SimpleNamespace(
         apply=True, plan_file=str(plan_file), backup_manifest=str(valid_manifest),
         confirm_env="knowdesk_ai_test", doc_ids="d1", allow_ids_file=None,
@@ -272,40 +280,17 @@ def test_apply_plan_refuses_missing_backup_empty_allowlist_and_tampered_checksum
         upgrade_mod.apply_plan(ns_bad)
 
     # 3. Stale git_commit plan MUST be refused!
-    stale_cs = upgrade_mod._canonical_sha256({
-        "manifest_checksum": "m1", "git_commit": "00000000deadbeef", "config_version": "v2",
-        "actions": [("d1", "PAYLOAD_ONLY", [])],
-    })
-    plan_file.write_text(json.dumps({
-        "manifest_checksum": "m1", "git_commit": "00000000deadbeef", "config_version": "v2",
-        "plan_checksum": stale_cs, "apply_allowed": True,
-        "target": {"postgres_db": "knowdesk_ai_test", "qdrant_collection": "col_test"},
-        "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
-    }), encoding="utf-8")
+    write_plan(commit="00000000deadbeef")
     with pytest.raises(SystemExit, match="commit"):
         upgrade_mod.apply_plan(ns_bad)
 
     # 4. Collection mismatch MUST be refused!
-    good_cs = upgrade_mod._canonical_sha256({
-        "manifest_checksum": "m1", "git_commit": head_sha, "config_version": "v2",
-        "actions": [("d1", "PAYLOAD_ONLY", [])],
-    })
-    plan_file.write_text(json.dumps({
-        "manifest_checksum": "m1", "git_commit": head_sha, "config_version": "v2",
-        "plan_checksum": good_cs, "apply_allowed": True,
-        "target": {"postgres_db": "knowdesk_ai_test", "qdrant_collection": "other_col"},
-        "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
-    }), encoding="utf-8")
+    write_plan(collection="other_col")
     with pytest.raises(SystemExit, match="collection"):
         upgrade_mod.apply_plan(ns_bad)
 
     # 5. Empty allowlist MUST be rejected even with valid plan checksum & matching HEAD
-    plan_file.write_text(json.dumps({
-        "manifest_checksum": "m1", "git_commit": head_sha, "config_version": "v2",
-        "plan_checksum": good_cs, "apply_allowed": True,
-        "target": {"postgres_db": "knowdesk_ai_test", "qdrant_collection": "col_test"},
-        "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
-    }), encoding="utf-8")
+    write_plan()
     ns_empty = SimpleNamespace(**{**vars(ns_bad), "doc_ids": ""})
     with pytest.raises(SystemExit, match="danh sách ID"):
         upgrade_mod.apply_plan(ns_empty)
@@ -452,6 +437,14 @@ def test_dual_detector_sets_both_sub_actions_in_single_primary_bucket():
     assert est["chunks_to_embed"] == 0
 
 
+def _test_target(count):
+    return {
+        "postgres_db": "unit_db", "qdrant_collection": "unit_collection",
+        "qdrant_status": "ok", "minio_status": "ok", "minio_verified_ok_count": count,
+        "rabbitmq_status": {"status": "ok", "messages_ready": 0, "messages_unacknowledged": 0},
+    }
+
+
 def test_verify_against_baseline_667_table_catches_all_tampering_and_unverified(tmp_path: Path, monkeypatch):
     def _make_report(override_idx=None, override_fn=None, drop_idx=None, unverified=None):
         items = []
@@ -490,7 +483,9 @@ def test_verify_against_baseline_667_table_catches_all_tampering_and_unverified(
                 override_fn(it)
             items.append(it)
         return {
-            "totals": {"documents": len(items), "qdrant_points": sum(x["qdrant_point_count"] for x in items)},
+            "target": _test_target(len(items)),
+            "totals": {"documents": len(items), "missing_document_id_points": 0, "orphan_qdrant_points": 0, "orphan_qdrant_doc_ids": 0,
+                       "qdrant_points": sum(x["qdrant_point_count"] for x in items)},
             "protected_ids": protected,
             "items": items,
             "action_counts": {"KEEP_AS_IS": len(items)},
@@ -538,3 +533,335 @@ def test_verify_against_baseline_667_table_catches_all_tampering_and_unverified(
         monkeypatch.setattr(upgrade_mod, "collect_inventory", lambda _a, c=comp: _make_report(unverified=[c]))
         r_unv = upgrade_mod.verify_against_baseline(SimpleNamespace(baseline_manifest=str(baseline_path)))
         assert r_unv["ok"] is False, f"{comp} unverified must fail verify!"
+
+
+def test_verify_rejects_extra_orphan_point(tmp_path, monkeypatch):
+    did = "demo"
+    item = {
+        "status": "INDEXED", "workflow_status": "PUBLISHED", "review_status": "APPROVED",
+        "manual_locked_fields": [], "sections_manually_edited": False, "version_number": 1,
+        "pending_index_version": None, "minio_bucket": "demo", "minio_object_key": "file",
+        "minio_etag": "fake", "file_size_bytes": 17, "qdrant_points_by_version": {"1": 1},
+        "staged_point_ids": [],
+        "document_id": did, "qdrant_point_count": 1, "active_point_ids": ["pt1"],
+        "active_index_version": 1, "active_serving_versions": [1],
+        "content_hash": "h1", "section_hashes": [["s1", "h1", "EXTRACTED_TEXT"]],
+        "minio_exists": True, "access_scope": "ALL", "point_digests": {"pt1": "p1"},
+    }
+    baseline = {
+        "protected_ids": [did], "items": [item], "unverified_components": [],
+        "action_counts": {"KEEP_AS_IS": 1},
+        "target": _test_target(1),
+        "totals": {"documents": 1, "qdrant_points": 1, "missing_document_id_points": 0, "orphan_qdrant_points": 0,
+                   "orphan_qdrant_doc_ids": 0},
+    }
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps(baseline), encoding="utf-8")
+    args = SimpleNamespace(baseline_manifest=str(path))
+    current = json.loads(path.read_text(encoding="utf-8"))
+    monkeypatch.setattr(upgrade_mod, "collect_inventory", lambda _: current)
+    assert upgrade_mod.verify_against_baseline(args)["ok"]
+    current["totals"].update(qdrant_points=2, orphan_qdrant_points=1, orphan_qdrant_doc_ids=1)
+    assert not upgrade_mod.verify_against_baseline(args)["ok"]
+
+
+@pytest.fixture
+def fake_store(tmp_path, monkeypatch):
+    """All connectors are fakes. Exercise the actual scroll, stats, plan and CLI."""
+
+    ids = [f"synthetic-{i:03d}" for i in range(667)]
+    store = SimpleNamespace(
+        docs=[_clean_doc(did) for did in ids],
+        sections=[_clean_sec(did, document_id=did, content_hash="cached") for did in ids],
+        points=[SimpleNamespace(**_clean_pt(did, document_id=did)) for did in ids],
+        queue={"status": "ok", "messages_ready": 0, "messages_unacknowledged": 0},
+        offsets=[], write=Mock(), checkpoints=[],
+    )
+    store.sections[0]["heading"] = "2"
+
+    def execute(sql, params=None):
+        if "information_schema.tables" in sql:
+            return SimpleNamespace(fetchone=lambda: {"exists": True})
+        if "upgrade_checkpoints" in sql:
+            rows = store.checkpoints
+        elif "FROM documents.documents" in sql:
+            rows = store.docs
+        elif "FROM documents.document_sections" in sql:
+            rows = store.sections
+        else:
+            rows = []
+        if not sql.lstrip().startswith("SELECT"):
+            store.write(sql)
+        if params and "upgrade_checkpoints" not in sql:
+            rows = [r for r in rows if params[0] in (r.get("id"), r.get("document_id"))]
+        return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: rows[0] if rows else None)
+
+    def scroll(*, collection_name, offset, limit, **kwargs):
+        assert collection_name == "unit_collection" and kwargs["with_vectors"] is False
+        store.offsets.append(offset)
+        start = offset or 0
+        end = start + limit
+        return store.points[start:end], end if end < len(store.points) else None
+
+    db = SimpleNamespace(execute=execute, close=lambda: None, commit=Mock(), rollback=Mock())
+    store.open_rw = Mock(return_value=db)
+    store.minio = SimpleNamespace(stat_object=Mock(return_value=SimpleNamespace(etag="offline", size=1000)))
+    store.qdrant = SimpleNamespace(
+        collection_exists=lambda _: True, scroll=scroll, upsert=store.write, set_payload=store.write,
+        get_collection=lambda _: SimpleNamespace(config=SimpleNamespace(params=SimpleNamespace(vectors=None))),
+    )
+    monkeypatch.setattr(upgrade_mod, "_git_head_sha", lambda: "a" * 40)
+    monkeypatch.setattr(upgrade_mod, "_connect_pg_readonly", lambda _: db)
+    monkeypatch.setattr(upgrade_mod, "_detect_columns", lambda *a: set(store.docs[0]) | set(store.sections[0]))
+    monkeypatch.setattr(upgrade_mod, "_connect_pg_rw", store.open_rw)
+    monkeypatch.setattr(upgrade_mod, "_connect_qdrant", lambda *_: store.qdrant)
+    monkeypatch.setattr(upgrade_mod, "_connect_minio", lambda *_: store.minio)
+    monkeypatch.setattr(upgrade_mod, "_check_rabbitmq_queue", lambda _: dict(store.queue))
+    store.options = [
+        "--postgres-dsn", "postgresql://offline.invalid/unit_db", "--qdrant-host", "offline.invalid",
+        "--qdrant-port", "16001", "--qdrant-collection", "unit_collection",
+        "--minio-endpoint", "offline.invalid:19001", "--rabbitmq-mgmt-url", "http://offline.invalid:25673",
+        "--rabbitmq-queue", "unit.queue", "--expected-doc-count", "667", "--scan-structure",
+        "--report-dir", str(tmp_path),
+    ]
+    store.path = tmp_path / "plan.json"
+    store.args = upgrade_mod.build_parser().parse_args([
+        "apply", *store.options, "--apply", "--confirm-env", "unit_db", "--pilot",
+        "--doc-ids", ids[0], "--plan-file", str(store.path), "--backup-manifest", str(tmp_path / "backup.json"),
+    ])
+    import hashlib
+    files = []
+    for kind in ("postgres_dump", "qdrant_snapshot", "minio_backup"):
+        path = tmp_path / f"{kind}.snapshot"
+        path.write_bytes(b"test backup")
+        files.append({"kind": kind, "path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    Path(store.args.backup_manifest).write_text(json.dumps({"restore_verified": True, "files": files}))
+    store.plan = upgrade_mod.collect_inventory(store.args)
+    assert store.plan["apply_allowed"], store.plan["apply_block_reasons"]
+    assert store.plan["items"][0]["primary_action"] == "STRUCTURE_ONLY"
+    store.path.write_text(json.dumps(store.plan))
+    store.args.baseline_manifest = str(store.path)
+    return store
+
+
+def test_inventory_pages_and_cli_exit(fake_store, capsys):
+    f = fake_store
+    assert f.offsets == [None, 250, 500]
+    totals = f.plan["totals"]
+    assert totals["documents"] == totals["qdrant_points"] == totals["sections"] == 667
+    assert totals["orphan_qdrant_points"] == 0
+    assert all(i["qdrant_point_count"] == 1 for i in f.plan["items"])
+    assert upgrade_mod.main(["inventory", *f.options]) == 0
+    assert upgrade_mod.main(["verify", *f.options, "--baseline-manifest", str(f.path)]) == 0
+    capsys.readouterr()
+    assert upgrade_mod.main(["verify", *f.options]) != 0
+    assert "baseline" in capsys.readouterr().out
+    f.queue["messages_ready"] = 1
+    assert upgrade_mod.main(["plan", *f.options]) != 0
+    assert "messages_ready" in capsys.readouterr().out
+    f.write.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["missing", "invalid", "items", "duplicate_item", "duplicate_id", "wrong_item",
+                                   "access_scope", "empty", "partial", "checksum"])
+def test_bad_baseline_fails_cli_even_with_667_matching_totals(fake_store, field):
+    f = fake_store
+    report = f.plan
+    if field == "missing":
+        f.args.baseline_manifest = str(f.path.with_name("absent.json"))
+    elif field == "invalid":
+        f.path.write_text("{invalid")
+    else:
+        if field == "items":
+            report.pop("items")
+        elif field == "duplicate_item":
+            report["items"][0] = report["items"][1]
+        elif field == "duplicate_id":
+            report["protected_ids"][0] = report["protected_ids"][1]
+        elif field == "wrong_item":
+            report["items"][0]["document_id"] = "unexpected"
+        elif field == "empty":
+            report = {}
+        elif field == "partial":
+            report["items"].pop()
+        elif field == "checksum":
+            report["manifest_checksum"] = "bad"
+        else:
+            report["items"][0].pop(field)
+        if field != "checksum":
+            report.pop("manifest_checksum", None)
+        f.path.write_text(json.dumps(report))
+    assert upgrade_mod.main(["verify", *f.options, "--baseline-manifest", f.args.baseline_manifest]) != 0
+    f.write.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["lost", "outside", "missing", "blank", "whitespace", "swap", "payload",
+                                    "minio", "sections", "version", "status", "point_version"])
+def test_verify_from_paginated_store_detects_drift(fake_store, change):
+    f = fake_store
+    if change == "lost":
+        f.points.pop()
+    elif change in {"outside", "missing", "blank", "whitespace"}:
+        payload = {} if change == "missing" else {"document_id": {"outside": "other", "blank": "", "whitespace": "  "}[change]}
+        f.points.append(SimpleNamespace(id="extra", payload=payload))
+        totals = upgrade_mod.collect_inventory(f.args)["totals"]
+        assert totals["qdrant_points"] == 668 and totals["orphan_qdrant_points"] == 1
+        assert totals["orphan_qdrant_doc_ids"] == int(change == "outside")
+        assert totals["missing_document_id_points"] == int(change != "outside")
+    elif change == "swap":
+        a, b = f.points[0], f.points[-1]
+        a.payload["document_id"], b.payload["document_id"] = b.payload["document_id"], a.payload["document_id"]
+    elif change == "payload":
+        f.points[5].payload["access_scope"] = "ADMIN_ONLY"
+    elif change == "minio":
+        f.minio.stat_object.return_value.etag = "other"
+    elif change == "sections":
+        f.sections[0]["content"] = "changed"
+    elif change == "version":
+        f.docs[0]["version_number"] = 2
+    elif change == "status":
+        f.docs[0]["workflow_status"] = "REVOKED"
+    else:
+        f.points[0].payload["index_version"] = 2
+    result = upgrade_mod.verify_against_baseline(f.args)
+    assert not result["ok"] and result["issues"]
+    assert upgrade_mod.main(["verify", *f.options, "--baseline-manifest", str(f.path)]) != 0
+    f.write.assert_not_called()
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("minio", "MinIO"), ("qdrant", "Qdrant"), ("rabbitmq", "RabbitMQ"),
+    ("messages_ready", "messages_ready"), ("messages_unacknowledged", "messages_unacknowledged"),
+    ("unknown", "messages_ready"), ("PENDING", "job"), ("PROCESSING", "job"), ("UNKNOWN", "job"),
+    ("missing_file", "MinIO"), ("missing_point", "qdrant_point_count"),
+    ("access", "access_scope"), ("hash", "section_hashes"),
+])
+def test_recheck_after_plan_blocks_before_any_write(fake_store, change, reason):
+    f = fake_store
+    if change == "minio":
+        f.minio = None
+    elif change == "qdrant":
+        f.qdrant.scroll = Mock(side_effect=TimeoutError())
+    elif change == "rabbitmq":
+        f.queue["status"] = "unknown"
+    elif change == "unknown":
+        f.queue.pop("messages_ready")
+    elif change.startswith("messages_"):
+        f.queue[change] = 1
+    elif change == "missing_file":
+        f.minio.stat_object.side_effect = RuntimeError("NoSuchKey")
+    elif change == "missing_point":
+        f.points.pop()
+    elif change == "access":
+        f.docs[-1]["access_scope"] = "ADMIN_ONLY"
+    elif change == "hash":
+        f.sections[-1]["content"] = "changed"
+    else:
+        f.docs[-1]["status"] = change
+    if change not in {"missing_point", "access", "hash"}:
+        report = upgrade_mod.collect_inventory(f.args)
+        assert not report["apply_allowed"]
+        assert reason in str(report["apply_block_reasons"])
+    with pytest.raises(SystemExit, match=reason):
+        upgrade_mod.apply_plan(f.args)
+    f.open_rw.assert_not_called()
+    f.write.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["head", "git_commit", "manifest_checksum", "plan_checksum", "bad_manifest",
+                                    "bad_plan", "db", "collection", "budget", "six", "outside", "no_backup"])
+def test_apply_fail_closed(fake_store, monkeypatch, change):
+    f = fake_store
+    if change == "head":
+        monkeypatch.setattr(upgrade_mod, "_git_head_sha", lambda: "unknown")
+    elif change in {"git_commit", "manifest_checksum", "plan_checksum"}:
+        f.plan.pop(change)
+    elif change == "bad_manifest":
+        f.plan["manifest_checksum"] = "tampered"
+        f.plan["plan_checksum"] = upgrade_mod._plan_checksum(f.plan)
+    elif change == "bad_plan":
+        f.plan["items"][0]["sub_actions"] = ["PAYLOAD_ONLY"]
+    elif change == "db":
+        f.args.postgres_dsn = "postgresql://offline.invalid/unit_db?dbname=other"
+    elif change == "collection":
+        f.args.qdrant_collection = "other"
+    elif change == "budget":
+        f.args.max_point_writes = 1
+    elif change == "six":
+        f.args.doc_ids = ",".join(f.plan["protected_ids"][:6])
+    elif change == "outside":
+        f.args.doc_ids = "outside"
+    else:
+        f.args.backup_manifest = ""
+    f.path.write_text(json.dumps(f.plan))
+    with pytest.raises(SystemExit):
+        upgrade_mod.apply_plan(f.args)
+    f.open_rw.assert_not_called()
+    f.write.assert_not_called()
+
+
+def test_mock_pilot_writes_only_structure_then_resumes_with_spent_budget(fake_store):
+    f = fake_store
+    f.args.run_id = "synthetic-run"
+    f.args.max_docs = 1
+    result = upgrade_mod.apply_plan(f.args)
+    assert result["succeeded"] == 1 and result["failed"] == 0, result
+    assert result["spent"] == {"docs": 1, "model_calls": 0, "point_writes": 0, "ocr_pages": 0, "embed_chunks": 0}
+    assert any("INSERT INTO documents.document_structure_nodes" in call.args[0] for call in f.write.call_args_list)
+    f.write.reset_mock()
+    f.checkpoints = [{"document_id": f.args.doc_ids, "status": "FAILED", "attempts": 1,
+                      "plan_checksum": f.plan["plan_checksum"], "evidence": {"spent": result["spent"]}}]
+    f.args.resume = True
+    resumed = upgrade_mod.apply_plan(f.args)
+    assert resumed["skipped"] == 1 and resumed["spent"] == result["spent"]
+    f.write.assert_not_called()
+
+
+def test_explicit_approved_field_exception_is_limited_to_one_id(fake_store, tmp_path):
+    f = fake_store
+    allowed = tmp_path / "allowed.json"
+    allowed.write_text(json.dumps({f.docs[1]["id"]: ["review_status"]}))
+    f.args.allowed_changes_file = str(allowed)
+    f.docs[1]["review_status"] = "NEEDS_REVIEW"
+    assert upgrade_mod.verify_against_baseline(f.args)["ok"]
+    f.docs[0]["review_status"] = "NEEDS_REVIEW"
+    assert not upgrade_mod.verify_against_baseline(f.args)["ok"]
+
+
+def test_bad_checksum_and_missing_items_do_not_hide_both_swapped_ids(fake_store):
+    f = fake_store
+    f.plan.pop("items")
+    f.plan["protected_ids"][1] = "vanished-id"
+    f.path.write_text(json.dumps(f.plan))
+    result = upgrade_mod.verify_against_baseline(f.args)
+    assert not result["ok"]
+    for message in ("items", "manifest_checksum", "vanished-id", f.docs[1]["id"]):
+        assert message in str(result["issues"])
+
+
+def test_paginated_document_points_and_repeated_offset_fail_closed(fake_store):
+    f = fake_store
+    pages = iter([([1, 2], 0), ([3], None)])
+    f.qdrant.scroll = Mock(side_effect=lambda **_: next(pages))
+    assert upgrade_mod._scroll_all_doc_points(f.qdrant, "unit_collection", "synthetic-000", page_size=2) == [1, 2, 3]
+    f.qdrant.scroll = Mock(return_value=([], 1))
+    with pytest.raises(ValueError, match="offset"):
+        upgrade_mod._scroll_all_doc_points(f.qdrant, "unit_collection", "synthetic-000")
+    with pytest.raises(SystemExit, match="Qdrant"):
+        upgrade_mod.apply_plan(f.args)
+    f.write.assert_not_called()
+
+
+def test_rollback_uses_mock_checkpoint_and_requires_idle_store(fake_store):
+    f = fake_store
+    f.args.run_id = "fake-rollback"
+    f.queue["messages_ready"] = 2
+    with pytest.raises(SystemExit, match="RabbitMQ"):
+        upgrade_mod.rollback_run(f.args)
+    f.open_rw.assert_not_called()
+    f.write.assert_not_called()
+    f.queue["messages_ready"] = 0
+    f.checkpoints = [{"document_id": f.args.doc_ids, "action": "STRUCTURE_ONLY",
+                      "previous_state": {"created_structure_node_ids": ["fake-node"]}}]
+    assert upgrade_mod.rollback_run(f.args)["reverted"] == 1
+    assert any("DELETE FROM documents.document_structure_nodes" in c.args[0] for c in f.write.call_args_list)

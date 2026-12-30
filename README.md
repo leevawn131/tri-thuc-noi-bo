@@ -136,14 +136,9 @@ done
 ```
 
 ### Kiểm kê & nâng cấp kho tài liệu an toàn (`--dry-run` mặc định)
-Xem chi tiết đầy đủ quy trình sao lưu, kiểm kê chỉ đọc, áp dụng theo lô pilot, `verify` và `rollback` tại [docs/operations/upgrade-and-backup-runbook.md](docs/operations/upgrade-and-backup-runbook.md).
+Dùng [hướng dẫn sao lưu và nâng cấp](docs/operations/upgrade-and-backup-runbook.md) để chỉ định cùng đích PostgreSQL, Qdrant, MinIO và RabbitMQ. `inventory` xuất báo cáo chỉ đọc. `verify` yêu cầu `--baseline-manifest`. Lập lại kế hoạch v3 trên đúng HEAD trước khi xin duyệt. `plan` bị khóa hoặc `verify` không đạt trả mã 2. `--pilot` giới hạn 5 ID, chỉ bổ sung cấu trúc và quan hệ với ngân sách OCR, embedding, gọi model và ghi point bằng 0.
 
 ```bash
-# Kiểm kê chỉ đọc (không ghi DB/Qdrant/MinIO)
-.venv/bin/python scripts/knowledge_upgrade.py inventory --dry-run \
-  --postgres-dsn "postgresql://knowdesk:<MAT_KHAU>@localhost:5432/knowdesk_ai" \
-  --qdrant-host localhost --qdrant-port 6333 --qdrant-collection knowdesk_documents
-
 # Kiểm tra manifest VinhUni ngoại tuyến -> vùng chờ duyệt PENDING_REVIEW (không gọi mạng)
 .venv/bin/python scripts/crawl_vinhuni_docs.py \
   --import-manifest data/vinhuni-docs/manifest.json \
@@ -160,5 +155,5 @@ Xem chi tiết đầy đủ quy trình sao lưu, kiểm kê chỉ đọc, áp d�
 - [Kiến trúc hệ thống](docs/architecture/system-architecture.md)
 - [Biểu đồ tuần tự](docs/uml/sequence-diagrams.md)
 - [Đặc tả API & Event](docs/api-specifications/api-reference.md)
-- [Quy trình Sao lưu & Nâng cấp kho 500 tài liệu](docs/operations/upgrade-and-backup-runbook.md)
+- [Quy trình sao lưu và nâng cấp kho tài liệu](docs/operations/upgrade-and-backup-runbook.md)
 - [Báo cáo kiểm thử & Kịch bản demo](docs/reports/demo-and-test-report.md)

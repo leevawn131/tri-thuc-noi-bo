@@ -232,6 +232,7 @@ def _build_cases(docs, sections):
             "mock_reply": "TOM_TAT: Mức học phí hiện hành là 450.000 đồng/tín chỉ theo 200/QĐ-TEST [S1].",
             "must_contain_in_prompt": ["450.000 đồng/tín chỉ"],
             "expected_status": "VERIFIED", "expected_cited_doc": "d200",
+            "answer_must_contain": ["450.000"],
         },
         {
             "id": "Q5_partial_clause_310", "kind": "clause", "today": date(2026, 6, 1),
@@ -248,6 +249,7 @@ def _build_cases(docs, sections):
             "mock_reply": "TOM_TAT: Quyết định 400/QĐ-TEST ký ngày 01/12/2026 chưa có hiệu lực, áp dụng từ ngày 01/01/2027 [S1].",
             "must_contain_in_prompt": ["CHƯA CÓ HIỆU LỰC", "400/QĐ-TEST"],
             "expected_status": "VERIFIED", "expected_cited_doc": "d400",
+            "answer_must_contain": ["chưa"],
         },
         {
             "id": "Q7_deep_article_15_summary_expand", "kind": "deep_clause", "today": date(2026, 12, 31),

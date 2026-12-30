@@ -19,10 +19,12 @@ sections, unapproved proposals, duplicate-code ambiguity, and structure-tree loo
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 import hashlib
 import importlib
+import re
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -239,7 +241,7 @@ def _run_rag_with_captured_prompt(
     lexical_hits: list[dict] | None = None,
     vector_hits: list[dict] | None = None,
     summary_doc_ids: list[str] | None = None,
-    mock_llm_reply: str = "KHONG_TIM_THAY",
+    mock_llm_reply: str | Callable[[str], str] = "KHONG_TIM_THAY",
     user_role: str = "EMPLOYEE",
 ):
     """Execute real RagOrchestrator.ask -> DocumentService.verify_evidence -> build_rag_prompts."""
@@ -267,7 +269,10 @@ def _run_rag_with_captured_prompt(
             return httpx.Response(200, request=req, json=dumped)
         if "/api/chat" in str(url):
             captured["ollama_prompts"].append(body.get("messages") or [])
-            return httpx.Response(200, request=req, json={"message": {"content": mock_llm_reply}})
+            context = body["messages"][-1]["content"].split("<tai_lieu>")[1].split("</tai_lieu>")[0]
+            captured["context"] = context
+            reply = mock_llm_reply(context) if callable(mock_llm_reply) else mock_llm_reply
+            return httpx.Response(200, request=req, json={"message": {"content": reply}})
         if "/increment-citation" in str(url):
             return httpx.Response(200, request=req, json={"ok": True})
         if "/internal/conversations/turn" in str(url):
@@ -627,6 +632,26 @@ def test_case10_non_impact_basis_cites_never_invalidate_base_document():
     assert cap["saved_turn"]["assistant"]["answerStatus"] == "VERIFIED"
 
 
+def _reload(saved_assistant):
+    # Roundtrip through ConversationService.to_message_dto (simulating DB reload)
+    with _isolated_service_app("conversation-service"):
+        conv_svc_mod = importlib.import_module("app.services.conversation_service")
+        return conv_svc_mod.to_message_dto({
+            "id": "m-1",
+            "role": "assistant",
+            "grounded": saved_assistant["grounded"],
+            "answer_status": saved_assistant["answerStatus"],
+            "as_of_date": saved_assistant["asOfDate"],
+            "hide_citations_ui": False,
+            "verification_meta": saved_assistant.get("verificationMeta") or {},
+            "badge_label": saved_assistant["badgeLabel"],
+            "lead": saved_assistant["lead"],
+            "summary": saved_assistant["summary"],
+            "bullets": saved_assistant["bullets"],
+            "citations": saved_assistant["citations"],
+        })
+
+
 def test_case11_reloaded_citation_roundtrip_resolves_exact_excerpt_and_rejects_hallucinated_date():
     docs, sections, nodes, rels = _build_full_corpus()
     repo = InMemoryDocumentRepo(docs, sections, nodes, rels)
@@ -642,23 +667,7 @@ def test_case11_reloaded_citation_roundtrip_resolves_exact_excerpt_and_rejects_h
     assert saved_assistant["answerStatus"] == "VERIFIED"
     assert saved_assistant["citations"]
 
-    # Roundtrip through ConversationService.to_message_dto (simulating DB reload)
-    with _isolated_service_app("conversation-service"):
-        conv_svc_mod = importlib.import_module("app.services.conversation_service")
-        dto = conv_svc_mod.to_message_dto({
-            "id": "m-1",
-            "role": "assistant",
-            "grounded": saved_assistant["grounded"],
-            "answer_status": saved_assistant["answerStatus"],
-            "as_of_date": saved_assistant["asOfDate"],
-            "hide_citations_ui": False,
-            "verification_meta": saved_assistant.get("verificationMeta") or {},
-            "badge_label": saved_assistant["badgeLabel"],
-            "lead": saved_assistant["lead"],
-            "summary": saved_assistant["summary"],
-            "bullets": saved_assistant["bullets"],
-            "citations": saved_assistant["citations"],
-        })
+    dto = _reload(saved_assistant)
     cit = dto.citations[0]
     assert cit.docId == "d200"
     assert cit.documentCode == "200/QĐ-TEST"
@@ -685,3 +694,264 @@ def test_case11_reloaded_citation_roundtrip_resolves_exact_excerpt_and_rejects_h
         mock_llm_reply="TOM_TAT: Từ ngày 09/09/2029 mức học phí là 450.000 đồng/tín chỉ [S1].",
     )
     assert cap_bad_date["saved_turn"]["assistant"]["answerStatus"] == "INSUFFICIENT_EVIDENCE"
+
+
+def test_current_fee_when_only_amending_section_is_retrieved():
+    docs, sections, nodes, rels = _build_full_corpus()
+    cap = _run_rag_with_captured_prompt(
+        repo=InMemoryDocumentRepo(docs, sections, nodes, rels),
+        today=date(2027, 1, 1),
+        question="Ngày 01/01/2027 mức học phí là bao nhiêu?",
+        vector_hits=[_vec_hit("d200", sections["d200"][1], score=0.94)],
+        mock_llm_reply="TOM_TAT: Ngày 01/01/2027 mức học phí là 450.000 đồng/tín chỉ theo 200/QĐ-TEST [S1].",
+    )
+    msg = cap["saved_turn"]["assistant"]
+    assert not (msg["answerStatus"] == "VERIFIED" and "450.000" in msg["lead"])
+    assert "500.000 đồng/tín chỉ" in cap["prompt_text"]
+
+
+def test_future_doc_cannot_be_verified_as_active_today():
+    docs, sections, nodes, rels = _build_full_corpus()
+    cap = _run_rag_with_captured_prompt(
+        repo=InMemoryDocumentRepo(docs, sections, nodes, rels),
+        today=date(2026, 12, 31),
+        question="Quyết định ký ngày 01/12/2026 đã áp dụng chưa?",
+        vector_hits=[_vec_hit("d400", sections["d400"][0], score=0.88)],
+        mock_llm_reply="TOM_TAT: Quyết định 400/QĐ-TEST đã có hiệu lực [S1].",
+    )
+    msg = cap["saved_turn"]["assistant"]
+    assert not (msg["answerStatus"] == "VERIFIED" and
+                "400/QĐ-TEST đã có hiệu lực" in msg["lead"])
+
+
+def _source(context, did):
+    match = re.search(rf"^\[S\d+\] Tài liệu:[^\n]*Mã VB: {did[1:]}/QĐ-TEST", context, re.M)
+    return match.group().split()[0] if match else None
+
+
+def _answer(cap):
+    saved = cap["saved_turn"]["assistant"]
+    assert cap["result"]["assistantMessage"] == saved
+    assert _reload(saved).answerStatus == saved["answerStatus"]
+    return saved
+
+
+@pytest.mark.parametrize(("day", "ids", "expected", "fee"), [
+    (date(2024, 7, 30), ("d100",), "d100", "400.000"),
+    (date(2026, 12, 31), ("d100",), "d200", "450.000"),
+    (date(2026, 12, 31), ("d200",), "d200", "450.000"),
+    *((date(2027, 1, 1), ids, "d400", "500.000") for ids in (
+        ("d100",), ("d200",), ("d100", "d200"), ("d200", "d400"), ("d400", "d200"),
+        ("d400", "d100", "d200"), ("d200", "d100", "d400"),
+    )),
+])
+@pytest.mark.parametrize("lane", ["vector", "lexical", "both"])
+def test_fee_as_of_all_paths(day, ids, expected, fee, lane):
+    docs, sections, nodes, rels = _build_full_corpus()
+    hits = [_vec_hit(did, sections[did][0 if did == "d400" else 1], 0.94) for did in ids]
+    args = dict(
+        repo=InMemoryDocumentRepo(docs, sections, nodes, rels), today=date(2027, 2, 1),
+        question=f"Ngày {day:%d/%m/%Y} mức học phí là bao nhiêu?",
+        vector_hits=hits if lane != "lexical" else [],
+        lexical_hits=[{**h, "score": 4.5, "exact_match": True} for h in reversed(hits)] if lane != "vector" else [],
+    )
+    def correct(ctx):
+        return f"TOM_TAT: Học phí là {fee} đồng/tín chỉ theo {docs[expected]['document_code']} {_source(ctx, expected)}."
+
+    cap = _run_rag_with_captured_prompt(**args, mock_llm_reply=correct)
+    msg = _answer(cap)
+    assert msg["answerStatus"] == "VERIFIED" and fee in msg["lead"]
+    assert msg["asOfDate"] == day.isoformat()
+    assert [c["docId"] for c in msg["citations"]] == [expected]
+    assert fee in msg["citations"][0]["excerpt"]
+    assert f"{fee} đồng/tín chỉ" in cap["context"]
+    assert [c["document_id"] for c in cap["verify_response"]["verified_chunks"]] == [expected]
+    if expected == "d400":
+        def stale(ctx):
+            ref = _source(ctx, "d200") or _source(ctx, "d400")
+            return f"TOM_TAT: Mức học phí {_source(ctx, 'd400')}.\n- Hiện nay là 450.000 đồng/tín chỉ {ref}."
+
+        wrong = _run_rag_with_captured_prompt(**args, mock_llm_reply=stale)
+        rejected = _answer(wrong)
+        assert rejected["answerStatus"] != "VERIFIED"
+        assert "450.000" not in wrong["context"] and "400.000" not in wrong["context"]
+        assert "450.000" not in str([rejected["lead"], rejected["bullets"], rejected["citations"]])
+
+
+def test_outgoing_resolver_keeps_independent_source_and_follows_only_approved_resolved_edges():
+    docs, sections, nodes, rels = _build_full_corpus()
+    repo = InMemoryDocumentRepo(docs, sections, nodes, rels)
+    req = _doc_schemas.ResolveEffectiveRequest(
+        user_role="EMPLOYEE", document_ids=["d200"], as_of_date="2027-01-01", clause_key="dieu_2",
+    )
+    states = DocumentService(repo).resolve_effective(req)["doc_states"]
+    assert states["d100"]["superseded_by"][0]["by_document_id"] == "d400"
+    assert states["d100"]["active_clause_changes"] == []
+    assert states["d200"]["effective_status"] == "ACTIVE"
+    independent = {**sections["d200"][0], "id": "ind", "stable_section_id": "ind",
+                   "heading": "Điều 9", "content": "Hồ sơ lưu trong 8 tháng."}
+    sections["d200"].append(independent)
+    cap = _run_rag_with_captured_prompt(
+        repo=repo, today=date(2027, 1, 1), question="Thời hạn lưu hồ sơ?",
+        vector_hits=[_vec_hit("d200", independent)],
+        mock_llm_reply="TOM_TAT: Hồ sơ lưu 8 tháng [S1].",
+    )
+    assert _answer(cap)["answerStatus"] == "VERIFIED"
+    assert _answer(cap)["citations"][0]["docId"] == "d200"
+    assert "500.000" not in cap["context"]
+    req.document_ids = ["d320"]
+    assert set(DocumentService(repo).resolve_effective(req)["doc_states"]) == {"d320"}
+    req.document_ids = ["d200"]
+    for field, value in (("approval_status", "PROPOSED"), ("resolution_status", "AMBIGUOUS"),
+                         ("resolution_status", "STALE_EVIDENCE"), ("relation_type", "CITES")):
+        repo.rels = [{**r, field: value} if r["id"] == "r400-sup" else r for r in rels]
+        assert not DocumentService(repo).resolve_effective(req)["doc_states"]["d100"]["superseded_by"]
+
+
+@pytest.mark.parametrize("fault", ["hidden", "hidden_base", "missing", "no_text", "conflict", "cycle", "depth"])
+def test_unsafe_amendment_path_never_verifies_old_price_or_leaks(fault):
+    docs, sections, nodes, rels = _build_full_corpus()
+    hits = [_vec_hit("d200", sections["d200"][1])]
+    if fault == "hidden":
+        docs["d400"]["access_scope"] = "ADMIN_ONLY"
+        hits.append(_vec_hit("d400", sections["d400"][0]))
+    elif fault == "hidden_base":
+        docs["d100"]["access_scope"] = "ADMIN_ONLY"
+    elif fault == "missing":
+        docs.pop("d400")
+    elif fault == "no_text":
+        sections["d400"] = []
+    elif fault == "cycle":
+        rels.append({**rels[-1], "id": "cycle", "source_document_id": "d100", "target_document_id": "d400"})
+    elif fault == "conflict":
+        rels.append({**rels[-1], "id": "other", "source_document_id": "d300"})
+    else:
+        previous = "d400"
+        for i in range(7):
+            did = f"successor-{i}"
+            docs[did] = {**docs["d400"], "id": did}
+            rels.append({**rels[-1], "id": f"edge-{i}", "source_document_id": did, "target_document_id": previous})
+            previous = did
+    cap = _run_rag_with_captured_prompt(
+        repo=InMemoryDocumentRepo(docs, sections, nodes, rels), today=date(2027, 1, 1),
+        question="Học phí hiện nay là bao nhiêu?", vector_hits=hits,
+        mock_llm_reply="TOM_TAT: Mức học phí là 450.000 đồng/tín chỉ [S1].",
+    )
+    assert _answer(cap)["answerStatus"] != "VERIFIED"
+    if fault == "conflict":
+        assert cap["verify_response"]["conflict_groups"]
+    if fault == "depth":
+        assert cap["verify_response"]["chain_truncated"]
+    if fault in {"hidden", "hidden_base"}:
+        did = "d400" if fault == "hidden" else "d100"
+        output = str([cap["verify_response"], cap["prompt_text"], cap["result"], cap["saved_turn"]])
+        for marker in (did, docs[did]["document_code"], docs[did]["title"], sections[did][0]["content"]):
+            assert marker not in output
+
+
+def test_historical_fees_keep_dates_sources_and_reject_swapped_citations():
+    docs, sections, nodes, rels = _build_full_corpus()
+    args = dict(repo=InMemoryDocumentRepo(docs, sections, nodes, rels), today=date(2027, 1, 1),
+                question="So sánh học phí ngày 31/12/2026 và ngày 01/01/2027",
+                vector_hits=[_vec_hit("d200", sections["d200"][1]), _vec_hit("d400", sections["d400"][0])])
+
+    def reply(ctx, swap=False):
+        old, new = (_source(ctx, did) for did in ("d200", "d400"))
+        assert old and new and old != new
+        return (f"TOM_TAT: Ngày 31/12/2026 là 450.000 đồng/tín chỉ {new if swap else old}, "
+                f"ngày 01/01/2027 là 500.000 đồng/tín chỉ {old if swap else new}.")
+
+    good = _answer(_run_rag_with_captured_prompt(**args, mock_llm_reply=reply))
+    assert good["answerStatus"] == "VERIFIED"
+    assert [c["docId"] for c in good["citations"]] == ["d200", "d400"]
+    assert "31/12/2026" in good["lead"] and "01/01/2027" in good["lead"]
+    bad = _answer(_run_rag_with_captured_prompt(**args, mock_llm_reply=lambda ctx: reply(ctx, True)))
+    assert bad["answerStatus"] != "VERIFIED"
+
+
+@pytest.mark.parametrize(("as_of", "claim", "ok"), [
+    ("2026-12-31", "đã có hiệu lực", False), ("2026-12-31", "chưa có hiệu lực", True),
+    ("2026-12-31", "đã áp dụng", False), ("2026-12-31", "chưa áp dụng", True),
+    ("2027-01-01", "đã áp dụng", True), ("2027-01-01", "chưa áp dụng", False),
+    ("2027-01-01", "đã có hiệu lực", True), ("2027-01-01", "chưa có hiệu lực", False),
+    ("2027-01-31", "còn hiệu lực", True), ("2027-02-01", "đã hết hạn", True),
+    ("2027-02-01", "chưa áp dụng", False), ("2027-02-01", "đã có hiệu lực", False),
+    ("2026-12-31", "chưa áp dụng, hiệu lực từ ngày 01/12/2026", False),
+    ("2026-12-31", "ký ngày 01/01/2027, chưa áp dụng", False),
+    ("2026-12-31", "chưa áp dụng, hiệu lực từ ngày 2029-01-01", False),
+    ("2026-12-31", "chưa áp dụng [S1].\n- Đã có hiệu lực", False),
+    ("2026-12-31", "chưa áp dụng, mức phí 999.000 đồng", False),
+])
+def test_applicability_conclusions_are_checked_in_lead_bullets_and_reload(as_of, claim, ok):
+    docs, sections, nodes, rels = _build_full_corpus()
+    docs["d400"]["effective_to"] = "2027-01-31"
+    cap = _run_rag_with_captured_prompt(
+        repo=InMemoryDocumentRepo(docs, sections, nodes, rels), today=date(2027, 4, 1),
+        question=f"Tại ngày {date.fromisoformat(as_of):%d/%m/%Y}, quyết định ký ngày 01/12/2026 đã áp dụng chưa?",
+        vector_hits=[_vec_hit("d400", sections["d400"][0])],
+        mock_llm_reply=f"TOM_TAT: Quyết định 400/QĐ-TEST {claim} [S1].",
+    )
+    msg = _answer(cap)
+    assert msg["asOfDate"] == as_of
+    assert (msg["answerStatus"] == "VERIFIED") is ok, msg
+    if ok:
+        assert claim in msg["lead"] and _reload(msg).citations[0].docId == "d400"
+    else:
+        assert not msg["grounded"] and claim not in msg["lead"]
+
+
+def test_simple_applicability_fallback_is_cited_and_requires_known_dates():
+    docs, sections, nodes, rels = _build_full_corpus()
+    args = dict(repo=InMemoryDocumentRepo(docs, sections, nodes, rels), today=date(2026, 12, 31),
+                question="Quyết định ký ngày 01/12/2026 đã áp dụng chưa?",
+                vector_hits=[_vec_hit("d400", sections["d400"][0])])
+    saved = _answer(_run_rag_with_captured_prompt(**args))
+    dto = _reload(saved)
+    assert dto.answerStatus == "VERIFIED" and dto.citations[0].docId == "d400"
+    assert dto.lead == saved["lead"] and "chưa có hiệu lực" in dto.lead and "2027-01-01" in dto.lead
+    docs["d400"].update(effective_from=None, validity_mode="UNKNOWN")
+    for reply in ("KHONG_TIM_THAY", "TOM_TAT: Đã có hiệu lực [S1].", "TOM_TAT: Chưa áp dụng [S1]."):
+        assert _answer(_run_rag_with_captured_prompt(**args, mock_llm_reply=reply))["answerStatus"] != "VERIFIED"
+
+
+def test_dated_history_never_uses_old_rate_on_replacement_day():
+    docs, sections, nodes, rels = _build_full_corpus()
+    cap = _run_rag_with_captured_prompt(
+        repo=InMemoryDocumentRepo(docs, sections, nodes, rels), today=date(2026, 12, 31),
+        question="So sánh học phí ngày 31/12/2026 và ngày 01/01/2027",
+        vector_hits=[_vec_hit("d200", sections["d200"][1]), _vec_hit("d400", sections["d400"][0])],
+        mock_llm_reply=lambda ctx: f"TOM_TAT: Ngày 01/01/2027 là 450.000 đồng/tín chỉ {_source(ctx, 'd200')}.",
+    )
+    assert "450.000" in cap["context"] and "500.000" in cap["context"]
+    assert _answer(cap)["answerStatus"] == "INSUFFICIENT_EVIDENCE"
+
+
+def test_partial_amendment_cannot_prove_replaced_deadline():
+    docs, sections, nodes, rels = _build_full_corpus()
+    args = dict(repo=InMemoryDocumentRepo(docs, sections, nodes, rels), today=date(2026, 6, 1),
+                question="Thi lại mấy lần và hạn nộp hồ sơ là bao nhiêu?",
+                vector_hits=[_vec_hit("d310", sections["d310"][0])])
+    wrong = _run_rag_with_captured_prompt(
+        **args, mock_llm_reply=lambda ctx: f"TOM_TAT: Hạn nộp trước 7 ngày làm việc {_source(ctx, 'd100')}.",
+    )
+    assert _answer(wrong)["answerStatus"] != "VERIFIED"
+    good = _run_rag_with_captured_prompt(
+        **args, mock_llm_reply=lambda ctx: (
+            f"TOM_TAT: Thi lại một lần {_source(ctx, 'd100')}, nộp trước 5 ngày làm việc {_source(ctx, 'd310')}."
+        ),
+    )
+    assert _answer(good)["answerStatus"] == "VERIFIED"
+    assert {c["docId"] for c in _answer(good)["citations"]} == {"d100", "d310"}
+
+
+def test_stale_index_hit_without_primary_section_is_not_proof():
+    docs, sections, nodes, rels = _build_full_corpus()
+    hits = [_vec_hit("d200", sections["d200"][1]), _vec_hit("d400", sections["d400"][0])]
+    sections["d400"] = []
+    cap = _run_rag_with_captured_prompt(
+        repo=InMemoryDocumentRepo(docs, sections, nodes, rels), today=date(2027, 1, 1),
+        question="Học phí hiện nay là bao nhiêu?", vector_hits=hits,
+        mock_llm_reply="TOM_TAT: Học phí là 500.000 đồng/tín chỉ [S1].",
+    )
+    assert _answer(cap)["answerStatus"] != "VERIFIED"
+    assert not cap["verify_response"]["verified_chunks"]

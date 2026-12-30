@@ -104,6 +104,8 @@ def _build_standard_fixture():
             "effective_from": "2027-01-01",
         },
     ]
+    for rel in rels:
+        rel["resolution_status"] = "RESOLVED"
     return docs, rels
 
 
@@ -157,7 +159,7 @@ def test_unapproved_cycle_conflict_restricted_zero_leak_and_agency_key():
     # Competing approved amendments on SAME clause & audience -> conflict_groups!
     docs["d315"] = {**docs["d310"], "id": "d315", "document_code": "315/QĐ-TEST", "title": "Sửa khác khoản 2 Điều 4"}
     rels.append({
-        "id": "r315-d4k2", "source_document_id": "d315", "target_document_id": "d100",
+        "id": "r315-d4k2", "resolution_status": "RESOLVED", "source_document_id": "d315", "target_document_id": "d100",
         "relation_type": "AMENDS", "target_scope": "CLAUSE", "target_norm_clause_key": "dieu_4.khoan_2",
         "target_clause_path": "Điều 4 · Khoản 2", "replacement_text": "10 ngày làm việc",
         "approval_status": "APPROVED", "effective_from": "2026-06-01",
