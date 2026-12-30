@@ -25,7 +25,7 @@ def normalize_doc_code_key(code: str | None) -> str:
     s = re.sub(r"\s*/\s*", "/", s)
     s = re.sub(r"\s*[-–—]\s*", "-", s)
     s = re.sub(r"\s+", "", s)
-    return s
+    return s.rstrip(".,;:!?)”]\"'…")
 
 
 def normalize_clause_key(text: str | None) -> str:

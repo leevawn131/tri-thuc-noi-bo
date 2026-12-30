@@ -5,6 +5,7 @@ from app.api.dependencies import get_current_user, get_document_service, verify_
 from app.schemas.document import (
     CheckAccessRequest,
     CheckAccessResponse,
+    ClearPendingCutoverRequest,
     CreateRelationRequest,
     DocumentExcerptResponse,
     DocumentRelationsResponse,
@@ -14,6 +15,7 @@ from app.schemas.document import (
     InternalDocumentInfo,
     LexicalSearchRequest,
     LexicalSearchResponse,
+    PrepareIndexCutoverRequest,
     ProcessingResultUpdate,
     ReprocessDocumentRequest,
     ResolveEffectiveRequest,
@@ -314,6 +316,30 @@ def check_access(
     service: DocumentService = Depends(get_document_service),
 ):
     return service.check_access(payload)
+
+
+@router.post(
+    "/internal/documents/{doc_id}/prepare-index-cutover",
+    dependencies=[Depends(verify_internal_token)],
+)
+def prepare_index_cutover(
+    doc_id: str,
+    payload: PrepareIndexCutoverRequest,
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.prepare_index_cutover(doc_id, payload)
+
+
+@router.post(
+    "/internal/documents/{doc_id}/clear-pending-cutover",
+    dependencies=[Depends(verify_internal_token)],
+)
+def clear_pending_cutover(
+    doc_id: str,
+    payload: ClearPendingCutoverRequest,
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.clear_pending_cutover(doc_id, payload)
 
 
 @router.post(

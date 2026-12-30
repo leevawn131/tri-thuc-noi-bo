@@ -6,6 +6,23 @@ from psycopg_pool import ConnectionPool
 class ConversationRepository:
     def __init__(self, pool: ConnectionPool):
         self.pool = pool
+        self._has_anchor_cols: bool | None = None
+
+    def _citation_has_anchor_cols(self, conn) -> bool:
+        if self._has_anchor_cols is True:
+            return True
+        rows = conn.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'conversations'
+              AND table_name = 'citations'
+              AND column_name IN ('document_code', 'clause_path', 'stable_section_id', 'content_hash')
+            """
+        ).fetchall()
+        found = {r["column_name"] for r in (rows or [])}
+        self._has_anchor_cols = {"document_code", "clause_path", "stable_section_id", "content_hash"}.issubset(found)
+        return self._has_anchor_cols
 
     def list_conversations_by_user(self, user_id: str) -> list[dict[str, Any]]:
         with self.pool.connection() as conn:
@@ -88,8 +105,13 @@ class ConversationRepository:
                 return []
 
             msg_ids = [m["id"] for m in msgs]
+            extra_select = (
+                "document_code, clause_path, stable_section_id, content_hash,"
+                if self._citation_has_anchor_cols(conn)
+                else "NULL::text AS document_code, NULL::text AS clause_path, section_id AS stable_section_id, NULL::text AS content_hash,"
+            )
             citations = conn.execute(
-                """
+                f"""
                 SELECT
                     message_id::text AS message_id,
                     document_id::text AS doc_id,
@@ -99,6 +121,7 @@ class ConversationRepository:
                     excerpt,
                     chunk_id,
                     section_id,
+                    {extra_select}
                     COALESCE(document_version, 1) AS document_version,
                     COALESCE(source_kind, 'LEGACY_UNKNOWN') AS source_kind,
                     sheet_name,
@@ -244,35 +267,70 @@ class ConversationRepository:
             ).fetchone()
 
             assert assistant_msg is not None
+            has_anchors = self._citation_has_anchor_cols(conn)
             saved_citations = []
             for cit in assistant_payload.get("citations") or []:
-                conn.execute(
-                    """
-                    INSERT INTO conversations.citations (
-                        message_id, document_id, doc_title, location, preview, excerpt,
-                        chunk_id, section_id, document_version, source_kind,
-                        sheet_name, row_start, row_end, page_number, access_scope
+                if has_anchors:
+                    conn.execute(
+                        """
+                        INSERT INTO conversations.citations (
+                            message_id, document_id, doc_title, location, preview, excerpt,
+                            chunk_id, section_id, document_code, clause_path, stable_section_id, content_hash,
+                            document_version, source_kind,
+                            sheet_name, row_start, row_end, page_number, access_scope
+                        )
+                        VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            assistant_msg["id"],
+                            cit["docId"],
+                            cit["docTitle"],
+                            cit["location"],
+                            cit["preview"],
+                            cit["excerpt"],
+                            cit.get("chunkId"),
+                            cit.get("sectionId"),
+                            cit.get("documentCode"),
+                            cit.get("clausePath"),
+                            cit.get("stableSectionId") or cit.get("sectionId"),
+                            cit.get("contentHash"),
+                            int(cit.get("documentVersion") or 1),
+                            cit.get("sourceKind") or "LEGACY_UNKNOWN",
+                            cit.get("sheetName"),
+                            cit.get("rowStart"),
+                            cit.get("rowEnd"),
+                            cit.get("pageNumber"),
+                            cit.get("accessScope"),
+                        ),
                     )
-                    VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        assistant_msg["id"],
-                        cit["docId"],
-                        cit["docTitle"],
-                        cit["location"],
-                        cit["preview"],
-                        cit["excerpt"],
-                        cit.get("chunkId"),
-                        cit.get("sectionId"),
-                        int(cit.get("documentVersion") or 1),
-                        cit.get("sourceKind") or "LEGACY_UNKNOWN",
-                        cit.get("sheetName"),
-                        cit.get("rowStart"),
-                        cit.get("rowEnd"),
-                        cit.get("pageNumber"),
-                        cit.get("accessScope"),
-                    ),
-                )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO conversations.citations (
+                            message_id, document_id, doc_title, location, preview, excerpt,
+                            chunk_id, section_id, document_version, source_kind,
+                            sheet_name, row_start, row_end, page_number, access_scope
+                        )
+                        VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            assistant_msg["id"],
+                            cit["docId"],
+                            cit["docTitle"],
+                            cit["location"],
+                            cit["preview"],
+                            cit["excerpt"],
+                            cit.get("chunkId"),
+                            cit.get("sectionId"),
+                            int(cit.get("documentVersion") or 1),
+                            cit.get("sourceKind") or "LEGACY_UNKNOWN",
+                            cit.get("sheetName"),
+                            cit.get("rowStart"),
+                            cit.get("rowEnd"),
+                            cit.get("pageNumber"),
+                            cit.get("accessScope"),
+                        ),
+                    )
                 saved_citations.append(cit)
 
             conn.execute(

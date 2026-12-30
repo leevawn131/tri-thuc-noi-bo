@@ -194,6 +194,11 @@ def test_qdrant_error_unknown_and_missing_fingerprint_not_blind_reembed():
 
 
 def test_apply_plan_refuses_missing_backup_empty_allowlist_and_tampered_checksum(tmp_path: Path):
+    import hashlib
+
+    def _sha(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
     # 1. Missing safety flags
     ns = SimpleNamespace(
         apply=False, plan_file="", backup_manifest="", confirm_env="",
@@ -202,35 +207,103 @@ def test_apply_plan_refuses_missing_backup_empty_allowlist_and_tampered_checksum
     with pytest.raises(SystemExit):
         upgrade_mod.apply_plan(ns)
 
+    # Prepare full valid backup files
+    pg_dump = tmp_path / "pg.dump"
+    pg_dump.write_bytes(b"PGDMP-binary")
+    q_snap = tmp_path / "col.snapshot"
+    q_snap.write_bytes(b"QDRANT-binary-snapshot")
+    q_json = tmp_path / "qdrant_snapshot.json"
+    q_json.write_text('{"result":{"name":"snap"}}', encoding="utf-8")
+    minio_tar = tmp_path / "minio.tar.gz"
+    minio_tar.write_bytes(b"MINIO-tar-gz")
+
+    valid_manifest = tmp_path / "backup_valid.json"
+    valid_manifest.write_text(json.dumps({
+        "restore_verified": True,
+        "files": [
+            {"kind": "postgres_dump", "path": str(pg_dump), "sha256": _sha(pg_dump)},
+            {"kind": "qdrant_snapshot", "path": str(q_snap), "sha256": _sha(q_snap)},
+            {"kind": "minio_backup", "path": str(minio_tar), "sha256": _sha(minio_tar)},
+        ],
+    }), encoding="utf-8")
+
+    # Reject .json masquerading as qdrant_snapshot
+    bad_q_manifest = tmp_path / "backup_json_snap.json"
+    bad_q_manifest.write_text(json.dumps({
+        "restore_verified": True,
+        "files": [
+            {"kind": "postgres_dump", "path": str(pg_dump), "sha256": _sha(pg_dump)},
+            {"kind": "qdrant_snapshot", "path": str(q_json), "sha256": _sha(q_json)},
+            {"kind": "minio_backup", "path": str(minio_tar), "sha256": _sha(minio_tar)},
+        ],
+    }), encoding="utf-8")
+    with pytest.raises(SystemExit, match="snapshot"):
+        upgrade_mod._verify_backup_manifest(str(bad_q_manifest))
+
+    # Reject restore_verified=False
+    unverified_manifest = tmp_path / "backup_unverified.json"
+    unverified_manifest.write_text(json.dumps({
+        "restore_verified": False,
+        "files": [
+            {"kind": "postgres_dump", "path": str(pg_dump), "sha256": _sha(pg_dump)},
+            {"kind": "qdrant_snapshot", "path": str(q_snap), "sha256": _sha(q_snap)},
+            {"kind": "minio_backup", "path": str(minio_tar), "sha256": _sha(minio_tar)},
+        ],
+    }), encoding="utf-8")
+    with pytest.raises(SystemExit, match="restore_verified"):
+        upgrade_mod._verify_backup_manifest(str(unverified_manifest))
+
     # 2. Tampered plan checksum
     plan_file = tmp_path / "plan.json"
-    backup_data = tmp_path / "pg.dump"
-    backup_data.write_bytes(b"backup-content")
-    backup_manifest = tmp_path / "backup.json"
-    backup_manifest.write_text(json.dumps({"files": [{"path": str(backup_data)}]}), encoding="utf-8")
+    head_sha = upgrade_mod._git_head_sha()
     plan_file.write_text(json.dumps({
-        "manifest_checksum": "m1", "git_commit": "abc", "config_version": "v2",
+        "manifest_checksum": "m1", "git_commit": head_sha, "config_version": "v2",
         "plan_checksum": "BAD_CHECKSUM", "apply_allowed": True,
-        "target": {"postgres_db": "knowdesk_ai_test"},
+        "target": {"postgres_db": "knowdesk_ai_test", "qdrant_collection": "col_test"},
         "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
     }), encoding="utf-8")
     ns_bad = SimpleNamespace(
-        apply=True, plan_file=str(plan_file), backup_manifest=str(backup_manifest),
+        apply=True, plan_file=str(plan_file), backup_manifest=str(valid_manifest),
         confirm_env="knowdesk_ai_test", doc_ids="d1", allow_ids_file=None,
+        qdrant_collection="col_test",
         postgres_dsn="postgresql://u:p@localhost:15432/knowdesk_ai_test",
     )
     with pytest.raises(SystemExit, match="plan_checksum"):
         upgrade_mod.apply_plan(ns_bad)
 
-    # 3. Empty allowlist MUST be rejected even with valid plan checksum
-    good_cs = upgrade_mod._canonical_sha256({
-        "manifest_checksum": "m1", "git_commit": "abc", "config_version": "v2",
+    # 3. Stale git_commit plan MUST be refused!
+    stale_cs = upgrade_mod._canonical_sha256({
+        "manifest_checksum": "m1", "git_commit": "00000000deadbeef", "config_version": "v2",
         "actions": [("d1", "PAYLOAD_ONLY", [])],
     })
     plan_file.write_text(json.dumps({
-        "manifest_checksum": "m1", "git_commit": "abc", "config_version": "v2",
+        "manifest_checksum": "m1", "git_commit": "00000000deadbeef", "config_version": "v2",
+        "plan_checksum": stale_cs, "apply_allowed": True,
+        "target": {"postgres_db": "knowdesk_ai_test", "qdrant_collection": "col_test"},
+        "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
+    }), encoding="utf-8")
+    with pytest.raises(SystemExit, match="commit"):
+        upgrade_mod.apply_plan(ns_bad)
+
+    # 4. Collection mismatch MUST be refused!
+    good_cs = upgrade_mod._canonical_sha256({
+        "manifest_checksum": "m1", "git_commit": head_sha, "config_version": "v2",
+        "actions": [("d1", "PAYLOAD_ONLY", [])],
+    })
+    plan_file.write_text(json.dumps({
+        "manifest_checksum": "m1", "git_commit": head_sha, "config_version": "v2",
         "plan_checksum": good_cs, "apply_allowed": True,
-        "target": {"postgres_db": "knowdesk_ai_test"},
+        "target": {"postgres_db": "knowdesk_ai_test", "qdrant_collection": "other_col"},
+        "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
+    }), encoding="utf-8")
+    with pytest.raises(SystemExit, match="collection"):
+        upgrade_mod.apply_plan(ns_bad)
+
+    # 5. Empty allowlist MUST be rejected even with valid plan checksum & matching HEAD
+    plan_file.write_text(json.dumps({
+        "manifest_checksum": "m1", "git_commit": head_sha, "config_version": "v2",
+        "plan_checksum": good_cs, "apply_allowed": True,
+        "target": {"postgres_db": "knowdesk_ai_test", "qdrant_collection": "col_test"},
         "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
     }), encoding="utf-8")
     ns_empty = SimpleNamespace(**{**vars(ns_bad), "doc_ids": ""})
@@ -351,3 +424,117 @@ def test_ai_summary_missing_section_id_is_keep_as_is_and_circuit_breaker_90pct()
     assert act_scan == "RELATIONS_ONLY"
     assert "REQUIRES_MIGRATION_005" in flags_scan
     assert est_scan["point_writes"] == 0
+
+
+def test_dual_detector_sets_both_sub_actions_in_single_primary_bucket():
+    dual_text = (
+        "Căn cứ Quyết định số 100/QĐ-TEST ngày 01/01/2024.\n"
+        "Điều 1. Sửa đổi Điều 2 của Quyết định số 100/QĐ-TEST thành 450.000 đồng/tín chỉ.\n"
+        "1. Khoản một.\n"
+    )
+    act, _r, _f, subs, est = upgrade_mod.classify_document(
+        _clean_doc("dual-doc"),
+        sections=[_clean_sec("dual-doc", heading="2", content=dual_text)],
+        qdrant_points=[_clean_pt("dual-doc")],
+        qdrant_status="ok",
+        minio_exists=True,
+        has_duplicate_hash=False,
+        expected_provider="ollama",
+        expected_model="qwen3-embedding:4b",
+        schema_has_004=True,
+        schema_has_005=True,
+        scan_relations=True,
+        scan_structure=True,
+    )
+    assert act == "RELATIONS_ONLY"
+    assert subs == ["RELATIONS_ONLY", "STRUCTURE_ONLY"]
+    assert est["point_writes"] == 0
+    assert est["chunks_to_embed"] == 0
+
+
+def test_verify_against_baseline_667_table_catches_all_tampering_and_unverified(tmp_path: Path, monkeypatch):
+    def _make_report(override_idx=None, override_fn=None, drop_idx=None, unverified=None):
+        items = []
+        protected = []
+        for i in range(667):
+            if drop_idx is not None and i == drop_idx:
+                continue
+            did = f"doc-{i:04d}"
+            protected.append(did)
+            it = {
+                "document_id": did,
+                "status": "INDEXED",
+                "workflow_status": "PUBLISHED",
+                "review_status": "APPROVED",
+                "version_number": 1,
+                "active_index_version": 1,
+                "pending_index_version": None,
+                "access_scope": "ALL",
+                "minio_bucket": "knowdesk-documents",
+                "minio_object_key": f"{did}/source.pdf",
+                "minio_exists": True,
+                "minio_etag": f"etag-{i}",
+                "file_size_bytes": 1000,
+                "content_hash": f"ch-{i}",
+                "section_hashes": [[f"s-{i}", f"sh-{i}", "EXTRACTED_TEXT"]],
+                "manual_locked_fields": [],
+                "sections_manually_edited": False,
+                "qdrant_point_count": 1,
+                "qdrant_points_by_version": {"1": 1},
+                "active_point_ids": [f"pt-{i}"],
+                "staged_point_ids": [],
+                "active_serving_versions": [1],
+                "point_digests": {f"pt-{i}": f"pd-{i}"},
+            }
+            if override_idx == i and override_fn:
+                override_fn(it)
+            items.append(it)
+        return {
+            "totals": {"documents": len(items), "qdrant_points": sum(x["qdrant_point_count"] for x in items)},
+            "protected_ids": protected,
+            "items": items,
+            "action_counts": {"KEEP_AS_IS": len(items)},
+            "unverified_components": unverified or [],
+        }
+
+    baseline_path = tmp_path / "baseline_667.json"
+    baseline_path.write_text(json.dumps(_make_report()), encoding="utf-8")
+
+    # 1. No change, all components verified -> PASS
+    monkeypatch.setattr(upgrade_mod, "collect_inventory", lambda _a: _make_report())
+    r_ok = upgrade_mod.verify_against_baseline(SimpleNamespace(baseline_manifest=str(baseline_path)))
+    assert r_ok["ok"] is True
+
+    # 2. Missing 1 ID -> FAIL
+    monkeypatch.setattr(upgrade_mod, "collect_inventory", lambda _a: _make_report(drop_idx=10))
+    r_miss = upgrade_mod.verify_against_baseline(SimpleNamespace(baseline_manifest=str(baseline_path)))
+    assert r_miss["ok"] is False
+
+    # 3. Same 667 IDs but content_hash changed out-of-plan -> FAIL
+    monkeypatch.setattr(upgrade_mod, "collect_inventory", lambda _a: _make_report(override_idx=5, override_fn=lambda x: x.update({"content_hash": "TAMPERED"})))
+    r_hash = upgrade_mod.verify_against_baseline(SimpleNamespace(baseline_manifest=str(baseline_path)))
+    assert r_hash["ok"] is False
+    assert any("doc-0005" in iss for iss in r_hash["issues"])
+
+    # 4. Same 667 IDs but access_scope changed out-of-plan -> FAIL
+    monkeypatch.setattr(upgrade_mod, "collect_inventory", lambda _a: _make_report(override_idx=7, override_fn=lambda x: x.update({"access_scope": "ADMIN_ONLY"})))
+    r_perm = upgrade_mod.verify_against_baseline(SimpleNamespace(baseline_manifest=str(baseline_path)))
+    assert r_perm["ok"] is False
+    assert any("doc-0007" in iss for iss in r_perm["issues"])
+
+    # 5. Same 667 IDs but 1 doc lost vector OR swapped point ID (-1 + 1) -> FAIL
+    monkeypatch.setattr(upgrade_mod, "collect_inventory", lambda _a: _make_report(override_idx=9, override_fn=lambda x: x.update({"qdrant_point_count": 0, "active_point_ids": [], "active_serving_versions": [], "point_digests": {}})))
+    r_vec = upgrade_mod.verify_against_baseline(SimpleNamespace(baseline_manifest=str(baseline_path)))
+    assert r_vec["ok"] is False
+    assert any("doc-0009" in iss for iss in r_vec["issues"])
+
+    monkeypatch.setattr(upgrade_mod, "collect_inventory", lambda _a: _make_report(override_idx=9, override_fn=lambda x: x.update({"active_point_ids": ["pt-SWAPPED"], "point_digests": {"pt-SWAPPED": "pd-9"}})))
+    r_swap = upgrade_mod.verify_against_baseline(SimpleNamespace(baseline_manifest=str(baseline_path)))
+    assert r_swap["ok"] is False
+    assert any("doc-0009" in iss for iss in r_swap["issues"])
+
+    # 6. Qdrant or MinIO unverified -> FAIL
+    for comp in ("qdrant", "minio"):
+        monkeypatch.setattr(upgrade_mod, "collect_inventory", lambda _a, c=comp: _make_report(unverified=[c]))
+        r_unv = upgrade_mod.verify_against_baseline(SimpleNamespace(baseline_manifest=str(baseline_path)))
+        assert r_unv["ok"] is False, f"{comp} unverified must fail verify!"

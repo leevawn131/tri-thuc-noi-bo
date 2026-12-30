@@ -7,7 +7,7 @@ from app.services.structure_analyzer import normalize_clause_key_from_path, norm
 
 RULE_VERSION = "v1"
 
-_CODE_PATTERN = r"(\d{1,5}[A-Za-z]?\s*/\s*[A-ZĐÂĂÊÔƠƯ][A-ZĐÂĂÊÔƠƯ0-9._-]*(?:\s*-\s*[A-ZĐÂĂÊÔƠƯ0-9._-]+)*)"
+_CODE_PATTERN = r"(\d{1,5}[A-Za-z]?\s*/\s*[A-ZĐÂĂÊÔƠƯ][A-ZĐÂĂÊÔƠƯ0-9_-]*(?:\s*-\s*[A-ZĐÂĂÊÔƠƯ0-9_-]+)*(?:\.[A-ZĐÂĂÊÔƠƯ0-9_-]+)*)"
 _DATE_TEXT_RE = re.compile(
     r"ng[àa]y\s+(\d{1,2})\s*(?:th[áa]ng\s+(\d{1,2})\s*n[ăa]m\s+(\d{4})|[/-]\s*(\d{1,2})\s*[/-]\s*(\d{4}))",
     flags=re.IGNORECASE,

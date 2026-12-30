@@ -2,28 +2,63 @@
 
 > **NGUYÊN TẮC AN TOÀN TUYỆT ĐỐI:** Không chạy migration, `apply`, `rollback` hoặc khởi động lại `document-service` trên kho thật (`knowdesk_ai` / `knowdesk_documents_qwen3_4b`) khi chưa có sao lưu đã kiểm chứng, bản kế hoạch đã duyệt và phạm vi ID tường minh.
 
-## 1. Sao lưu nhất quán trước khi duyệt nâng cấp
+## 1. Sao lưu nhất quán & diễn tập khôi phục trước khi duyệt nâng cấp
+
+> **CẢNH BÁO:** Không dùng `docker exec -t` khi xuất dump nhị phân PostgreSQL (TTY làm hỏng luồng byte `\n` -> `\r\n`). Phản hồi JSON khi tạo snapshot Qdrant **chỉ là mô tả**, bắt buộc phải tải tệp `.snapshot` nhị phân về máy độc lập và phục hồi thử trên môi trường cô lập.
 
 ```bash
 BACKUP_DIR="data/backups/$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$BACKUP_DIR"
 
-# 1) PostgreSQL dump (chạy chỉ đọc, không khóa ghi lâu)
-docker exec -t knowdesk-postgres pg_dump -U knowdesk -d knowdesk_ai -Fc > "$BACKUP_DIR/knowdesk_ai.dump"
+# 1) PostgreSQL dump nhị phân KHÔNG dùng TTY (-i thay vì -t)
+docker exec -i knowdesk-postgres pg_dump -U knowdesk -d knowdesk_ai -Fc > "$BACKUP_DIR/knowdesk_ai.dump"
 
-# 2) Qdrant snapshot cho collection hiện hành
-curl -sS -X POST "http://localhost:6333/collections/knowdesk_documents_qwen3_4b/snapshots" > "$BACKUP_DIR/qdrant_snapshot.json"
+# 2) Qdrant snapshot: tạo -> lấy tên tệp -> tải tệp nhị phân .snapshot thật!
+QDRANT_URL="http://localhost:6333"
+QDRANT_COL="knowdesk_documents_qwen3_4b"
+SNAP_NAME=$(curl -sfS -X POST "${QDRANT_URL}/collections/${QDRANT_COL}/snapshots" \
+  | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['name'])")
+curl -sfS -L "${QDRANT_URL}/collections/${QDRANT_COL}/snapshots/${SNAP_NAME}" \
+  -o "$BACKUP_DIR/${QDRANT_COL}.snapshot"
 
 # 3) Sao lưu cấu hình (KHÔNG commit .env)
 cp .env "$BACKUP_DIR/.env.bak"
 cp docker-compose.yml "$BACKUP_DIR/docker-compose.yml.bak"
 
 # 4) Sao lưu MinIO chỉ đọc
-docker run --rm -v tri-thuc-noi-bo_minio_data:/src:ro -v "$(pwd)/$BACKUP_DIR:/dst" alpine tar -czf /dst/minio_data.tar.gz -C /src .
+docker run --rm -v tri-thuc-noi-bo_minio_data:/src:ro -v "$(pwd)/$BACKUP_DIR:/dst" alpine \
+  tar -czf /dst/minio_data.tar.gz -C /src .
 
-# 5) Lập backup_manifest.json có checksum thật cho --backup-manifest
-sha256sum "$BACKUP_DIR/knowdesk_ai.dump" "$BACKUP_DIR/qdrant_snapshot.json" "$BACKUP_DIR/minio_data.tar.gz"
+# 5) Diễn tập khôi phục trên hạ tầng CÔ LẬP (VD: knowdesk-test: 15432 / 16333 / 19000)
+# 5a) PostgreSQL restore thử bằng pg_restore (--exit-on-error)
+docker exec -i knowdesk-test-postgres pg_restore -U knowdesk -d knowdesk_ai_test \
+  --clean --if-exists --exit-on-error < "$BACKUP_DIR/knowdesk_ai.dump"
+
+# 5b) Qdrant upload & khôi phục thử .snapshot vào collection kiểm thử khác
+curl -sfS -X POST "http://localhost:16333/collections/knowdesk_restore_check/snapshots/upload?priority=snapshot" \
+  -F "snapshot=@$BACKUP_DIR/${QDRANT_COL}.snapshot"
+
+# 5c) MinIO giải nén kiểm thử & đối chiếu SHA-256 từng object gốc
+mkdir -p /tmp/knowdesk_minio_restore_check
+tar -xzf "$BACKUP_DIR/minio_data.tar.gz" -C /tmp/knowdesk_minio_restore_check
+
+# 6) Lập backup_manifest.json có checksum thật & restore_verified=true (chỉ đặt true SAU khi bước 5 đạt!)
+# Cấu trúc bắt buộc cho --backup-manifest:
+# {
+#   "restore_verified": true,
+#   "verified_at": "<ISO8601>",
+#   "files": [
+#     {"kind": "postgres_dump", "path": ".../knowdesk_ai.dump", "sha256": "..."},
+#     {"kind": "qdrant_snapshot", "path": ".../<col>.snapshot", "sha256": "..."},
+#     {"kind": "minio_backup", "path": ".../minio_data.tar.gz", "sha256": "..."}
+#   ]
+# }
+sha256sum "$BACKUP_DIR/knowdesk_ai.dump" "$BACKUP_DIR/${QDRANT_COL}.snapshot" "$BACKUP_DIR/minio_data.tar.gz"
 ```
+
+Tham khảo chính thức:
+- [Qdrant Snapshots](https://qdrant.tech/documentation/snapshots/)
+- [PostgreSQL pg_restore](https://www.postgresql.org/docs/current/app-pgrestore.html)
 
 ## 2. Lệnh kiểm kê & lập kế hoạch CHỈ ĐỌC (`--dry-run` mặc định)
 

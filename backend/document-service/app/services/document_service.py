@@ -20,6 +20,7 @@ from app.schemas.document import (
     CheckAccessRequest,
     CheckAccessResponse,
     CreateRelationRequest,
+    ClearPendingCutoverRequest,
     DocumentAccessStatus,
     DocumentExcerptResponse,
     DocumentRelationDTO,
@@ -32,6 +33,7 @@ from app.schemas.document import (
     InternalSectionDTO,
     LexicalSearchRequest,
     LexicalSearchResponse,
+    PrepareIndexCutoverRequest,
     ProcessingLogDTO,
     ProcessingResultUpdate,
     ResolveEffectiveRequest,
@@ -50,11 +52,14 @@ from app.schemas.document import (
     parse_iso_date,
 )
 from app.services.effective_resolver import (
+    classify_section_against_changes,
     resolve_effective_state,
+    section_clause_keys,
     select_relevant_primary_sections,
     topic_conflict_key,
 )
 from app.services.relation_service import (
+    EFFECTIVE_IMPACT_TYPES,
     detect_supersede_cycle,
     evidence_hash,
     filter_relations_for_user,
@@ -193,7 +198,22 @@ def _section_to_dto(s: dict[str, Any]) -> DocumentSectionDTO:
     )
 
 
-def _relation_to_dto(r: dict[str, Any]) -> DocumentRelationDTO:
+def _relation_to_dto(r: dict[str, Any], docs_by_id: dict[str, dict[str, Any]] | None = None) -> DocumentRelationDTO:
+    cand_ids = list(r.get("candidate_target_ids") or [])
+    cand_targets: list[dict[str, Any]] = []
+    if docs_by_id and cand_ids:
+        for cid in cand_ids:
+            d = docs_by_id.get(cid)
+            if d:
+                cand_targets.append(
+                    {
+                        "id": d["id"],
+                        "title": d.get("title") or "",
+                        "documentCode": d.get("document_code"),
+                        "issuedDate": format_iso_date(d.get("issued_date")),
+                        "issuingBody": d.get("issuing_body"),
+                    }
+                )
     return DocumentRelationDTO(
         id=str(r["id"]),
         sourceDocumentId=str(r["source_document_id"]),
@@ -217,7 +237,8 @@ def _relation_to_dto(r: dict[str, Any]) -> DocumentRelationDTO:
         targetClausePath=r.get("target_clause_path"),
         targetNormClauseKey=r.get("target_norm_clause_key"),
         targetScope=r.get("target_scope") or "DOCUMENT",
-        candidateTargetIds=list(r.get("candidate_target_ids") or []),
+        candidateTargetIds=cand_ids,
+        candidateTargets=cand_targets,
         relationType=r["relation_type"],
         replacementText=r.get("replacement_text"),
         replacedPhrase=r.get("replaced_phrase"),
@@ -359,6 +380,32 @@ def _snapshot_doc(row: dict[str, Any]) -> dict[str, Any]:
 
 def _topic_key(row: dict[str, Any]) -> str | None:
     return topic_conflict_key(row)
+
+
+def _validate_relation_approval(rel: dict[str, Any]) -> None:
+    """Enforce strict completeness before approving any relation (especially effective-impact edges)."""
+    if not str(rel.get("evidence_excerpt") or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không thể duyệt quan hệ khi thiếu đoạn trích bằng chứng.",
+        )
+    rel_type = rel.get("relation_type")
+    if rel_type in EFFECTIVE_IMPACT_TYPES:
+        if not rel.get("target_document_id") or rel.get("resolution_status") != "RESOLVED":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Quan hệ tác động hiệu lực phải được ghép đúng một văn bản đích (RESOLVED) trước khi duyệt.",
+            )
+        if (rel.get("target_scope") or "DOCUMENT") == "CLAUSE" and not str(rel.get("target_clause_path") or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Quan hệ phạm vi Điều/Khoản bắt buộc phải ghi rõ Điều/Khoản đích trước khi duyệt.",
+            )
+        if rel_type == "REPLACES_PHRASE" and not str(rel.get("replaced_phrase") or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Quan hệ thay thế cụm từ bắt buộc phải ghi rõ cụm từ bị thay thế trước khi duyệt.",
+            )
 
 
 def _compute_section_hash(heading: str, content: str) -> str:
@@ -624,14 +671,14 @@ class DocumentService:
             )
         if matched is None and content_hash:
             matched = next((s for s in sections if s.get("content_hash") == content_hash), None)
-        if matched is None and location and not section_id:
+        cur_ver = int(row.get("version_number") or 1)
+        if matched is None and location and not section_id and (expected_version is None or int(expected_version) == cur_ver):
             matched = next((s for s in sections if s.get("location") == location), None)
         if matched is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Không tìm thấy đoạn trích gốc khớp định danh (tài liệu có thể đã được chia lại mục hoặc đổi phiên bản).",
             )
-        cur_ver = int(row.get("version_number") or 1)
         v_mismatch = bool(expected_version is not None and int(expected_version) != cur_ver)
         v_status, v_label = compute_validity(
             row.get("effective_from"),
@@ -1266,19 +1313,85 @@ class DocumentService:
         del_state["postgres"] = "deleted"
         return {"deleted": True, "id": doc_id, "deletionState": del_state}
 
+    def _load_bounded_relation_graph(
+        self,
+        seed_doc_ids: list[str],
+        docs_by_id: dict[str, dict[str, Any]],
+        *,
+        max_hops: int = 6,
+        max_docs: int = 25,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Iteratively load multi-hop document relations (e.g., A <- B <- C) within safe bounds."""
+        if not seed_doc_ids or not hasattr(self.repo, "get_relations_for_documents"):
+            return [], False
+        seen_docs: set[str] = set()
+        frontier: list[str] = sorted({did for did in seed_doc_ids if did})
+        rels_by_id: dict[str, dict[str, Any]] = {}
+        anon_rels: list[dict[str, Any]] = []
+        truncated = False
+
+        for _hop in range(max_hops + 1):
+            if not frontier:
+                break
+            if len(seen_docs) + len(frontier) > max_docs:
+                allowed_take = max(0, max_docs - len(seen_docs))
+                if allowed_take < len(frontier):
+                    truncated = True
+                frontier = frontier[:allowed_take]
+            if not frontier:
+                break
+            seen_docs.update(frontier)
+            batch_rels = self.repo.get_relations_for_documents(frontier) or []
+            next_ids: set[str] = set()
+            for r in batch_rels:
+                rid = r.get("id")
+                if rid is not None:
+                    if str(rid) in rels_by_id:
+                        continue
+                    rels_by_id[str(rid)] = r
+                else:
+                    anon_rels.append(r)
+                for end_key in ("source_document_id", "target_document_id"):
+                    eid = r.get(end_key)
+                    if eid and eid not in seen_docs:
+                        next_ids.add(eid)
+            if next_ids:
+                missing_docs = sorted(next_ids - set(docs_by_id.keys()))
+                if missing_docs:
+                    for extra_doc in self.repo.get_documents_by_ids(missing_docs):
+                        docs_by_id[extra_doc["id"]] = extra_doc
+                frontier = sorted(next_ids)
+            else:
+                frontier = []
+
+        if frontier:
+            truncated = True
+        return [*rels_by_id.values(), *anon_rels], truncated
+
     def verify_evidence(self, payload: VerifyEvidenceRequest) -> VerifyEvidenceResponse:
         """Batch authoritative verification for AI/QA before LLM generation & response delivery.
 
         Enforces:
         1. Live RBAC access scopes (canonical policy).
-        2. Workflow eligibility (DRAFT/PENDING_REVIEW/REVOKED never allowed; SUPERSEDED only for historical as_of queries).
-        3. as_of date eligibility (EXPIRED/UPCOMING relative to as_of excluded from active rules).
+        2. Workflow eligibility (DRAFT/PENDING_REVIEW/REVOKED never allowed; SUPERSEDED only for historical queries).
+        3. as_of date eligibility (EXPIRED/UPCOMING relative to as_of excluded unless query intent asks about history or applicability).
         4. Provenance separation: legacy points missing source_kind/section_id MUST reconcile against
            documents.document_sections by ID/location/normalized text or be dropped!
-        5. Summary candidate expansion: summary_candidate_doc_ids expand to authorized primary sections.
-        6. Conflict detection across un-superseded documents sharing the same document_code.
+        5. Summary candidate expansion: summary_candidate_doc_ids expand to authorized primary sections via structure tree.
+        6. Multi-hop clause/whole-doc effective resolution materializing REAL primary sections from amending/superseding docs.
+        7. Mid-cutover safety (pending_index_version mismatch is dropped).
+        8. Conflict detection across un-superseded documents sharing the same document_code.
         """
         as_of = parse_iso_date(payload.as_of_date) if payload.as_of_date else business_today()
+        query_intent = (payload.query_intent or "").strip().upper()
+        is_history_mode = query_intent in {"CHANGE_HISTORY", "COMPARE_TIMELINE"}
+        is_applicability_mode = query_intent == "DOC_APPLICABILITY_CHECK"
+        allow_superseded_flag = bool(is_history_mode or (payload.include_superseded_for_history and query_intent in {"", "CHANGE_HISTORY", "COMPARE_TIMELINE"}))
+        requested_clause_keys = [
+            ck.strip().lower()
+            for ck in ([payload.clause_key] if payload.clause_key else []) + list(payload.clause_keys or [])
+            if ck and str(ck).strip()
+        ]
         temp_user = AuthUser(
             id="verify",
             email="",
@@ -1299,11 +1412,38 @@ class DocumentService:
         rows = self.repo.get_documents_by_ids(all_doc_ids)
         docs_by_id = {r["id"]: r for r in rows}
         sections_cache: dict[str, list[dict[str, Any]]] = {}
+        nodes_cache: dict[str, list[dict[str, Any]]] = {}
 
         def _get_doc_sections(doc_id: str) -> list[dict[str, Any]]:
             if doc_id not in sections_cache:
-                sections_cache[doc_id] = self.repo.get_sections(doc_id)
+                sections_cache[doc_id] = self.repo.get_sections(doc_id) or []
             return sections_cache[doc_id]
+
+        def _get_doc_nodes(doc_id: str) -> list[dict[str, Any]]:
+            if doc_id not in nodes_cache:
+                if hasattr(self.repo, "get_structure_nodes"):
+                    try:
+                        nodes_cache[doc_id] = self.repo.get_structure_nodes(doc_id) or []
+                    except Exception:
+                        nodes_cache[doc_id] = []
+                else:
+                    nodes_cache[doc_id] = []
+            return nodes_cache[doc_id]
+
+        def _nodes_by_section(doc_id: str) -> dict[str, list[dict[str, Any]]]:
+            out: dict[str, list[dict[str, Any]]] = {}
+            for n in _get_doc_nodes(doc_id):
+                sid = n.get("stable_section_id")
+                if sid:
+                    out.setdefault(str(sid), []).append(n)
+            return out
+
+        def _clause_path_for_section(doc_id: str, sec_id: str | None, fallback_heading: str = "") -> str | None:
+            if sec_id:
+                nlist = _nodes_by_section(doc_id).get(str(sec_id)) or []
+                if nlist:
+                    return nlist[0].get("clause_path") or nlist[0].get("display_label") or fallback_heading or None
+            return fallback_heading or None
 
         def _is_doc_eligible(doc: dict[str, Any]) -> tuple[bool, str, str, str]:
             if doc["access_scope"] not in allowed_set:
@@ -1321,15 +1461,92 @@ class DocumentService:
             if v_status == "CONFLICT":
                 return False, "VALIDITY_CONFLICT", v_status, v_label
             if v_status == "EXPIRED":
+                if is_history_mode or is_applicability_mode:
+                    return True, "", v_status, v_label
                 return False, "EXPIRED_AS_OF", v_status, v_label
             if v_status == "UPCOMING":
+                if is_applicability_mode or is_history_mode:
+                    return True, "", v_status, v_label
                 return False, "UPCOMING_AS_OF", v_status, v_label
-            if wf == "SUPERSEDED" and not payload.include_superseded_for_history:
+            if wf == "SUPERSEDED" and not allow_superseded_flag:
                 return False, "SUPERSEDED", v_status, v_label
             return True, "", v_status, v_label
 
+        def _default_role_for_validity(v_status: str, wf: str) -> str:
+            if v_status == "UPCOMING":
+                return "FUTURE_PENDING"
+            if v_status == "EXPIRED":
+                return "HISTORICAL_EXPIRED"
+            if wf == "SUPERSEDED":
+                return "HISTORICAL_SUPERSEDED"
+            return "ACTIVE_PRIMARY"
+
+        def _build_verified_from_section(
+            doc: dict[str, Any],
+            sec: dict[str, Any],
+            *,
+            evidence_role: str,
+            is_mandatory_effect: bool,
+            score: float = 0.85,
+            supersedes_doc_id: str | None = None,
+            condition_note: str | None = None,
+            audience_scope: str | None = None,
+            superseded_subclauses: list[str] | None = None,
+        ) -> dict[str, Any]:
+            doc_id = doc["id"]
+            cur_version = int(doc.get("version_number") or 1)
+            v_status, v_label = compute_validity(
+                doc.get("effective_from"),
+                doc.get("effective_to"),
+                doc.get("validity_note"),
+                validity_mode=doc.get("validity_mode"),
+                today=as_of,
+            )
+            sec_id = sec.get("stable_section_id") or sec.get("id")
+            return {
+                "document_id": doc_id,
+                "doc_title": doc["title"],
+                "document_code": doc.get("document_code"),
+                "document_version": cur_version,
+                "workflow_status": doc.get("workflow_status") or "PUBLISHED",
+                "review_status": doc.get("review_status") or "LEGACY_UNVERIFIED",
+                "validity_status": v_status,
+                "validity_label": v_label,
+                "issued_date": format_iso_date(doc.get("issued_date")),
+                "effective_from": format_iso_date(doc.get("effective_from")),
+                "effective_to": format_iso_date(doc.get("effective_to")),
+                "access_scope": doc["access_scope"],
+                "chunk_id": None,
+                "section_id": sec_id,
+                "stable_section_id": sec_id,
+                "source_kind": sec.get("source_kind") or "EXTRACTED_TEXT",
+                "location": sec.get("location") or "",
+                "heading": sec.get("heading") or "",
+                "display_heading": sec.get("display_heading"),
+                "clause_path": _clause_path_for_section(doc_id, sec_id, sec.get("display_heading") or sec.get("heading") or ""),
+                "content": sec.get("content") or "",
+                "content_hash": sec.get("content_hash"),
+                "sheet_name": sec.get("sheet_name"),
+                "row_start": sec.get("row_start"),
+                "row_end": sec.get("row_end"),
+                "page_number": sec.get("page_number"),
+                "score": score,
+                "rrf_score": None,
+                "vector_score": None,
+                "lexical_score": None,
+                "lanes": ["relation_resolver"],
+                "exact_match": False,
+                "evidence_role": evidence_role,
+                "is_mandatory_effect": is_mandatory_effect,
+                "supersedes_doc_id": supersedes_doc_id,
+                "condition_note": condition_note,
+                "audience_scope": audience_scope,
+                "superseded_subclauses": list(superseded_subclauses or []),
+            }
+
         verified: list[dict[str, Any]] = []
         dropped: list[dict[str, Any]] = []
+        missing_evidence_notices: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, int, str, str]] = set()
 
         for cand in payload.candidates:
@@ -1344,14 +1561,15 @@ class DocumentService:
 
             cur_version = int(doc.get("version_number") or 1)
             cur_index_version = int(doc.get("active_index_version") or 1)
-            # Only drop if index_version is explicitly stale (do NOT make doc vanish right after metadata-only version bump!)
+            pending_idx = doc.get("pending_index_version")
+            if pending_idx is not None and int(pending_idx) != cur_index_version:
+                if cand.index_version is not None and int(cand.index_version) == int(pending_idx):
+                    dropped.append({"document_id": cand.document_id, "reason": "INDEX_CUTOVER_IN_PROGRESS"})
+                    continue
             if cand.index_version is not None and int(cand.index_version) > 1 and int(cand.index_version) != cur_index_version:
                 dropped.append({"document_id": cand.document_id, "reason": "STALE_INDEX_VERSION"})
                 continue
-            if (
-                cand.document_version is not None
-                and int(cand.document_version) > cur_version
-            ):
+            if cand.document_version is not None and int(cand.document_version) > cur_version:
                 dropped.append({"document_id": cand.document_id, "reason": "FUTURE_VERSION"})
                 continue
             if (
@@ -1379,7 +1597,6 @@ class DocumentService:
                     s_norm = _normalize_match_text(s.get("content") or "")
                     if not s_norm or not cand_norm:
                         continue
-                    # Match by content containment (accounting for heading prefix on chunk)
                     if s_norm in cand_norm or cand_norm in s_norm or (len(cand_norm) >= 40 and cand_norm[20:80] in s_norm):
                         matched_sec = s
                         break
@@ -1394,6 +1611,7 @@ class DocumentService:
                 resolved_content = cand.content or matched_sec.get("content") or ""
                 resolved_location = cand.location or matched_sec.get("location") or ""
                 resolved_heading = cand.heading or matched_sec.get("heading") or ""
+                resolved_content_hash = matched_sec.get("content_hash")
                 resolved_sheet = cand.sheet_name or matched_sec.get("sheet_name")
                 resolved_rstart = cand.row_start if cand.row_start is not None else matched_sec.get("row_start")
                 resolved_rend = cand.row_end if cand.row_end is not None else matched_sec.get("row_end")
@@ -1407,6 +1625,14 @@ class DocumentService:
                 resolved_content = cand.content
                 resolved_location = cand.location
                 resolved_heading = cand.heading
+                resolved_content_hash = next(
+                    (
+                        s.get("content_hash")
+                        for s in _get_doc_sections(cand.document_id)
+                        if (s.get("stable_section_id") == resolved_sec_id or s.get("id") == resolved_sec_id)
+                    ),
+                    None,
+                )
                 resolved_sheet = cand.sheet_name
                 resolved_rstart = cand.row_start
                 resolved_rend = cand.row_end
@@ -1422,6 +1648,10 @@ class DocumentService:
                 continue
             seen_keys.add(dedup_key)
 
+            clause_path = cand.clause_path or _clause_path_for_section(
+                cand.document_id, resolved_sec_id, cand.display_heading or resolved_heading
+            )
+            ev_role = _default_role_for_validity(v_status, doc.get("workflow_status") or "PUBLISHED")
             verified.append(
                 {
                     "document_id": cand.document_id,
@@ -1432,26 +1662,37 @@ class DocumentService:
                     "review_status": doc.get("review_status") or "LEGACY_UNVERIFIED",
                     "validity_status": v_status,
                     "validity_label": v_label,
+                    "issued_date": format_iso_date(doc.get("issued_date")),
                     "effective_from": format_iso_date(doc.get("effective_from")),
                     "effective_to": format_iso_date(doc.get("effective_to")),
                     "access_scope": doc["access_scope"],
                     "chunk_id": cand.chunk_id,
                     "section_id": resolved_sec_id,
+                    "stable_section_id": resolved_sec_id,
                     "source_kind": resolved_kind,
                     "location": resolved_location,
                     "heading": resolved_heading,
                     "display_heading": cand.display_heading,
+                    "clause_path": clause_path,
                     "content": resolved_content,
+                    "content_hash": resolved_content_hash,
                     "sheet_name": resolved_sheet,
                     "row_start": resolved_rstart,
                     "row_end": resolved_rend,
                     "page_number": resolved_page,
                     "score": cand.score,
+                    "rrf_score": cand.rrf_score,
+                    "vector_score": cand.vector_score,
+                    "lexical_score": cand.lexical_score,
+                    "lanes": list(cand.lanes or []),
                     "exact_match": bool(cand.exact_match),
+                    "evidence_role": ev_role,
+                    "is_mandatory_effect": ev_role == "FUTURE_PENDING",
+                    "superseded_subclauses": [],
                 }
             )
 
-        # Expand summary-discovered candidate docs using question-aware scoring across ALL primary sections!
+        # Expand summary-discovered candidate docs using question- & structure-aware scoring across ALL primary sections!
         existing_verified_docs = {v["document_id"] for v in verified}
         for doc_id in payload.summary_candidate_doc_ids[:3]:
             if doc_id in existing_verified_docs:
@@ -1467,6 +1708,8 @@ class DocumentService:
                 payload.question,
                 _get_doc_sections(doc_id),
                 limit=4,
+                structure_nodes=_get_doc_nodes(doc_id),
+                clause_keys=requested_clause_keys,
             )
             for s in secs:
                 cur_version = int(doc.get("version_number") or 1)
@@ -1475,36 +1718,18 @@ class DocumentService:
                 if dedup_key in seen_keys:
                     continue
                 seen_keys.add(dedup_key)
-                verified.append(
-                    {
-                        "document_id": doc_id,
-                        "doc_title": doc["title"],
-                        "document_code": doc.get("document_code"),
-                        "document_version": cur_version,
-                        "workflow_status": doc.get("workflow_status") or "PUBLISHED",
-                        "review_status": doc.get("review_status") or "LEGACY_UNVERIFIED",
-                        "validity_status": v_status,
-                        "validity_label": v_label,
-                        "effective_from": format_iso_date(doc.get("effective_from")),
-                        "effective_to": format_iso_date(doc.get("effective_to")),
-                        "access_scope": doc["access_scope"],
-                        "chunk_id": None,
-                        "section_id": sec_id,
-                        "source_kind": s.get("source_kind") or "EXTRACTED_TEXT",
-                        "location": s["location"],
-                        "heading": s["heading"],
-                        "display_heading": s.get("display_heading"),
-                        "content": s["content"],
-                        "content_hash": s.get("content_hash"),
-                        "sheet_name": s.get("sheet_name"),
-                        "row_start": s.get("row_start"),
-                        "row_end": s.get("row_end"),
-                        "page_number": s.get("page_number"),
-                        "score": 0.5,
-                    }
+                ev_role = _default_role_for_validity(v_status, doc.get("workflow_status") or "PUBLISHED")
+                item = _build_verified_from_section(
+                    doc,
+                    s,
+                    evidence_role=ev_role,
+                    is_mandatory_effect=ev_role == "FUTURE_PENDING",
+                    score=0.5,
                 )
+                item["lanes"] = ["summary_expand"]
+                verified.append(item)
 
-        # Clause-level & whole-doc effective relation resolution (RBAC fail-closed on restricted amending docs!)
+        # Multi-hop clause-level & whole-doc effective relation resolution + REAL section materialization!
         effective_states: dict[str, Any] = {}
         chain_truncated = False
         relation_conflicts: list[dict[str, Any]] = []
@@ -1512,42 +1737,323 @@ class DocumentService:
         if settings.enable_clause_effective_resolver and hasattr(self.repo, "get_relations_for_documents"):
             verified_doc_ids = sorted({v["document_id"] for v in verified})
             if verified_doc_ids:
-                rels = self.repo.get_relations_for_documents(verified_doc_ids)
-                # Ensure all linked source/target docs are fetched for permission & date evaluation
-                linked_ids = sorted(
-                    {
-                        *(r["source_document_id"] for r in rels if r.get("source_document_id")),
-                        *(r["target_document_id"] for r in rels if r.get("target_document_id")),
-                    }
-                    - set(docs_by_id.keys())
-                )
-                if linked_ids:
-                    for extra_doc in self.repo.get_documents_by_ids(linked_ids):
-                        docs_by_id[extra_doc["id"]] = extra_doc
+                rels, graph_truncated = self._load_bounded_relation_graph(verified_doc_ids, docs_by_id, max_hops=6, max_docs=25)
                 eff_res = resolve_effective_state(
                     root_doc_ids=verified_doc_ids,
                     docs_by_id=docs_by_id,
                     relations=rels,
                     as_of_date=as_of,
                     allowed_scopes=allowed_set,
-                    clause_key=payload.clause_key,
+                    clause_key=requested_clause_keys[0] if requested_clause_keys else None,
                 )
                 effective_states = eff_res["doc_states"]
-                chain_truncated = bool(eff_res["chain_truncated"])
+                chain_truncated = bool(eff_res["chain_truncated"] or graph_truncated)
                 relation_conflicts = eff_res["conflict_groups"]
 
-                # Suppress chunks whose document/clause was superseded by a restricted doc (ZERO LEAK!)
+                def _materialize_amendment_chain(
+                    by_doc_id: str,
+                    *,
+                    base_doc_id: str,
+                    rel_info: dict[str, Any],
+                    role_label: str,
+                    depth: int = 0,
+                    visited_chain: set[str] | None = None,
+                ) -> tuple[list[dict[str, Any]], bool, bool]:
+                    """Recursively fetch real primary sections from amending/superseding docs (A <- B <- C).
+
+                    Returns (materialized_chunks, withheld_by_restricted, missing_section).
+                    """
+                    seen_c = set(visited_chain or ())
+                    if by_doc_id in seen_c or depth > 6:
+                        return [], False, False
+                    seen_c.add(by_doc_id)
+                    src_doc = docs_by_id.get(by_doc_id)
+                    if not src_doc or src_doc.get("access_scope") not in allowed_set:
+                        return [], True, False
+                    src_state = effective_states.get(by_doc_id) or {}
+                    if src_state.get("withheld_restricted"):
+                        return [], True, False
+
+                    src_secs = _get_doc_sections(by_doc_id)
+                    if not src_secs:
+                        return [], False, True
+
+                    # Check whether src_doc itself is superseded by a deeper doc (e.g., B superseded by C)
+                    if src_state.get("superseded_by"):
+                        deep_items: list[dict[str, Any]] = []
+                        deep_withheld = False
+                        deep_missing = False
+                        for sup in src_state["superseded_by"]:
+                            if sup.get("withheld_restricted"):
+                                deep_withheld = True
+                                continue
+                            di, dw, dm = _materialize_amendment_chain(
+                                sup["by_document_id"],
+                                base_doc_id=by_doc_id,
+                                rel_info=sup,
+                                role_label="SUPERSEDING_PRIMARY",
+                                depth=depth + 1,
+                                visited_chain=seen_c,
+                            )
+                            deep_items.extend(di)
+                            deep_withheld = deep_withheld or dw
+                            deep_missing = deep_missing or dm
+                        if deep_withheld and not is_history_mode:
+                            return [], True, False
+                        if deep_items and not is_history_mode:
+                            return deep_items, False, False
+                        if deep_missing and not is_history_mode:
+                            return [], False, True
+
+                    # Pick real primary sections on src_doc matching the amending clause / question
+                    preferred_sids: set[str] = set()
+                    rel_id = rel_info.get("relation_id")
+                    if rel_id:
+                        matched_rel = next((rr for rr in rels if rr.get("id") == rel_id), None)
+                        if matched_rel and matched_rel.get("source_stable_section_id"):
+                            preferred_sids.add(str(matched_rel["source_stable_section_id"]))
+
+                    is_whole_supersede = role_label == "SUPERSEDING_PRIMARY"
+                    chosen_secs = select_relevant_primary_sections(
+                        payload.question,
+                        src_secs,
+                        limit=3,
+                        structure_nodes=_get_doc_nodes(by_doc_id),
+                        clause_keys=requested_clause_keys if is_whole_supersede else None,
+                        preferred_section_ids=preferred_sids if preferred_sids else None,
+                        require_positive_match=is_whole_supersede,
+                    )
+                    if not chosen_secs:
+                        return [], False, True
+
+                    out_chunks: list[dict[str, Any]] = []
+                    src_nodes_by_sec = _nodes_by_section(by_doc_id)
+                    src_changes = src_state.get("active_clause_changes") or []
+                    for cs in chosen_secs:
+                        cls_status, hit_changes = classify_section_against_changes(
+                            cs, src_changes, structure_nodes_by_section=src_nodes_by_sec
+                        )
+                        if cls_status in {"REPLACED", "PARTIAL"}:
+                            any_withheld = any(hc.get("withheld_restricted") for hc in hit_changes)
+                            if any_withheld:
+                                return [], True, False
+                            deeper_out: list[dict[str, Any]] = []
+                            deeper_missing = False
+                            for hc in hit_changes:
+                                di, dw, dm = _materialize_amendment_chain(
+                                    hc["by_document_id"],
+                                    base_doc_id=by_doc_id,
+                                    rel_info=hc,
+                                    role_label="ACTIVE_AMENDMENT",
+                                    depth=depth + 1,
+                                    visited_chain=seen_c,
+                                )
+                                if dw:
+                                    return [], True, False
+                                if dm:
+                                    deeper_missing = True
+                                deeper_out.extend(di)
+                            if deeper_out:
+                                out_chunks.extend(deeper_out)
+                                if cls_status == "PARTIAL" or is_history_mode:
+                                    out_chunks.append(
+                                        _build_verified_from_section(
+                                            src_doc,
+                                            cs,
+                                            evidence_role="HISTORICAL_BASE" if is_history_mode else "PARTIAL_BASE",
+                                            is_mandatory_effect=True,
+                                            supersedes_doc_id=base_doc_id,
+                                            condition_note=rel_info.get("condition_note"),
+                                            audience_scope=rel_info.get("audience_scope"),
+                                            superseded_subclauses=[hc.get("target_clause_key") for hc in hit_changes if hc.get("target_clause_key")],
+                                        )
+                                    )
+                                continue
+                            if deeper_missing and not is_history_mode:
+                                return [], False, True
+
+                        out_chunks.append(
+                            _build_verified_from_section(
+                                src_doc,
+                                cs,
+                                evidence_role=role_label,
+                                is_mandatory_effect=True,
+                                supersedes_doc_id=base_doc_id,
+                                condition_note=rel_info.get("condition_note"),
+                                audience_scope=rel_info.get("audience_scope"),
+                            )
+                        )
+                    return out_chunks, False, False
+
                 filtered_verified: list[dict[str, Any]] = []
+                materialized_extra: list[dict[str, Any]] = []
+                seen_notice_keys: set[tuple[str, str, str]] = set()
+
+                def _add_notice(doc_id: str, by_doc_id: str | None, ck: str | None, reason: str, msg: str) -> None:
+                    nk = (doc_id, str(by_doc_id or ""), reason)
+                    if nk not in seen_notice_keys:
+                        seen_notice_keys.add(nk)
+                        missing_evidence_notices.append({
+                            "document_id": doc_id,
+                            "by_document_id": by_doc_id,
+                            "clause_key": ck,
+                            "reason": reason,
+                            "message": msg,
+                        })
+
                 for v in verified:
-                    st = effective_states.get(v["document_id"]) or {}
-                    if st.get("withheld_restricted") or st.get("clause_withheld_restricted"):
-                        dropped.append({"document_id": v["document_id"], "reason": "SUPERSEDED_BY_RESTRICTED_DOC"})
-                        continue
+                    vid = v["document_id"]
+                    st = effective_states.get(vid) or {}
                     v["effective_status"] = st.get("effective_status", "ACTIVE")
                     v["active_clause_changes"] = st.get("active_clause_changes") or []
                     v["future_supersedes"] = st.get("future_supersedes") or []
+
+                    if st.get("withheld_restricted"):
+                        dropped.append({"document_id": vid, "reason": "SUPERSEDED_BY_RESTRICTED_DOC"})
+                        continue
+
+                    # 1. Whole-document active supersede (e.g., d100 -> d400 on 2027-01-01)
+                    if st.get("superseded_by"):
+                        sup_chunks: list[dict[str, Any]] = []
+                        sup_withheld = False
+                        sup_missing = False
+                        for sup in st["superseded_by"]:
+                            if sup.get("withheld_restricted"):
+                                sup_withheld = True
+                                continue
+                            sc, sw, sm = _materialize_amendment_chain(
+                                sup["by_document_id"],
+                                base_doc_id=vid,
+                                rel_info=sup,
+                                role_label="SUPERSEDING_PRIMARY",
+                            )
+                            sup_chunks.extend(sc)
+                            sup_withheld = sup_withheld or sw
+                            sup_missing = sup_missing or sm
+                        if sup_withheld:
+                            dropped.append({"document_id": vid, "reason": "SUPERSEDED_BY_RESTRICTED_DOC"})
+                            continue
+                        materialized_extra.extend(sup_chunks)
+                        if is_history_mode:
+                            v["evidence_role"] = "HISTORICAL_SUPERSEDED"
+                            v["is_mandatory_effect"] = True
+                            filtered_verified.append(v)
+                        else:
+                            if not sup_chunks:
+                                dropped.append({"document_id": vid, "reason": "SUPERSEDING_DOC_LACKS_CLAUSE" if sup_missing else "SUPERSEDED_AS_OF"})
+                                _add_notice(
+                                    vid,
+                                    st["superseded_by"][0].get("by_document_id"),
+                                    requested_clause_keys[0] if requested_clause_keys else None,
+                                    "SUPERSEDING_DOC_LACKS_CLAUSE",
+                                    "Văn bản gốc đã hết hiệu lực và văn bản thay thế không có đoạn gốc tương ứng với nội dung được hỏi.",
+                                )
+                            else:
+                                dropped.append({"document_id": vid, "reason": "SUPERSEDED_BY_NEW_DOC"})
+                        continue
+
+                    # 2. Clause-level active amendments (exact/REPLACED vs sub-clause/PARTIAL)
+                    active_changes = st.get("active_clause_changes") or []
+                    if active_changes:
+                        cls_status, hit_changes = classify_section_against_changes(
+                            v,
+                            active_changes,
+                            structure_nodes_by_section=_nodes_by_section(vid),
+                        )
+                        if cls_status in {"REPLACED", "PARTIAL"}:
+                            if any(hc.get("withheld_restricted") for hc in hit_changes):
+                                dropped.append({"document_id": vid, "reason": "SUPERSEDED_BY_RESTRICTED_DOC"})
+                                continue
+                            am_chunks: list[dict[str, Any]] = []
+                            missing_any = False
+                            for hc in hit_changes:
+                                ac, aw, am = _materialize_amendment_chain(
+                                    hc["by_document_id"],
+                                    base_doc_id=vid,
+                                    rel_info=hc,
+                                    role_label="ACTIVE_AMENDMENT",
+                                )
+                                if aw:
+                                    am_chunks = []
+                                    dropped.append({"document_id": vid, "reason": "SUPERSEDED_BY_RESTRICTED_DOC"})
+                                    missing_any = False
+                                    break
+                                if am:
+                                    missing_any = True
+                                    _add_notice(
+                                        vid,
+                                        hc.get("by_document_id"),
+                                        hc.get("target_clause_key"),
+                                        "MISSING_AMENDING_SECTION",
+                                        f"Văn bản sửa đổi {hc.get('by_document_code') or ''} chưa có đoạn văn bản gốc đầy đủ để xác nhận.",
+                                    )
+                                am_chunks.extend(ac)
+                            else:
+                                materialized_extra.extend(am_chunks)
+                                if cls_status == "REPLACED":
+                                    if is_history_mode:
+                                        v["evidence_role"] = "HISTORICAL_BASE"
+                                        v["is_mandatory_effect"] = True
+                                        filtered_verified.append(v)
+                                    else:
+                                        # Drop stale base clause (even if amending doc is missing section!)
+                                        dropped.append({
+                                            "document_id": vid,
+                                            "reason": "MISSING_AMENDING_SECTION" if (missing_any and not am_chunks) else "REPLACED_BY_AMENDMENT",
+                                        })
+                                else:
+                                    # PARTIAL (e.g. Điều 4 khoản 2 amended, Điều 4 khoản 1 still valid!)
+                                    v["evidence_role"] = "HISTORICAL_BASE" if is_history_mode else "PARTIAL_BASE"
+                                    v["is_mandatory_effect"] = True
+                                    v["superseded_subclauses"] = [
+                                        hc.get("target_clause_key") for hc in hit_changes if hc.get("target_clause_key")
+                                    ]
+                                    filtered_verified.append(v)
+                            continue
+                    # Even if this specific chunk is UNAFFECTED, check if the doc-level requested clause is withheld
+                    if st.get("clause_withheld_restricted") and (
+                        not requested_clause_keys
+                        or any(wk == "*" for wk in st.get("withheld_clause_keys") or [])
+                    ):
+                        # Only suppress if this section itself overlaps the withheld clause key
+                        sec_keys = section_clause_keys(v, structure_nodes_by_section=_nodes_by_section(vid))
+                        wkeys = st.get("withheld_clause_keys") or []
+                        if "*" in wkeys or any(
+                            wk == sk or wk.startswith(f"{sk}.") or sk.startswith(f"{wk}.")
+                            for wk in wkeys for sk in sec_keys
+                        ):
+                            dropped.append({"document_id": vid, "reason": "SUPERSEDED_BY_RESTRICTED_DOC"})
+                            continue
+
                     filtered_verified.append(v)
-                verified = filtered_verified
+
+                # Merge materialized amendment/superseding sections cleanly (avoid duplicates, upgrade existing vector hit!)
+                by_merge_key: dict[tuple[str, int, str], dict[str, Any]] = {}
+                final_verified: list[dict[str, Any]] = []
+                for item in filtered_verified:
+                    mk = (item["document_id"], int(item.get("document_version") or 1), str(item.get("section_id") or item.get("location") or ""))
+                    by_merge_key[mk] = item
+                    final_verified.append(item)
+                for extra in materialized_extra:
+                    mk = (extra["document_id"], int(extra.get("document_version") or 1), str(extra.get("section_id") or extra.get("location") or ""))
+                    existing = by_merge_key.get(mk)
+                    if existing is not None:
+                        existing["evidence_role"] = extra["evidence_role"]
+                        existing["is_mandatory_effect"] = True
+                        if extra.get("supersedes_doc_id"):
+                            existing["supersedes_doc_id"] = extra["supersedes_doc_id"]
+                        if extra.get("condition_note") and not existing.get("condition_note"):
+                            existing["condition_note"] = extra["condition_note"]
+                        if extra.get("audience_scope") and not existing.get("audience_scope"):
+                            existing["audience_scope"] = extra["audience_scope"]
+                        if extra.get("superseded_subclauses"):
+                            existing["superseded_subclauses"] = sorted(
+                                set((existing.get("superseded_subclauses") or []) + extra["superseded_subclauses"])
+                            )
+                        continue
+                    by_merge_key[mk] = extra
+                    final_verified.append(extra)
+                verified = final_verified
 
         # Detect un-superseded conflicting active documents sharing (norm_code, issuing_body)
         active_by_topic: dict[str, list[dict[str, Any]]] = {}
@@ -1563,7 +2069,6 @@ class DocumentService:
         for tkey, group_docs in active_by_topic.items():
             if len(group_docs) <= 1:
                 continue
-            # Check pairwise superseding links among these exact docs (not just any unrelated link!)
             group_ids = {d["id"] for d in group_docs}
             has_pairwise_sup = any(
                 d.get("supersedes_document_id") in group_ids
@@ -1586,8 +2091,32 @@ class DocumentService:
             dropped=dropped,
             conflict_groups=conflict_groups,
             effective_states=effective_states,
+            missing_evidence_notices=missing_evidence_notices,
             chain_truncated=chain_truncated,
         )
+
+    def prepare_index_cutover(self, doc_id: str, payload: PrepareIndexCutoverRequest) -> dict[str, Any]:
+        row = self.repo.prepare_index_cutover(
+            doc_id,
+            expected_version=payload.expected_version,
+            pending_index_version=payload.pending_index_version,
+        )
+        if not row:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Phiên bản tài liệu đã thay đổi hoặc tài liệu đã bị thu hồi; hủy kích hoạt chỉ mục.",
+            )
+        return dict(row)
+
+    def clear_pending_cutover(self, doc_id: str, payload: ClearPendingCutoverRequest) -> dict[str, Any]:
+        row = self.repo.clear_pending_index_version(
+            doc_id,
+            pending_index_version=payload.pending_index_version,
+            active_index_version=payload.active_index_version,
+        )
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy tài liệu hoặc pending_index_version không khớp.")
+        return dict(row)
 
     def check_access(self, payload: CheckAccessRequest) -> CheckAccessResponse:
         temp_user = AuthUser(
@@ -1842,8 +2371,8 @@ class DocumentService:
         docs_by_id = {d["id"]: d for d in self.repo.get_documents_by_ids(doc_ids)}
         # Dual-end RBAC filtering (counts ONLY reflect visible relations!)
         visible = filter_relations_for_user(raw_rels, docs_by_id, allowed, user.role)
-        outgoing = [_relation_to_dto(r) for r in visible if r["source_document_id"] == doc_id]
-        incoming = [_relation_to_dto(r) for r in visible if r.get("target_document_id") == doc_id and r["source_document_id"] != doc_id]
+        outgoing = [_relation_to_dto(r, docs_by_id) for r in visible if r["source_document_id"] == doc_id]
+        incoming = [_relation_to_dto(r, docs_by_id) for r in visible if r.get("target_document_id") == doc_id and r["source_document_id"] != doc_id]
         return DocumentRelationsResponse(
             outgoing=outgoing,
             incoming=incoming,
@@ -1903,6 +2432,8 @@ class DocumentService:
         if not payload.targetDocumentId and norm_code:
             res = resolve_relation_target(rel_obj, self.repo.list_all_document_headers(), existing_edges=self.repo.get_relations_for_document(doc_id))
             rel_obj.update(res)
+        if rel_obj["approval_status"] == "APPROVED":
+            _validate_relation_approval(rel_obj)
         self.repo.upsert_relations(doc_id, int(src.get("version_number") or 1), [rel_obj])
         self.repo.record_revision(
             doc_id,
@@ -1964,6 +2495,10 @@ class DocumentService:
             updates["target_norm_code"] = normalize_doc_code_key(payload.targetRawCode) or None
         if "targetClausePath" in fields_set:
             updates["target_norm_clause_key"] = normalize_clause_key(payload.targetClausePath) or None
+        if "evidenceExcerpt" in fields_set and payload.evidenceExcerpt is not None:
+            cleaned_ev = payload.evidenceExcerpt.strip()
+            updates["evidence_excerpt"] = cleaned_ev
+            updates["evidence_hash"] = evidence_hash(cleaned_ev)
         if "effectiveFrom" in fields_set:
             updates["effective_from"] = _parse_optional_date(payload.effectiveFrom, field_label="Hiệu lực từ", strict=True)
         if "effectiveTo" in fields_set:
@@ -1972,6 +2507,8 @@ class DocumentService:
         if payload.action == "approve":
             if user.role not in {"ADMIN", "KNOWLEDGE_MANAGER"}:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Chỉ Quản trị viên hoặc Quản lý tri thức được duyệt quan hệ.")
+            merged_for_check = {**rel, **updates}
+            _validate_relation_approval(merged_for_check)
             updates["approval_status"] = "APPROVED"
             updates["approved_by"] = user.id
             from datetime import datetime, timezone
@@ -2081,6 +2618,8 @@ class DocumentService:
                     "row_start": h.get("row_start"),
                     "row_end": h.get("row_end"),
                     "score": round(lex_score, 3),
+                    "lexical_score": round(lex_score, 3),
+                    "clause_path": h.get("clause_path"),
                     "exact_match": exact_match,
                 }
             )

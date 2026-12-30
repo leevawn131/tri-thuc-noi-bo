@@ -41,12 +41,16 @@ def to_message_dto(row: dict[str, Any], *, redact_info: dict[str, dict[str, Any]
             citations.append(
                 CitationDTO(
                     docId=doc_id,
+                    documentCode=None,
                     docTitle="[Tài liệu đã bị thu hồi hoặc hạn chế quyền]",
+                    clausePath=None,
                     location="[Đã ẩn theo quyền hiện tại]",
                     preview="Nội dung trích dẫn đã được che do quyền truy cập hoặc hiệu lực đã thay đổi.",
                     excerpt="Bạn không còn quyền xem trích đoạn từ tài liệu này.",
                     chunkId=c.get("chunk_id") or c.get("chunkId"),
                     sectionId=c.get("section_id") or c.get("sectionId"),
+                    stableSectionId=None,
+                    contentHash=None,
                     documentVersion=int(c.get("document_version") or c.get("documentVersion") or 1),
                     sourceKind="LEGACY_UNKNOWN",
                     redacted=True,
@@ -56,12 +60,16 @@ def to_message_dto(row: dict[str, Any], *, redact_info: dict[str, dict[str, Any]
             citations.append(
                 CitationDTO(
                     docId=doc_id,
+                    documentCode=c.get("document_code") or c.get("documentCode"),
                     docTitle=c.get("doc_title") or c.get("docTitle") or "",
+                    clausePath=c.get("clause_path") or c.get("clausePath"),
                     location=c["location"],
                     preview=c["preview"],
                     excerpt=c["excerpt"],
                     chunkId=c.get("chunk_id") or c.get("chunkId"),
                     sectionId=c.get("section_id") or c.get("sectionId"),
+                    stableSectionId=c.get("stable_section_id") or c.get("stableSectionId") or c.get("section_id") or c.get("sectionId"),
+                    contentHash=c.get("content_hash") or c.get("contentHash"),
                     documentVersion=int(c.get("document_version") or c.get("documentVersion") or 1),
                     sourceKind=c.get("source_kind") or c.get("sourceKind") or "LEGACY_UNKNOWN",
                     sheetName=c.get("sheet_name") or c.get("sheetName"),

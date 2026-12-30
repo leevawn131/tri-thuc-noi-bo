@@ -28,8 +28,52 @@ import uuid
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROC_SVC_DIR = REPO_ROOT / "backend" / "processing-service"
+DOC_SVC_RELATION_FILE = REPO_ROOT / "backend" / "document-service" / "app" / "services" / "relation_service.py"
 if str(PROC_SVC_DIR) not in sys.path:
     sys.path.insert(0, str(PROC_SVC_DIR))
+
+
+def _load_resolve_relation_target():
+    """Load resolve_relation_target via importlib to avoid app.* namespace clash."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("doc_svc_relation_service_for_upgrade", DOC_SVC_RELATION_FILE)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Không thể nạp relation_service từ {DOC_SVC_RELATION_FILE}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.resolve_relation_target
+
+
+def _scroll_all_doc_points(
+    qclient,
+    collection_name: str,
+    doc_id: str,
+    *,
+    with_vectors: bool = False,
+    page_size: int = 250,
+) -> list[Any]:
+    """Paginate ALL Qdrant points for a document_id (never silently truncate at 1000!)."""
+    from qdrant_client import models as qmodels
+
+    collected: list[Any] = []
+    offset = None
+    doc_filter = qmodels.Filter(
+        must=[qmodels.FieldCondition(key="document_id", match=qmodels.MatchValue(value=doc_id))]
+    )
+    while True:
+        recs, offset = qclient.scroll(
+            collection_name=collection_name,
+            scroll_filter=doc_filter,
+            limit=page_size,
+            offset=offset,
+            with_payload=True,
+            with_vectors=with_vectors,
+        )
+        collected.extend(recs)
+        if offset is None:
+            break
+    return collected
 
 PRIMARY_ACTIONS: tuple[str, ...] = (
     "KEEP_AS_IS",
@@ -370,10 +414,10 @@ def classify_document(
     if missing_source_kind or missing_section_id or missing_workflow or missing_validity_mode:
         estimates["point_writes"] = len(qdrant_points)
         sub_actions.append("PAYLOAD_ONLY")
-        if needs_structure:
-            sub_actions.append("STRUCTURE_ONLY")
         if needs_relations:
             sub_actions.append("RELATIONS_ONLY")
+        if needs_structure:
+            sub_actions.append("STRUCTURE_ONLY")
         reasons.append("Vector hiện có hợp lệ nhưng thiếu trường payload lọc mới (source_kind/workflow_status/validity_mode/section_id)")
         return "PAYLOAD_ONLY", reasons, flags, sub_actions, estimates
 
@@ -382,6 +426,9 @@ def classify_document(
 
     if needs_relations:
         sub_actions.append("RELATIONS_ONLY")
+        if needs_structure:
+            sub_actions.append("STRUCTURE_ONLY")
+            return "RELATIONS_ONLY", ["Phát hiện cả bằng chứng viện dẫn/sửa đổi và cấu trúc điều khoản cần chuẩn hóa; giữ 1 quyết định chính và đủ tác vụ con (0 vector write)"], flags, sub_actions, estimates
         return "RELATIONS_ONLY", ["Có bằng chứng viện dẫn/sửa đổi rõ ràng từ chữ đã lưu; chỉ bổ sung đề xuất quan hệ (0 vector write)"], flags, sub_actions, estimates
 
     if needs_structure:
@@ -421,7 +468,7 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
         for opt in (
             "document_code", "document_type", "issued_date", "effective_from", "effective_to",
             "validity_note", "validity_mode", "workflow_status", "review_status",
-            "version_number", "active_index_version", "content_hash",
+            "version_number", "active_index_version", "pending_index_version", "content_hash",
             "embedding_provider", "embedding_model", "embedding_dim",
             "manual_locked_fields", "sections_manually_edited", "scope_review_required",
             "error_message",
@@ -441,14 +488,18 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
             f"SELECT {', '.join(sec_select)} FROM documents.document_sections ORDER BY document_id, section_order ASC"
         ).fetchall()
 
-        node_doc_ids: set[str] = set()
-        rel_doc_ids: set[str] = set()
+        node_stable_ids_by_doc: dict[str, set[str]] = {}
+        rel_counts_by_doc: dict[str, int] = {}
         if schema_has_005:
-            node_doc_ids = {
-                r["did"] for r in pg_conn.execute("SELECT DISTINCT document_id::text AS did FROM documents.document_structure_nodes").fetchall()
-            }
-            rel_doc_ids = {
-                r["did"] for r in pg_conn.execute("SELECT DISTINCT source_document_id::text AS did FROM documents.document_relations").fetchall()
+            for r in pg_conn.execute(
+                "SELECT document_id::text AS did, stable_node_id FROM documents.document_structure_nodes"
+            ).fetchall():
+                node_stable_ids_by_doc.setdefault(r["did"], set()).add(r["stable_node_id"])
+            rel_counts_by_doc = {
+                r["did"]: int(r["cnt"])
+                for r in pg_conn.execute(
+                    "SELECT source_document_id::text AS did, COUNT(*)::int AS cnt FROM documents.document_relations GROUP BY source_document_id"
+                ).fetchall()
             }
     finally:
         pg_conn.close()
@@ -524,6 +575,7 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
     for d in docs:
         did = d["id"]
         minio_exists: bool | None = None
+        minio_etag: str | None = None
         etag_is_multipart = False
         if minio_client is not None:
             try:
@@ -531,6 +583,7 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
                 minio_exists = True
                 minio_verified_ok += 1
                 etag = str(getattr(stat, "etag", "") or "")
+                minio_etag = etag or None
                 etag_is_multipart = "-" in etag
             except Exception as exc:
                 err_s = str(exc)
@@ -545,6 +598,31 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
         is_dup = bool(doc_hashes.get(did) and hash_counts.get(doc_hashes[did], 0) > 1)
         d_pts = points_by_doc.get(did, [])
         d_secs = secs_by_doc.get(did, [])
+        # Completeness check: compare exact derived stable_node_ids (NEVER skip just because 1 unrelated manual node exists!)
+        struct_complete = False
+        if schema_has_005 and node_stable_ids_by_doc.get(did):
+            try:
+                from app.services.structure_analyzer import build_logical_structure_nodes
+                expected_nodes = build_logical_structure_nodes(did, int(d.get("version_number") or 1), d_secs)
+                expected_ids = {n["stable_node_id"] for n in expected_nodes if n.get("stable_node_id")}
+                if expected_ids and expected_ids.issubset(node_stable_ids_by_doc[did]):
+                    struct_complete = True
+            except Exception:
+                struct_complete = False
+        rel_complete = False
+        if schema_has_005 and rel_counts_by_doc.get(did, 0) > 0:
+            try:
+                from app.services.relation_extractor import extract_relations_from_sections
+                expected_rel_cnt = len(
+                    extract_relations_from_sections(
+                        d_secs,
+                        own_doc_code=d.get("document_code"),
+                        own_effective_from=str(d["effective_from"]) if d.get("effective_from") else None,
+                    )
+                )
+                rel_complete = rel_counts_by_doc[did] >= expected_rel_cnt
+            except Exception:
+                rel_complete = False
         action, reasons, flags, sub_actions, est = classify_document(
             dict(d),
             sections=d_secs,
@@ -557,8 +635,8 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
             expected_dim=args.expected_embedding_dim or qdrant_vector_size,
             schema_has_004=schema_has_004,
             schema_has_005=schema_has_005,
-            has_structure_nodes=did in node_doc_ids,
-            has_relations=did in rel_doc_ids,
+            has_structure_nodes=struct_complete,
+            has_relations=rel_complete,
             scan_relations=bool(getattr(args, "scan_relations", False)),
             scan_structure=bool(getattr(args, "scan_structure", False)),
         )
@@ -574,9 +652,40 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
             total_download_bytes += est["estimated_bytes_download"]
 
         pts_by_ver: dict[str, int] = {}
+        active_point_ids: list[str] = []
+        staged_point_ids: list[str] = []
+        active_serving_versions: set[int] = set()
+        point_digests: dict[str, str] = {}
         for pt in d_pts:
-            vk = str((pt.get("payload") or {}).get("index_version") or 1)
+            pl = pt.get("payload") or {}
+            pt_id = str(pt["id"])
+            vk_int = int(pl.get("index_version") or 1)
+            vk = str(vk_int)
             pts_by_ver[vk] = pts_by_ver.get(vk, 0) + 1
+            is_active = pl.get("is_active_version") is not False
+            if is_active:
+                active_point_ids.append(pt_id)
+                active_serving_versions.add(vk_int)
+            else:
+                staged_point_ids.append(pt_id)
+            point_digests[pt_id] = _canonical_sha256({
+                "index_version": vk_int,
+                "is_active_version": is_active,
+                "access_scope": pl.get("access_scope"),
+                "workflow_status": pl.get("workflow_status"),
+                "source_kind": pl.get("source_kind"),
+                "section_id": pl.get("section_id"),
+                "stable_section_id": pl.get("stable_section_id"),
+                "chunk_hash": pl.get("chunk_hash") or _short_hash(str(pl.get("content") or "")),
+            })[:24]
+        section_hashes = [
+            [
+                str(s.get("stable_section_id") or s.get("id")),
+                str(s.get("content_hash") or _short_hash(str(s.get("content") or ""))),
+                str(s.get("source_kind") or "EXTRACTED_TEXT"),
+            ]
+            for s in d_secs
+        ]
 
         # Redacted item: NO raw document text, NO student info, NO sensitive filenames!
         items.append(
@@ -587,24 +696,35 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
                 "review_status": d.get("review_status") or "LEGACY_UNVERIFIED",
                 "version_number": int(d.get("version_number") or 1),
                 "active_index_version": int(d.get("active_index_version") or 1),
+                "pending_index_version": d.get("pending_index_version"),
                 "access_scope": d["access_scope"],
+                "minio_bucket": d["minio_bucket"],
+                "minio_object_key": d["minio_object_key"],
+                "minio_etag": minio_etag,
                 "file_ext": Path(d.get("original_filename") or "").suffix.lower(),
                 "file_size_bytes": int(d.get("file_size_bytes") or 0),
                 "content_hash": doc_hashes.get(did),
                 "section_count": len(d_secs),
+                "section_hashes": section_hashes,
                 "qdrant_point_count": len(d_pts),
                 "qdrant_points_by_version": pts_by_ver,
+                "active_point_ids": sorted(active_point_ids),
+                "staged_point_ids": sorted(staged_point_ids),
+                "active_serving_versions": sorted(active_serving_versions),
+                "point_digests": point_digests,
                 "embedding_fingerprint": {
                     "provider": d.get("embedding_provider"),
                     "model": d.get("embedding_model"),
                     "dim": d.get("embedding_dim"),
                 },
                 "manual_locked_fields": list(d.get("manual_locked_fields") or []),
+                "sections_manually_edited": bool(d.get("sections_manually_edited", False)),
                 "minio_exists": minio_exists,
                 "etag_is_multipart": etag_is_multipart,
                 "has_existing_error": bool(d.get("error_message")),
                 "primary_action": action,
                 "sub_actions": sub_actions,
+                "auto_apply_allowed": action not in {"METADATA_REVIEW_ONLY", "CONFLICT_OR_DUPLICATE", "SKIP_ACTIVE_JOB", "MISSING_SOURCE_MANUAL", "NEEDS_REVIEW"},
                 "flags": flags,
                 "reasons": reasons,
                 "estimates": est,
@@ -671,6 +791,7 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
         "target": {
             "postgres_db": target_db,
             "qdrant_collection": args.qdrant_collection,
+            "minio_buckets": sorted({it["minio_bucket"] for it in items if it.get("minio_bucket")}),
             "qdrant_vector_size": qdrant_vector_size,
             "schema_has_004": schema_has_004,
             "schema_has_005": schema_has_005,
@@ -787,18 +908,33 @@ def _verify_backup_manifest(manifest_path: str) -> dict[str, Any]:
     if not path.is_file():
         raise SystemExit(f"Từ chối ghi: không tìm thấy backup manifest '{manifest_path}'.")
     data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("restore_verified") is not True:
+        raise SystemExit("Từ chối ghi: backup manifest chưa có 'restore_verified': true sau diễn tập khôi phục cô lập.")
     files = data.get("files") or []
     if not files:
         raise SystemExit("Từ chối ghi: backup manifest không liệt kê tệp sao lưu nào.")
+    kinds_found: set[str] = set()
     for entry in files:
+        kind = str(entry.get("kind") or "").strip().lower()
         fp = Path(entry.get("path", ""))
         if not fp.is_file() or fp.stat().st_size <= 0:
             raise SystemExit(f"Từ chối ghi: tệp sao lưu '{fp}' không tồn tại hoặc rỗng.")
         expected_sha = entry.get("sha256")
-        if expected_sha:
-            h = hashlib.sha256(fp.read_bytes()).hexdigest()
-            if h != expected_sha:
-                raise SystemExit(f"Từ chối ghi: checksum tệp sao lưu '{fp}' không khớp.")
+        if not expected_sha:
+            raise SystemExit(f"Từ chối ghi: tệp sao lưu '{fp}' thiếu sha256 bắt buộc.")
+        h = hashlib.sha256(fp.read_bytes()).hexdigest()
+        if h != expected_sha:
+            raise SystemExit(f"Từ chối ghi: checksum tệp sao lưu '{fp}' không khớp.")
+        if kind == "qdrant_snapshot" or fp.suffix.lower() == ".json":
+            if kind == "qdrant_snapshot" and not fp.name.lower().endswith(".snapshot"):
+                raise SystemExit(
+                    f"Từ chối ghi: snapshot Qdrant '{fp}' phải là tệp nhị phân .snapshot thật (không chấp nhận metadata .json)."
+                )
+        if kind:
+            kinds_found.add(kind)
+    missing_kinds = {"postgres_dump", "qdrant_snapshot", "minio_backup"} - kinds_found
+    if missing_kinds:
+        raise SystemExit(f"Từ chối ghi: backup manifest thiếu thành phần bắt buộc: {sorted(missing_kinds)}.")
     return data
 
 
@@ -854,9 +990,19 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
     target_db = args.postgres_dsn.rsplit("/", 1)[-1].split("?")[0]
     if args.confirm_env != target_db:
         raise SystemExit(f"Từ chối ghi: --confirm-env='{args.confirm_env}' != DB đích '{target_db}'.")
-    if plan.get("target", {}).get("postgres_db") and plan["target"]["postgres_db"] != target_db:
+    plan_target = plan.get("target") or {}
+    if plan_target.get("postgres_db") and plan_target["postgres_db"] != target_db:
         raise SystemExit(
-            f"Từ chối ghi: kế hoạch lập cho môi trường '{plan['target']['postgres_db']}', không khớp '{target_db}'."
+            f"Từ chối ghi: kế hoạch lập cho môi trường '{plan_target['postgres_db']}', không khớp '{target_db}'."
+        )
+    if plan_target.get("qdrant_collection") and plan_target["qdrant_collection"] != args.qdrant_collection:
+        raise SystemExit(
+            f"Từ chối ghi: kế hoạch lập cho collection '{plan_target['qdrant_collection']}', không khớp '{args.qdrant_collection}'."
+        )
+    current_head = _git_head_sha()
+    if plan.get("git_commit") and current_head != "unknown" and plan["git_commit"] != current_head:
+        raise SystemExit(
+            f"Từ chối ghi: kế hoạch lập từ commit cũ '{plan['git_commit']}', HEAD hiện tại là '{current_head}'. Hãy lập kế hoạch mới trên đúng HEAD."
         )
 
     _verify_backup_manifest(args.backup_manifest)
@@ -890,16 +1036,32 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         cp_rows = pg_conn.execute(
-            "SELECT document_id, status, attempts, input_hash FROM documents.upgrade_checkpoints WHERE run_id = %s",
+            "SELECT document_id, status, attempts, input_hash, COALESCE(evidence, '{}'::jsonb) AS evidence FROM documents.upgrade_checkpoints WHERE run_id = %s",
             (run_id,),
         ).fetchall()
         existing_cp = {r["document_id"]: dict(r) for r in cp_rows}
+        # Accumulate prior spent budgets on --resume so restarts NEVER reset limits!
+        if args.resume:
+            for r in cp_rows:
+                prev_spent = (r.get("evidence") or {}).get("spent") or {}
+                for k in spent:
+                    spent[k] += int(prev_spent.get(k) or 0)
+
+        all_headers = pg_conn.execute(
+            """
+            SELECT id::text AS id, title, document_code, issued_date, issuing_body,
+                   access_scope, COALESCE(workflow_status, 'PUBLISHED') AS workflow_status
+            FROM documents.documents
+            """
+        ).fetchall()
+        resolve_rel_target = _load_resolve_relation_target()
 
         candidates = [plan_by_id[did] for did in sorted(allowed_ids)]
 
         for it in candidates:
             did = it["document_id"]
             action = it["primary_action"]
+            sub_actions = list(it.get("sub_actions") or [action])
             cp = existing_cp.get(did)
             if args.retry_failed_only and (not cp or cp["status"] != "FAILED"):
                 skipped += 1
@@ -910,6 +1072,10 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
             if action == "KEEP_AS_IS":
                 skipped += 1
                 details.append({"document_id": did, "action": action, "status": "SKIPPED", "reason": "KEEP_AS_IS"})
+                continue
+            if action in {"METADATA_REVIEW_ONLY", "CONFLICT_OR_DUPLICATE"} or it.get("auto_apply_allowed") is False:
+                skipped += 1
+                details.append({"document_id": did, "action": action, "status": "SKIPPED", "reason": f"EXCLUDED_FROM_AUTO_APPLY:{action}"})
                 continue
             if action not in MUTATING_ACTIONS:
                 skipped += 1
@@ -1008,8 +1174,9 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
                 "sections": [dict(s) for s in secs],
                 "points": [],
                 "created_relation_ids": [],
-                "created_node_count": 0,
+                "created_structure_node_ids": [],
             }
+            doc_spent = {"docs": 1, "ocr_pages": 0, "embed_chunks": 0, "model_calls": 0, "point_writes": 0}
             pg_conn.execute(
                 """
                 INSERT INTO documents.upgrade_checkpoints (
@@ -1029,294 +1196,355 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
                     int(doc["active_index_version"]), int(doc["active_index_version"]),
                     json.dumps(full_prev_state, ensure_ascii=False, default=str),
                     plan.get("plan_checksum"), plan.get("manifest_checksum"), input_hash,
-                    action, args.actor or "operator", "; ".join(it.get("reasons") or []),
+                    ",".join(sub_actions), args.actor or "operator", "; ".join(it.get("reasons") or []),
                 ),
             )
             pg_conn.commit()
 
             processed += 1
             spent["docs"] += 1
+            after_state: dict[str, Any] = {"sub_actions_executed": []}
             try:
-                if action == "PAYLOAD_ONLY":
-                    from qdrant_client import models as qmodels
-
-                    recs, _ = qclient.scroll(
-                        collection_name=args.qdrant_collection,
-                        scroll_filter=qmodels.Filter(
-                            must=[qmodels.FieldCondition(key="document_id", match=qmodels.MatchValue(value=did))]
-                        ),
-                        limit=1000,
-                        with_payload=True,
-                        with_vectors=False,
-                    )
-                    if spent["point_writes"] + len(recs) > budget["point_writes"]:
-                        raise RuntimeError(
-                            f"Vượt ngân sách --max-point-writes ({spent['point_writes']}+{len(recs)} > {budget['point_writes']})."
-                        )
-                    prev_pts = []
-                    for r in recs:
-                        pl = dict(r.payload or {})
-                        prev_pts.append({"id": str(r.id), "payload": pl})
-                        matched_kind = pl.get("source_kind")
-                        matched_sec_id = pl.get("section_id")
-                        if not matched_kind or not matched_sec_id:
-                            p_norm = _normalize_text(str(pl.get("content") or "")).lower()
-                            for s in secs:
-                                s_norm = _normalize_text(str(s.get("content") or "")).lower()
-                                if s_norm and p_norm and (s_norm in p_norm or p_norm in s_norm):
-                                    matched_kind = s.get("source_kind") or "EXTRACTED_TEXT"
-                                    matched_sec_id = s.get("stable_section_id") or s.get("id")
-                                    break
-                        patch = {
-                            "access_scope": doc["access_scope"],
-                            "workflow_status": doc["workflow_status"] or "PUBLISHED",
-                            "review_status": doc["review_status"] or "LEGACY_UNVERIFIED",
-                            "document_version": int(doc["version_number"]),
-                            "index_version": int(doc["active_index_version"]),
-                            "is_active_version": True,
-                            "document_code": doc.get("document_code"),
-                            "issued_date": str(doc["issued_date"]) if doc.get("issued_date") else None,
-                            "effective_from": str(doc["effective_from"]) if doc.get("effective_from") else None,
-                            "effective_to": str(doc["effective_to"]) if doc.get("effective_to") else None,
-                            "validity_mode": doc.get("validity_mode") or "UNKNOWN",
-                        }
-                        if matched_kind:
-                            patch["source_kind"] = matched_kind
-                        if matched_sec_id:
-                            patch["section_id"] = matched_sec_id
-                            patch["stable_section_id"] = matched_sec_id
-                        qclient.set_payload(
-                            collection_name=args.qdrant_collection,
-                            payload=patch,
-                            points=[r.id],
-                            wait=True,
-                        )
-                        spent["point_writes"] += 1
-                    full_prev_state["points"] = prev_pts
-                    after_state = {"updated_points": len(prev_pts)}
-
-                elif action == "METADATA_REVIEW_ONLY":
-                    pg_conn.execute(
-                        "UPDATE documents.documents SET review_status = 'NEEDS_REVIEW', updated_at = NOW() WHERE id::text = %s AND review_status = 'LEGACY_UNVERIFIED'",
-                        (did,),
-                    )
-                    after_state = {"review_status": "NEEDS_REVIEW"}
-
-                elif action == "STRUCTURE_ONLY":
-                    has_tbl = pg_conn.execute(
-                        "SELECT 1 FROM information_schema.tables WHERE table_schema='documents' AND table_name='document_structure_nodes'"
-                    ).fetchone()
-                    if not has_tbl:
-                        raise RuntimeError("Cần áp dụng migration 005 trước khi chạy STRUCTURE_ONLY/RELATIONS_ONLY.")
-                    from app.services.structure_analyzer import build_logical_structure_nodes
-
-                    nodes = build_logical_structure_nodes(did, int(doc["version_number"]), [dict(s) for s in secs])
-                    pg_conn.execute(
-                        "DELETE FROM documents.document_structure_nodes WHERE document_id::text = %s AND version_number = %s",
-                        (did, int(doc["version_number"])),
-                    )
-                    for idx, n in enumerate(nodes, start=1):
-                        pg_conn.execute(
-                            """
-                            INSERT INTO documents.document_structure_nodes (
-                                document_id, version_number, stable_node_id, parent_stable_node_id,
-                                node_type, ordinal_label, clause_path, norm_clause_key,
-                                raw_heading, display_label, stable_section_id,
-                                char_start, char_end, page_start, page_end,
-                                node_order, source_method, confidence
+                for sub_act in sub_actions:
+                    if sub_act == "PAYLOAD_ONLY":
+                        recs = _scroll_all_doc_points(qclient, args.qdrant_collection, did, with_vectors=False)
+                        if spent["point_writes"] + len(recs) > budget["point_writes"]:
+                            raise RuntimeError(
+                                f"Vượt ngân sách --max-point-writes ({spent['point_writes']}+{len(recs)} > {budget['point_writes']})."
                             )
-                            VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            """,
-                            (
-                                did, int(doc["version_number"]), n["stable_node_id"], n.get("parent_stable_node_id"),
-                                n["node_type"], n.get("ordinal_label"), n["clause_path"], n["norm_clause_key"],
-                                n.get("raw_heading"), n["display_label"], n.get("stable_section_id"),
-                                n.get("char_start"), n.get("char_end"), n.get("page_start"), n.get("page_end"),
-                                idx, n.get("source_method", "rule"), float(n.get("confidence", 0.9)),
-                            ),
-                        )
-                    after_state = {"structure_nodes_created": len(nodes)}
-
-                elif action == "RELATIONS_ONLY":
-                    has_tbl = pg_conn.execute(
-                        "SELECT 1 FROM information_schema.tables WHERE table_schema='documents' AND table_name='document_relations'"
-                    ).fetchone()
-                    if not has_tbl:
-                        raise RuntimeError("Cần áp dụng migration 005 trước khi chạy STRUCTURE_ONLY/RELATIONS_ONLY.")
-                    from app.services.relation_extractor import extract_relations_from_sections
-
-                    extracted_rels = extract_relations_from_sections(
-                        [dict(s) for s in secs],
-                        own_doc_code=doc.get("document_code"),
-                        own_effective_from=str(doc["effective_from"]) if doc.get("effective_from") else None,
-                    )
-                    inserted = 0
-                    for r in extracted_rels:
-                        cur = pg_conn.execute(
-                            """
-                            INSERT INTO documents.document_relations (
-                                source_document_id, source_version_number, source_stable_section_id,
-                                source_page, source_char_start, source_char_end,
-                                evidence_excerpt, evidence_hash,
-                                target_raw_code, target_norm_code, target_issued_date,
-                                target_clause_path, target_norm_clause_key, target_scope,
-                                relation_type, replacement_text, replaced_phrase,
-                                condition_note, audience_scope, effective_from,
-                                resolution_status, approval_status, confidence,
-                                extraction_method, rule_version, run_id
-                            )
-                            VALUES (
-                                %s::uuid, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s, 'UNRESOLVED', 'PROPOSED', %s, %s, %s, %s
-                            )
-                            ON CONFLICT DO NOTHING
-                            """,
-                            (
-                                did, int(doc["version_number"]), r.get("source_stable_section_id"),
-                                r.get("source_page"), r.get("source_char_start"), r.get("source_char_end"),
-                                r["evidence_excerpt"], r["evidence_hash"],
-                                r.get("target_raw_code"), r.get("target_norm_code"), r.get("target_issued_date"),
-                                r.get("target_clause_path"), r.get("target_norm_clause_key"), r.get("target_scope") or "DOCUMENT",
-                                r["relation_type"], r.get("replacement_text"), r.get("replaced_phrase"),
-                                r.get("condition_note"), r.get("audience_scope"), r.get("effective_from"),
-                                float(r.get("confidence", 0.8)), r.get("extraction_method", "rule"), r.get("rule_version", "v1"),
-                                run_id,
-                            ),
-                        )
-                        inserted += cur.rowcount or 0
-                    after_state = {"relations_inserted": inserted, "candidates_scanned": len(extracted_rels)}
-
-                elif action == "REEMBED_FROM_SECTIONS":
-                    # Staged non-destructive re-embed reusing compatible vectors & keeping old version intact!
-                    from app.services.chunker import build_chunks_from_sections
-                    from qdrant_client import models as qmodels
-                    import httpx
-
-                    chunks = build_chunks_from_sections([dict(s) for s in secs], document_version=int(doc["version_number"]))
-                    if not chunks:
-                        raise RuntimeError("Không tạo được chunk từ sections đã lưu.")
-                    # Fetch existing vectors strictly (never swallow error!)
-                    old_recs, _ = qclient.scroll(
-                        collection_name=args.qdrant_collection,
-                        scroll_filter=qmodels.Filter(
-                            must=[qmodels.FieldCondition(key="document_id", match=qmodels.MatchValue(value=did))]
-                        ),
-                        limit=1000,
-                        with_payload=True,
-                        with_vectors=True,
-                    )
-                    reusable: dict[str, list[float]] = {}
-                    for r in old_recs:
-                        pl = dict(r.payload or {})
-                        vec = list(r.vector) if isinstance(r.vector, (list, tuple)) else None
-                        if (
-                            vec
-                            and pl.get("source_kind") not in {"AI_SUMMARY", "METADATA"}
-                            and pl.get("chunk_hash")
-                            and pl.get("embedding_provider") == args.expected_embedding_provider
-                            and pl.get("embedding_model") == args.expected_embedding_model
-                            and (args.expected_embedding_dim is None or len(vec) == args.expected_embedding_dim)
-                        ):
-                            reusable[pl["chunk_hash"]] = vec
-
-                    missing_idx = [i for i, ch in enumerate(chunks) if ch["chunk_hash"] not in reusable]
-                    if spent["embed_chunks"] + len(missing_idx) > budget["embed_chunks"]:
-                        raise RuntimeError(
-                            f"Vượt ngân sách --max-embed-chunks ({spent['embed_chunks']}+{len(missing_idx)} > {budget['embed_chunks']})."
-                        )
-                    if spent["point_writes"] + len(chunks) > budget["point_writes"]:
-                        raise RuntimeError(
-                            f"Vượt ngân sách --max-point-writes ({spent['point_writes']}+{len(chunks)} > {budget['point_writes']})."
-                        )
-                    if missing_idx and not args.embedding_endpoint:
-                        raise RuntimeError("Cần --embedding-endpoint để tính vector cho các đoạn mới.")
-
-                    vectors_map: dict[int, list[float]] = {
-                        i: reusable[ch["chunk_hash"]] for i, ch in enumerate(chunks) if ch["chunk_hash"] in reusable
-                    }
-                    if missing_idx:
-                        resp = httpx.post(
-                            args.embedding_endpoint,
-                            headers={"X-Internal-Token": args.internal_token} if args.internal_token else {},
-                            json={"texts": [chunks[i]["content"] for i in missing_idx], "input_type": "document"},
-                            timeout=180.0,
-                        )
-                        resp.raise_for_status()
-                        new_vecs = resp.json()["embeddings"]
-                        for i, vec in zip(missing_idx, new_vecs):
-                            vectors_map[i] = vec
-                        spent["embed_chunks"] += len(missing_idx)
-                        spent["model_calls"] += 1
-
-                    new_idx_ver = int(doc["active_index_version"]) + 1
-                    pts = [
-                        qmodels.PointStruct(
-                            id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"knowdesk:{did}:v{new_idx_ver}:{ch['chunk_id']}")),
-                            vector=vectors_map[i],
-                            payload={
-                                "document_id": did,
-                                "doc_title": doc["title"],
-                                "category": doc.get("document_type") or doc.get("category") or "Khác",
+                        prev_pts = []
+                        for r in recs:
+                            pl = dict(r.payload or {})
+                            prev_pts.append({"id": str(r.id), "payload": pl})
+                            matched_kind = pl.get("source_kind")
+                            matched_sec_id = pl.get("section_id")
+                            if not matched_kind or not matched_sec_id:
+                                p_norm = _normalize_text(str(pl.get("content") or "")).lower()
+                                for s in secs:
+                                    s_norm = _normalize_text(str(s.get("content") or "")).lower()
+                                    if s_norm and p_norm and (s_norm in p_norm or p_norm in s_norm):
+                                        matched_kind = s.get("source_kind") or "EXTRACTED_TEXT"
+                                        matched_sec_id = s.get("stable_section_id") or s.get("id")
+                                        break
+                            patch = {
                                 "access_scope": doc["access_scope"],
+                                "workflow_status": doc["workflow_status"] or "PUBLISHED",
+                                "review_status": doc["review_status"] or "LEGACY_UNVERIFIED",
                                 "document_version": int(doc["version_number"]),
-                                "index_version": new_idx_ver,
-                                "is_active_version": False,  # Stage hidden FIRST!
-                                "workflow_status": doc["workflow_status"],
-                                "review_status": doc["review_status"],
+                                "index_version": int(doc["active_index_version"]),
+                                "is_active_version": pl.get("is_active_version") is not False,
                                 "document_code": doc.get("document_code"),
                                 "issued_date": str(doc["issued_date"]) if doc.get("issued_date") else None,
                                 "effective_from": str(doc["effective_from"]) if doc.get("effective_from") else None,
                                 "effective_to": str(doc["effective_to"]) if doc.get("effective_to") else None,
                                 "validity_mode": doc.get("validity_mode") or "UNKNOWN",
-                                "chunk_id": ch["chunk_id"],
-                                "chunk_hash": ch["chunk_hash"],
-                                "section_id": ch.get("stable_section_id") or ch.get("section_id"),
-                                "stable_section_id": ch.get("stable_section_id") or ch.get("section_id"),
-                                "source_kind": ch["source_kind"],
-                                "chunk_index": ch["chunk_index"],
-                                "location": ch["location"],
-                                "heading": ch["heading"],
-                                "content": ch["content"],
-                                "embedding_provider": args.expected_embedding_provider,
-                                "embedding_model": args.expected_embedding_model,
-                            },
+                            }
+                            if matched_kind:
+                                patch["source_kind"] = matched_kind
+                            if matched_sec_id:
+                                patch["section_id"] = matched_sec_id
+                                patch["stable_section_id"] = matched_sec_id
+                            qclient.set_payload(
+                                collection_name=args.qdrant_collection,
+                                payload=patch,
+                                points=[r.id],
+                                wait=True,
+                            )
+                            spent["point_writes"] += 1
+                            doc_spent["point_writes"] += 1
+                        full_prev_state["points"] = prev_pts
+                        after_state["updated_points"] = len(prev_pts)
+                        after_state["sub_actions_executed"].append("PAYLOAD_ONLY")
+
+                    elif sub_act == "STRUCTURE_ONLY":
+                        has_tbl = pg_conn.execute(
+                            "SELECT 1 FROM information_schema.tables WHERE table_schema='documents' AND table_name='document_structure_nodes'"
+                        ).fetchone()
+                        if not has_tbl:
+                            raise RuntimeError("Cần áp dụng migration 005 trước khi chạy STRUCTURE_ONLY/RELATIONS_ONLY.")
+                        from app.services.structure_analyzer import build_logical_structure_nodes
+
+                        existing_node_ids = {
+                            nr["stable_node_id"]
+                            for nr in pg_conn.execute(
+                                "SELECT stable_node_id FROM documents.document_structure_nodes WHERE document_id::text = %s AND version_number = %s",
+                                (did, int(doc["version_number"])),
+                            ).fetchall()
+                        }
+                        nodes = build_logical_structure_nodes(did, int(doc["version_number"]), [dict(s) for s in secs])
+                        created_node_ids: list[str] = []
+                        for idx, n in enumerate(nodes, start=1):
+                            if n["stable_node_id"] in existing_node_ids:
+                                continue
+                            cur = pg_conn.execute(
+                                """
+                                INSERT INTO documents.document_structure_nodes (
+                                    document_id, version_number, stable_node_id, parent_stable_node_id,
+                                    node_type, ordinal_label, clause_path, norm_clause_key,
+                                    raw_heading, display_label, stable_section_id,
+                                    char_start, char_end, page_start, page_end,
+                                    node_order, source_method, confidence
+                                )
+                                VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                RETURNING id::text AS id
+                                """,
+                                (
+                                    did, int(doc["version_number"]), n["stable_node_id"], n.get("parent_stable_node_id"),
+                                    n["node_type"], n.get("ordinal_label"), n["clause_path"], n["norm_clause_key"],
+                                    n.get("raw_heading"), n["display_label"], n.get("stable_section_id"),
+                                    n.get("char_start"), n.get("char_end"), n.get("page_start"), n.get("page_end"),
+                                    idx, n.get("source_method", "rule"), float(n.get("confidence", 0.9)),
+                                ),
+                            )
+                            ins_row = cur.fetchone()
+                            if ins_row:
+                                created_node_ids.append(ins_row["id"])
+                        full_prev_state["created_structure_node_ids"].extend(created_node_ids)
+                        after_state["structure_nodes_created"] = len(created_node_ids)
+                        after_state["sub_actions_executed"].append("STRUCTURE_ONLY")
+
+                    elif sub_act == "RELATIONS_ONLY":
+                        has_tbl = pg_conn.execute(
+                            "SELECT 1 FROM information_schema.tables WHERE table_schema='documents' AND table_name='document_relations'"
+                        ).fetchone()
+                        if not has_tbl:
+                            raise RuntimeError("Cần áp dụng migration 005 trước khi chạy STRUCTURE_ONLY/RELATIONS_ONLY.")
+                        from app.services.relation_extractor import extract_relations_from_sections
+
+                        existing_edges = pg_conn.execute(
+                            """
+                            SELECT source_document_id::text AS source_document_id,
+                                   target_document_id::text AS target_document_id,
+                                   relation_type, approval_status
+                            FROM documents.document_relations
+                            WHERE source_document_id::text = %s OR target_document_id::text = %s
+                            """,
+                            (did, did),
+                        ).fetchall()
+                        extracted_rels = extract_relations_from_sections(
+                            [dict(s) for s in secs],
+                            own_doc_code=doc.get("document_code"),
+                            own_effective_from=str(doc["effective_from"]) if doc.get("effective_from") else None,
                         )
-                        for i, ch in enumerate(chunks)
-                    ]
-                    qclient.upsert(collection_name=args.qdrant_collection, points=pts, wait=True)
-                    spent["point_writes"] += len(pts)
+                        created_rel_ids: list[str] = []
+                        for r in extracted_rels:
+                            rel_for_res = {**r, "source_document_id": did}
+                            resolved = resolve_rel_target(
+                                rel_for_res,
+                                [dict(h) for h in all_headers],
+                                existing_edges=[dict(e) for e in existing_edges],
+                            )
+                            cur = pg_conn.execute(
+                                """
+                                INSERT INTO documents.document_relations (
+                                    source_document_id, source_version_number, source_stable_section_id,
+                                    source_page, source_char_start, source_char_end,
+                                    evidence_excerpt, evidence_hash,
+                                    target_document_id, target_raw_code, target_norm_code, target_issued_date,
+                                    target_clause_path, target_norm_clause_key, target_scope,
+                                    candidate_target_ids,
+                                    relation_type, replacement_text, replaced_phrase,
+                                    condition_note, audience_scope, effective_from,
+                                    resolution_status, approval_status, confidence,
+                                    extraction_method, rule_version, run_id
+                                )
+                                VALUES (
+                                    %s::uuid, %s, %s, %s, %s, %s, %s, %s,
+                                    %s::uuid, %s, %s, %s, %s, %s, %s, %s::jsonb,
+                                    %s, %s, %s, %s, %s, %s, %s, 'PROPOSED', %s, %s, %s, %s
+                                )
+                                ON CONFLICT DO NOTHING
+                                RETURNING id::text AS id
+                                """,
+                                (
+                                    did, int(doc["version_number"]), r.get("source_stable_section_id"),
+                                    r.get("source_page"), r.get("source_char_start"), r.get("source_char_end"),
+                                    r["evidence_excerpt"], r["evidence_hash"],
+                                    resolved.get("target_document_id"), r.get("target_raw_code"),
+                                    resolved.get("target_norm_code") or r.get("target_norm_code"),
+                                    r.get("target_issued_date"),
+                                    r.get("target_clause_path"), r.get("target_norm_clause_key"), r.get("target_scope") or "DOCUMENT",
+                                    json.dumps(resolved.get("candidate_target_ids") or [], ensure_ascii=False),
+                                    r["relation_type"], r.get("replacement_text"), r.get("replaced_phrase"),
+                                    r.get("condition_note"), r.get("audience_scope"), r.get("effective_from"),
+                                    resolved.get("resolution_status") or "UNRESOLVED",
+                                    float(r.get("confidence", 0.8)), r.get("extraction_method", "rule"), r.get("rule_version", "v1"),
+                                    run_id,
+                                ),
+                            )
+                            ins_row = cur.fetchone()
+                            if ins_row:
+                                created_rel_ids.append(ins_row["id"])
+                        full_prev_state["created_relation_ids"].extend(created_rel_ids)
+                        after_state["relations_inserted"] = len(created_rel_ids)
+                        after_state["candidates_scanned"] = len(extracted_rels)
+                        after_state["sub_actions_executed"].append("RELATIONS_ONLY")
 
-                    # Verify staged points before switching active version
-                    if getattr(args, "simulate_crash_after_stage", False):
-                        raise RuntimeError("SIMULATED_CRASH_AFTER_STAGE")
+                    elif sub_act == "REEMBED_FROM_SECTIONS":
+                        # Staged 4-step recoverable re-embed reusing compatible vectors & keeping old version intact!
+                        from app.services.chunker import build_chunks_from_sections
+                        from qdrant_client import models as qmodels
+                        import httpx
 
-                    old_ids = [r.id for r in old_recs]
-                    new_ids = [p.id for p in pts]
-                    qclient.set_payload(collection_name=args.qdrant_collection, payload={"is_active_version": True}, points=new_ids, wait=True)
-                    if old_ids:
-                        qclient.set_payload(collection_name=args.qdrant_collection, payload={"is_active_version": False}, points=old_ids, wait=True)
-                    pg_conn.execute(
-                        "UPDATE documents.documents SET active_index_version = %s, embedding_provider = %s, embedding_model = %s, updated_at = NOW() WHERE id::text = %s",
-                        (new_idx_ver, args.expected_embedding_provider, args.expected_embedding_model, did),
-                    )
-                    full_prev_state["points"] = [{"id": str(r.id), "payload": dict(r.payload or {})} for r in old_recs]
-                    after_state = {"new_index_version": new_idx_ver, "embedded_new": len(missing_idx), "reused": len(chunks) - len(missing_idx)}
-                    pg_conn.execute(
-                        "UPDATE documents.upgrade_checkpoints SET new_index_version = %s WHERE run_id = %s AND document_id = %s",
-                        (new_idx_ver, run_id, did),
-                    )
+                        chunks = build_chunks_from_sections([dict(s) for s in secs], document_version=int(doc["version_number"]))
+                        if not chunks:
+                            raise RuntimeError("Không tạo được chunk từ sections đã lưu.")
+                        old_recs = _scroll_all_doc_points(qclient, args.qdrant_collection, did, with_vectors=True)
+                        reusable: dict[str, list[float]] = {}
+                        for r in old_recs:
+                            pl = dict(r.payload or {})
+                            vec = list(r.vector) if isinstance(r.vector, (list, tuple)) else None
+                            if (
+                                vec
+                                and pl.get("source_kind") not in {"AI_SUMMARY", "METADATA"}
+                                and pl.get("chunk_hash")
+                                and pl.get("embedding_provider") == args.expected_embedding_provider
+                                and pl.get("embedding_model") == args.expected_embedding_model
+                                and (args.expected_embedding_dim is None or len(vec) == args.expected_embedding_dim)
+                            ):
+                                reusable[pl["chunk_hash"]] = vec
+
+                        missing_idx = [i for i, ch in enumerate(chunks) if ch["chunk_hash"] not in reusable]
+                        if spent["embed_chunks"] + len(missing_idx) > budget["embed_chunks"]:
+                            raise RuntimeError(
+                                f"Vượt ngân sách --max-embed-chunks ({spent['embed_chunks']}+{len(missing_idx)} > {budget['embed_chunks']})."
+                            )
+                        if missing_idx and spent["model_calls"] + 1 > budget["model_calls"]:
+                            raise RuntimeError(
+                                f"Vượt ngân sách --max-model-calls ({spent['model_calls']}+1 > {budget['model_calls']})."
+                            )
+                        if spent["point_writes"] + len(chunks) > budget["point_writes"]:
+                            raise RuntimeError(
+                                f"Vượt ngân sách --max-point-writes ({spent['point_writes']}+{len(chunks)} > {budget['point_writes']})."
+                            )
+                        if missing_idx and not args.embedding_endpoint:
+                            raise RuntimeError("Cần --embedding-endpoint để tính vector cho các đoạn mới.")
+
+                        vectors_map: dict[int, list[float]] = {
+                            i: reusable[ch["chunk_hash"]] for i, ch in enumerate(chunks) if ch["chunk_hash"] in reusable
+                        }
+                        if missing_idx:
+                            resp = httpx.post(
+                                args.embedding_endpoint,
+                                headers={"X-Internal-Token": args.internal_token} if args.internal_token else {},
+                                json={"texts": [chunks[i]["content"] for i in missing_idx], "input_type": "document"},
+                                timeout=180.0,
+                            )
+                            resp.raise_for_status()
+                            new_vecs = resp.json()["embeddings"]
+                            for i, vec in zip(missing_idx, new_vecs):
+                                vectors_map[i] = vec
+                            spent["embed_chunks"] += len(missing_idx)
+                            doc_spent["embed_chunks"] += len(missing_idx)
+                            spent["model_calls"] += 1
+                            doc_spent["model_calls"] += 1
+
+                        prev_idx_ver = int(doc["active_index_version"])
+                        new_idx_ver = prev_idx_ver + 1
+                        pts = [
+                            qmodels.PointStruct(
+                                id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"knowdesk:{did}:v{new_idx_ver}:{ch['chunk_id']}")),
+                                vector=vectors_map[i],
+                                payload={
+                                    "document_id": did,
+                                    "doc_title": doc["title"],
+                                    "category": doc.get("document_type") or doc.get("category") or "Khác",
+                                    "access_scope": doc["access_scope"],
+                                    "document_version": int(doc["version_number"]),
+                                    "index_version": new_idx_ver,
+                                    "is_active_version": False,  # Step 1: Stage hidden FIRST!
+                                    "workflow_status": doc["workflow_status"],
+                                    "review_status": doc["review_status"],
+                                    "document_code": doc.get("document_code"),
+                                    "issued_date": str(doc["issued_date"]) if doc.get("issued_date") else None,
+                                    "effective_from": str(doc["effective_from"]) if doc.get("effective_from") else None,
+                                    "effective_to": str(doc["effective_to"]) if doc.get("effective_to") else None,
+                                    "validity_mode": doc.get("validity_mode") or "UNKNOWN",
+                                    "chunk_id": ch["chunk_id"],
+                                    "chunk_hash": ch["chunk_hash"],
+                                    "section_id": ch.get("stable_section_id") or ch.get("section_id"),
+                                    "stable_section_id": ch.get("stable_section_id") or ch.get("section_id"),
+                                    "source_kind": ch["source_kind"],
+                                    "chunk_index": ch["chunk_index"],
+                                    "location": ch["location"],
+                                    "heading": ch["heading"],
+                                    "content": ch["content"],
+                                    "embedding_provider": args.expected_embedding_provider,
+                                    "embedding_model": args.expected_embedding_model,
+                                },
+                            )
+                            for i, ch in enumerate(chunks)
+                        ]
+                        qclient.upsert(collection_name=args.qdrant_collection, points=pts, wait=True)
+                        spent["point_writes"] += len(pts)
+                        doc_spent["point_writes"] += len(pts)
+
+                        if getattr(args, "simulate_crash_after_stage", False):
+                            raise RuntimeError("SIMULATED_CRASH_AFTER_STAGE")
+
+                        # Step 2: Fence pending_index_version in DB (checks concurrent version/revoke!)
+                        fence = pg_conn.execute(
+                            """
+                            UPDATE documents.documents
+                            SET pending_index_version = %s, updated_at = NOW()
+                            WHERE id::text = %s AND COALESCE(version_number, 1) = %s AND COALESCE(workflow_status, 'PUBLISHED') <> 'REVOKED'
+                            RETURNING id::text AS id
+                            """,
+                            (new_idx_ver, did, int(doc["version_number"])),
+                        ).fetchone()
+                        pg_conn.commit()
+                        if not fence:
+                            raise RuntimeError("CONCURRENT_VERSION_CHANGE_OR_REVOKED_BEFORE_CUTOVER")
+
+                        # Step 3: Activate Qdrant v_new (keeping v_old deactivated, NOT deleted!)
+                        old_ids = [r.id for r in old_recs]
+                        new_ids = [p.id for p in pts]
+                        try:
+                            qclient.set_payload(collection_name=args.qdrant_collection, payload={"is_active_version": True}, points=new_ids, wait=True)
+                            if old_ids:
+                                qclient.set_payload(collection_name=args.qdrant_collection, payload={"is_active_version": False}, points=old_ids, wait=True)
+                            if getattr(args, "simulate_crash_after_activate", False):
+                                raise RuntimeError("SIMULATED_CRASH_AFTER_ACTIVATE")
+                            # Step 4: Commit DB active_index_version and clear pending_index_version
+                            pg_conn.execute(
+                                "UPDATE documents.documents SET active_index_version = %s, pending_index_version = NULL, embedding_provider = %s, embedding_model = %s, updated_at = NOW() WHERE id::text = %s",
+                                (new_idx_ver, args.expected_embedding_provider, args.expected_embedding_model, did),
+                            )
+                        except Exception:
+                            # Compensating rollback back to prev_idx_ver!
+                            if old_ids:
+                                qclient.set_payload(collection_name=args.qdrant_collection, payload={"is_active_version": True}, points=old_ids, wait=True)
+                            qclient.set_payload(collection_name=args.qdrant_collection, payload={"is_active_version": False}, points=new_ids, wait=True)
+                            pg_conn.execute(
+                                "UPDATE documents.documents SET pending_index_version = NULL, active_index_version = %s, updated_at = NOW() WHERE id::text = %s",
+                                (prev_idx_ver, did),
+                            )
+                            pg_conn.commit()
+                            raise
+
+                        full_prev_state["points"] = [{"id": str(r.id), "payload": dict(r.payload or {})} for r in old_recs]
+                        after_state.update({
+                            "new_index_version": new_idx_ver,
+                            "embedded_new": len(missing_idx),
+                            "reused": len(chunks) - len(missing_idx),
+                        })
+                        after_state["sub_actions_executed"].append("REEMBED_FROM_SECTIONS")
+                        pg_conn.execute(
+                            "UPDATE documents.upgrade_checkpoints SET new_index_version = %s WHERE run_id = %s AND document_id = %s",
+                            (new_idx_ver, run_id, did),
+                        )
 
                 pg_conn.execute(
                     """
                     UPDATE documents.upgrade_checkpoints
                     SET status = 'SUCCEEDED', previous_state = %s::jsonb, after_state = %s::jsonb,
-                        error_message = NULL, updated_at = NOW()
+                        evidence = %s::jsonb, error_message = NULL, updated_at = NOW()
                     WHERE run_id = %s AND document_id = %s
                     """,
                     (
                         json.dumps(full_prev_state, ensure_ascii=False, default=str),
                         json.dumps(after_state, ensure_ascii=False, default=str),
+                        json.dumps({"spent": doc_spent}, ensure_ascii=False),
                         run_id, did,
                     ),
                 )
@@ -1327,8 +1555,8 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
                 pg_conn.rollback()
                 failed += 1
                 pg_conn.execute(
-                    "UPDATE documents.upgrade_checkpoints SET status = 'FAILED', error_message = %s, updated_at = NOW() WHERE run_id = %s AND document_id = %s",
-                    (str(exc)[:400], run_id, did),
+                    "UPDATE documents.upgrade_checkpoints SET status = 'FAILED', evidence = %s::jsonb, error_message = %s, updated_at = NOW() WHERE run_id = %s AND document_id = %s",
+                    (json.dumps({"spent": doc_spent}, ensure_ascii=False), str(exc)[:400], run_id, did),
                 )
                 pg_conn.commit()
                 details.append({"document_id": did, "action": action, "status": "FAILED", "error": str(exc)[:200]})
@@ -1350,9 +1578,32 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def verify_against_baseline(args: argparse.Namespace) -> dict[str, Any]:
-    """Read-only reconciliation catching swapped IDs (-1 + 1), unauthorized mutations & duplicate active versions."""
+    """Deep read-only reconciliation catching ID swaps, out-of-plan mutations, lost/swapped points & unverified stores."""
     report = collect_inventory(args)
     issues: list[str] = []
+    unverified = list(report.get("unverified_components") or [])
+    if "qdrant" in unverified or "minio" in unverified:
+        issues.append(f"Thành phần chưa xác minh được — cấm báo đạt: {unverified}")
+
+    multi_active_serving: list[str] = []
+    for it in report.get("items") or []:
+        asv = it.get("active_serving_versions")
+        if asv is not None and len(asv) > 1:
+            multi_active_serving.append(it["document_id"])
+            issues.append(f"doc={it['document_id']}: có nhiều hơn 1 phiên bản index đang phục vụ active ({asv}).")
+        if asv is not None and it.get("qdrant_point_count", 0) > 0 and it.get("active_index_version") is not None:
+            if asv != [int(it["active_index_version"])]:
+                issues.append(
+                    f"doc={it['document_id']}: active_serving_versions {asv} lệch active_index_version DB [{it['active_index_version']}]."
+                )
+
+    allowed_changes_by_id: dict[str, set[str]] = {}
+    if getattr(args, "allowed_changes_file", None):
+        allowed_changes_by_id = {
+            k: set(v)
+            for k, v in json.loads(Path(args.allowed_changes_file).read_text(encoding="utf-8")).items()
+        }
+
     if getattr(args, "baseline_manifest", None):
         baseline = json.loads(Path(args.baseline_manifest).read_text(encoding="utf-8"))
         expected_ids = set(baseline.get("protected_ids") or [])
@@ -1363,21 +1614,52 @@ def verify_against_baseline(args: argparse.Namespace) -> dict[str, Any]:
             issues.append(f"Thiếu {len(missing_ids)} ID so với đường cơ sở: {missing_ids[:10]}")
         if extra_ids:
             issues.append(f"Phát sinh {len(extra_ids)} ID ngoài đường cơ sở: {extra_ids[:10]}")
-    # Ensure no document has >1 active index_version in Qdrant
-    multi_active = []
-    for it in report["items"]:
-        if len(it.get("qdrant_points_by_version") or {}) > 1:
-            # Verify via active flag isn't mixed in inventory summary — flag for inspection
-            multi_active.append(it["document_id"])
+
+        base_items = {it["document_id"]: it for it in (baseline.get("items") or [])}
+        cur_items = {it["document_id"]: it for it in (report.get("items") or [])}
+        compare_fields = (
+            "content_hash",
+            "section_hashes",
+            "access_scope",
+            "status",
+            "workflow_status",
+            "review_status",
+            "minio_bucket",
+            "minio_object_key",
+            "minio_etag",
+            "file_size_bytes",
+            "manual_locked_fields",
+            "sections_manually_edited",
+            "version_number",
+            "active_index_version",
+            "pending_index_version",
+            "qdrant_point_count",
+            "active_point_ids",
+            "active_serving_versions",
+            "point_digests",
+        )
+        for did, b_it in base_items.items():
+            c_it = cur_items.get(did)
+            if not c_it:
+                continue
+            allowed = allowed_changes_by_id.get(did, set())
+            for f in compare_fields:
+                if f in allowed or f not in b_it:
+                    continue
+                if b_it.get(f) != c_it.get(f):
+                    issues.append(
+                        f"doc={did}: trường '{f}' thay đổi ngoài kế hoạch."
+                    )
+
     return {
         "ok": len(issues) == 0,
         "issues": issues,
         "documents": report["totals"]["documents"],
         "distinct_protected_ids": len(report["protected_ids"]),
         "qdrant_points": report["totals"]["qdrant_points"],
-        "multi_version_docs_present": len(multi_active),
+        "multi_active_serving_docs": len(multi_active_serving),
         "action_counts": report["action_counts"],
-        "unverified_components": report["unverified_components"],
+        "unverified_components": unverified,
     }
 
 
@@ -1437,30 +1719,36 @@ def rollback_run(args: argparse.Namespace) -> dict[str, Any]:
                         (old_rev, did),
                     )
             elif action == "STRUCTURE_ONLY":
-                prev_ver = int(r.get("prev_version") or (prev_state.get("doc") or {}).get("version_number") or 1)
-                pg_conn.execute(
-                    "DELETE FROM documents.document_structure_nodes WHERE document_id::text = %s AND version_number = %s",
-                    (did, prev_ver),
-                )
+                node_ids = prev_state.get("created_structure_node_ids") or []
+                if node_ids:
+                    pg_conn.execute(
+                        "DELETE FROM documents.document_structure_nodes WHERE document_id::text = %s AND id::text = ANY(%s)",
+                        (did, node_ids),
+                    )
             elif action == "RELATIONS_ONLY":
-                # Delete ONLY relations created by this run that haven't been approved later!
-                pg_conn.execute(
-                    "DELETE FROM documents.document_relations WHERE run_id = %s AND source_document_id::text = %s AND approval_status = 'PROPOSED'",
-                    (args.run_id, did),
-                )
+                # Surgical rollback: delete ONLY relations created by this run that were NOT approved or edited later!
+                rel_ids = prev_state.get("created_relation_ids") or []
+                if rel_ids:
+                    pg_conn.execute(
+                        """
+                        DELETE FROM documents.document_relations
+                        WHERE run_id = %s
+                          AND source_document_id::text = %s
+                          AND id::text = ANY(%s)
+                          AND approval_status = 'PROPOSED'
+                          AND updated_at = created_at
+                        """,
+                        (args.run_id, did, rel_ids),
+                    )
+                node_ids = prev_state.get("created_structure_node_ids") or []
+                if node_ids:
+                    pg_conn.execute(
+                        "DELETE FROM documents.document_structure_nodes WHERE document_id::text = %s AND id::text = ANY(%s)",
+                        (did, node_ids),
+                    )
             elif action == "REEMBED_FROM_SECTIONS":
-                from qdrant_client import models as qmodels
-
                 prev_iv = int(r.get("prev_index_version") or 1)
-                recs, _ = qclient.scroll(
-                    collection_name=args.qdrant_collection,
-                    scroll_filter=qmodels.Filter(
-                        must=[qmodels.FieldCondition(key="document_id", match=qmodels.MatchValue(value=did))]
-                    ),
-                    limit=1000,
-                    with_payload=True,
-                    with_vectors=False,
-                )
+                recs = _scroll_all_doc_points(qclient, args.qdrant_collection, did, with_vectors=False)
                 restore_ids = [
                     rec.id for rec in recs
                     if int((rec.payload or {}).get("index_version") or 1) == prev_iv
@@ -1470,14 +1758,13 @@ def rollback_run(args: argparse.Namespace) -> dict[str, Any]:
                     qclient.set_payload(collection_name=args.qdrant_collection, payload={"is_active_version": True}, points=restore_ids, wait=True)
                 if deactivate_ids:
                     qclient.set_payload(collection_name=args.qdrant_collection, payload={"is_active_version": False}, points=deactivate_ids, wait=True)
-                # Preserve current security flags on restored points too!
                 if cur["workflow_status"] == "REVOKED" and restore_ids:
                     qclient.set_payload(collection_name=args.qdrant_collection, payload={"workflow_status": "REVOKED"}, points=restore_ids, wait=True)
                     preserved_security += 1
                 if restore_ids:
                     qclient.set_payload(collection_name=args.qdrant_collection, payload={"access_scope": cur["access_scope"]}, points=restore_ids, wait=True)
                 pg_conn.execute(
-                    "UPDATE documents.documents SET active_index_version = %s, updated_at = NOW() WHERE id::text = %s",
+                    "UPDATE documents.documents SET active_index_version = %s, pending_index_version = NULL, updated_at = NOW() WHERE id::text = %s",
                     (prev_iv, did),
                 )
 
@@ -1554,6 +1841,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("verify", help="Đối soát chỉ đọc theo tập protected_ids")
     _add_conn_args(p_ver)
     p_ver.add_argument("--baseline-manifest", default=None)
+    p_ver.add_argument("--allowed-changes-file", default=None)
 
     p_rb = sub.add_parser("rollback", help="Hoàn nguyên đợt nâng cấp (không khôi phục quyền/văn bản đã thu hồi)")
     _add_conn_args(p_rb)

@@ -771,8 +771,14 @@ async def process_document_event(
                 }
             )
 
-            # 6. Safe versioned index into Qdrant (upsert new version BEFORE removing old version)
-            new_index_version = int(doc.get("active_index_version") or 1) + 1
+            # 6. Recoverable 4-step index cutover:
+            #    (1) Stage hidden v_new in Qdrant
+            #    (2) Fence DB pending_index_version (verifies version & not REVOKED!)
+            #    (3) Activate v_new in Qdrant (deactivates v_old without deleting it)
+            #    (4) Commit DB active_index_version=v_new and clear pending_index_version
+            #    On failure after step (3), compensate back to v_old and clear pending fence!
+            prev_index_version = int(doc.get("active_index_version") or 1)
+            new_index_version = prev_index_version + 1
             index_chunks = [
                 {
                     "chunk_id": chunk["chunk_id"],
@@ -793,6 +799,8 @@ async def process_document_event(
                 for chunk, vec in zip(chunks, vectors)
             ]
             staged_cutover = bool(settings.enable_staged_index_cutover)
+            prepared_cutover = False
+            activated_qdrant = False
             await _request_with_retry(
                 client,
                 "POST",
@@ -820,20 +828,61 @@ async def process_document_event(
                 },
             )
             if staged_cutover:
+                # Step (2): atomic DB fence before touching active Qdrant flag
                 await _request_with_retry(
                     client,
                     "POST",
-                    f"{settings.retrieval_service_url.rstrip('/')}/internal/documents/{document_id}/activate-version",
+                    f"{doc_url}/internal/documents/{document_id}/prepare-index-cutover",
                     headers=headers,
-                    json={"index_version": new_index_version},
+                    json={
+                        "expected_version": doc_version,
+                        "pending_index_version": new_index_version,
+                    },
                 )
+                prepared_cutover = True
+                try:
+                    # Step (3): activate v_new in Qdrant
+                    await _request_with_retry(
+                        client,
+                        "POST",
+                        f"{settings.retrieval_service_url.rstrip('/')}/internal/documents/{document_id}/activate-version",
+                        headers=headers,
+                        json={"index_version": new_index_version},
+                    )
+                    activated_qdrant = True
+                except Exception:
+                    # Compensate DB fence & best-effort restore v_old in Qdrant
+                    try:
+                        await _request_with_retry(
+                            client,
+                            "POST",
+                            f"{settings.retrieval_service_url.rstrip('/')}/internal/documents/{document_id}/activate-version",
+                            headers=headers,
+                            json={"index_version": prev_index_version},
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        await _request_with_retry(
+                            client,
+                            "POST",
+                            f"{doc_url}/internal/documents/{document_id}/clear-pending-cutover",
+                            headers=headers,
+                            json={
+                                "pending_index_version": new_index_version,
+                                "active_index_version": prev_index_version,
+                            },
+                        )
+                    except Exception:
+                        pass
+                    raise
             logs.append(
                 {
                     "stage": "INDEXING",
                     "status": "COMPLETED",
                     "message": (
                         f"Đã lưu an toàn {len(index_chunks)} vector (v{new_index_version}) vào Qdrant "
-                        f"({'staged cutover' if staged_cutover else 'direct'}, scope: {doc['access_scope']}, workflow: {workflow_status})."
+                        f"({'4-step staged cutover' if staged_cutover else 'direct'}, scope: {doc['access_scope']}, workflow: {workflow_status})."
                     ),
                 }
             )
@@ -857,6 +906,7 @@ async def process_document_event(
                 "error_message": None,
                 "logs": logs,
                 "active_index_version": new_index_version,
+                "pending_index_version": None,
                 "embedding_provider": emb_provider,
                 "embedding_model": emb_model,
                 "embedding_dim": emb_dim,
@@ -909,13 +959,42 @@ async def process_document_event(
                 # Keep stable_section_id and provenance synced in Postgres
                 payload["sections"] = sections
 
-            await _request_with_retry(
-                client,
-                "PUT",
-                f"{doc_url}/internal/documents/{document_id}/processing-result",
-                headers=headers,
-                json=payload,
-            )
+            try:
+                await _request_with_retry(
+                    client,
+                    "PUT",
+                    f"{doc_url}/internal/documents/{document_id}/processing-result",
+                    headers=headers,
+                    json=payload,
+                )
+            except Exception:
+                # Step (4) failed after Qdrant activation: compensate back to prev_index_version!
+                if staged_cutover and (activated_qdrant or prepared_cutover):
+                    if activated_qdrant:
+                        try:
+                            await _request_with_retry(
+                                client,
+                                "POST",
+                                f"{settings.retrieval_service_url.rstrip('/')}/internal/documents/{document_id}/activate-version",
+                                headers=headers,
+                                json={"index_version": prev_index_version},
+                            )
+                        except Exception:
+                            logger.exception("Compensation failed restoring Qdrant v%s for %s", prev_index_version, document_id)
+                    try:
+                        await _request_with_retry(
+                            client,
+                            "POST",
+                            f"{doc_url}/internal/documents/{document_id}/clear-pending-cutover",
+                            headers=headers,
+                            json={
+                                "pending_index_version": new_index_version,
+                                "active_index_version": prev_index_version,
+                            },
+                        )
+                    except Exception:
+                        logger.exception("Compensation failed clearing pending_index_version for %s", document_id)
+                raise
             logger.info(
                 "Document %s processed and INDEXED (%d primary + %d aux chunks, index v%d)",
                 document_id,

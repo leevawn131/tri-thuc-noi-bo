@@ -230,7 +230,8 @@ def rrf_fuse_candidates(
 ) -> list[dict[str, Any]]:
     """Reciprocal Rank Fusion combining lexical SQL hits and Qdrant vector hits safely.
 
-    Never adds incompatible raw scores directly; preserves exact code/clause matches even when vector score is low!
+    Keeps lexical_score, vector_score, and rrf_score strictly separate so incompatible raw scales
+    (e.g., lexical 4.5 vs cosine 0.94) never displace valid vector/amendment evidence!
     """
     fused: dict[tuple[str, int, str], dict[str, Any]] = {}
 
@@ -245,15 +246,20 @@ def rrf_fuse_candidates(
         rrf_score = 1.0 / (k + rank)
         if item.get("exact_match"):
             rrf_score += exact_boost
+        lex_val = float(item.get("lexical_score") if item.get("lexical_score") is not None else (item.get("score") or 0.0))
         entry = fused.get(key)
         if entry is None:
             copy_item = dict(item)
             copy_item["rrf_score"] = rrf_score
-            copy_item["score"] = float(item.get("score") or 0.0)
+            copy_item["lexical_score"] = lex_val
+            copy_item["vector_score"] = None
+            copy_item["score"] = rrf_score
             copy_item["lanes"] = ["lexical"]
             fused[key] = copy_item
         else:
             entry["rrf_score"] += rrf_score
+            entry["lexical_score"] = max(float(entry.get("lexical_score") or 0.0), lex_val)
+            entry["score"] = entry["rrf_score"]
             if "lexical" not in entry["lanes"]:
                 entry["lanes"].append("lexical")
             if item.get("exact_match"):
@@ -262,20 +268,32 @@ def rrf_fuse_candidates(
     for rank, item in enumerate(vector_results, start=1):
         key = _dedup_key(item)
         rrf_score = 1.0 / (k + rank)
+        vec_val = float(item.get("vector_score") if item.get("vector_score") is not None else (item.get("score") or 0.0))
         entry = fused.get(key)
         if entry is None:
             copy_item = dict(item)
             copy_item["rrf_score"] = rrf_score
+            copy_item["vector_score"] = vec_val
+            copy_item["lexical_score"] = None
+            copy_item["score"] = rrf_score
             copy_item["lanes"] = ["vector"]
             fused[key] = copy_item
         else:
             entry["rrf_score"] += rrf_score
-            entry["score"] = max(float(entry.get("score") or 0.0), float(item.get("score") or 0.0))
+            entry["vector_score"] = max(
+                float(entry["vector_score"]) if entry.get("vector_score") is not None else vec_val,
+                vec_val,
+            )
+            entry["score"] = entry["rrf_score"]
             if "vector" not in entry["lanes"]:
                 entry["lanes"].append("vector")
 
     ranked = sorted(
         fused.values(),
-        key=lambda x: (-(1 if x.get("exact_match") else 0), -float(x.get("rrf_score") or 0.0)),
+        key=lambda x: (
+            -(1 if x.get("exact_match") else 0),
+            -float(x.get("rrf_score") or 0.0),
+            -float(x.get("vector_score") or 0.0),
+        ),
     )
     return ranked

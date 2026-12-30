@@ -151,6 +151,7 @@ class DocumentRelationDTO(BaseModel):
     targetNormClauseKey: str | None = None
     targetScope: str = "DOCUMENT"
     candidateTargetIds: list[str] = Field(default_factory=list)
+    candidateTargets: list[dict[str, Any]] = Field(default_factory=list)
     relationType: str
     replacementText: str | None = None
     replacedPhrase: str | None = None
@@ -218,6 +219,7 @@ class UpdateRelationRequest(BaseModel):
     audienceScope: str | None = Field(default=None, max_length=200)
     effectiveFrom: str | None = None
     effectiveTo: str | None = None
+    evidenceExcerpt: str | None = Field(default=None, min_length=1, max_length=2000)
     changeReason: str | None = Field(default=None, max_length=500)
 
 
@@ -459,8 +461,13 @@ class EvidenceCandidate(BaseModel):
     row_start: int | None = None
     row_end: int | None = None
     score: float = 0.0
+    rrf_score: float | None = None
+    vector_score: float | None = None
+    lexical_score: float | None = None
+    lanes: list[str] = Field(default_factory=list)
     exact_match: bool = False
     display_heading: str | None = None
+    clause_path: str | None = None
 
 
 class VerifyEvidenceRequest(BaseModel):
@@ -470,6 +477,11 @@ class VerifyEvidenceRequest(BaseModel):
     as_of_date: str | None = None
     question: str = ""
     clause_key: str | None = None
+    query_intent: str | None = None
+    doc_identifier_dates: list[str] = Field(default_factory=list)
+    norm_codes: list[str] = Field(default_factory=list)
+    clause_keys: list[str] = Field(default_factory=list)
+    subqueries: list[str] = Field(default_factory=list)
     include_superseded_for_history: bool = True
     candidates: list[EvidenceCandidate] = Field(default_factory=list)
     summary_candidate_doc_ids: list[str] = Field(default_factory=list)
@@ -482,7 +494,18 @@ class VerifyEvidenceResponse(BaseModel):
     dropped: list[dict[str, Any]]
     conflict_groups: list[dict[str, Any]] = Field(default_factory=list)
     effective_states: dict[str, Any] = Field(default_factory=dict)
+    missing_evidence_notices: list[dict[str, Any]] = Field(default_factory=list)
     chain_truncated: bool = False
+
+
+class PrepareIndexCutoverRequest(BaseModel):
+    expected_version: int = Field(ge=1)
+    pending_index_version: int = Field(ge=1)
+
+
+class ClearPendingCutoverRequest(BaseModel):
+    pending_index_version: int | None = Field(default=None, ge=1)
+    active_index_version: int | None = Field(default=None, ge=1)
 
 
 class LexicalSearchRequest(BaseModel):

@@ -311,11 +311,51 @@ def resolve_effective_state(
             "withheld_restricted": withheld_restricted_doc,
             "clause_withheld_restricted": clause_withheld,
             "withheld_clause_keys": sorted(set(withheld_restricted_clauses)),
+            "chain_truncated": False,
             "superseded_by": active_supersedes,
             "future_supersedes": future_supersedes,
             "active_clause_changes": active_clause_changes,
             "future_clause_changes": future_clause_changes,
         }
+
+    # Transitive propagation: if B amends A (clause X) and C (restricted) amends/supersedes B,
+    # A's clause X MUST ALSO be marked withheld_restricted so stale A/B text never leaks!
+    changed = True
+    while changed:
+        changed = False
+        for doc_id, st in doc_states.items():
+            for sup in st.get("superseded_by") or []:
+                b_st = doc_states.get(sup.get("by_document_id"))
+                if b_st and (b_st.get("withheld_restricted") or b_st.get("withheld_clause_keys")):
+                    if not sup.get("withheld_restricted"):
+                        sup["withheld_restricted"] = True
+                        changed = True
+                    if not st.get("withheld_restricted"):
+                        st["withheld_restricted"] = True
+                        st["clause_withheld_restricted"] = True
+                        st["effective_status"] = "WITHHELD_RESTRICTED_SUPERSEDE"
+                        changed = True
+            for ch in st.get("active_clause_changes") or []:
+                b_st = doc_states.get(ch.get("by_document_id"))
+                if b_st and (b_st.get("withheld_restricted") or b_st.get("withheld_clause_keys")):
+                    if not ch.get("withheld_restricted"):
+                        ch["withheld_restricted"] = True
+                        wk = ch.get("target_clause_key") or "*"
+                        if wk not in st["withheld_clause_keys"]:
+                            st["withheld_clause_keys"].append(wk)
+                            st["withheld_clause_keys"].sort()
+                        if (
+                            wk == "*"
+                            or not clause_key
+                            or _clause_matches(wk, clause_key)
+                        ):
+                            st["clause_withheld_restricted"] = True
+                        changed = True
+
+    if chain_truncated:
+        for did in root_doc_ids:
+            if did in doc_states:
+                doc_states[did]["chain_truncated"] = True
 
     return {
         "as_of_date": as_of_date.isoformat(),
@@ -325,26 +365,112 @@ def resolve_effective_state(
     }
 
 
+def section_clause_keys(
+    section: dict[str, Any],
+    *,
+    structure_nodes_by_section: dict[str, list[dict[str, Any]]] | None = None,
+) -> list[str]:
+    """Return normalized clause keys attached to a section via structure nodes and heading."""
+    keys: list[str] = []
+    sec_id = section.get("stable_section_id") or section.get("id")
+    if structure_nodes_by_section and sec_id:
+        for n in structure_nodes_by_section.get(str(sec_id)) or []:
+            nk = (n.get("norm_clause_key") or "").strip().lower()
+            if nk and nk not in keys:
+                keys.append(nk)
+    h_key = normalize_clause_key(section.get("heading") or "")
+    if h_key and h_key not in keys:
+        keys.append(h_key)
+    dh_key = normalize_clause_key(section.get("display_heading") or "")
+    if dh_key and dh_key not in keys:
+        keys.append(dh_key)
+    return keys
+
+
+def classify_section_against_changes(
+    section: dict[str, Any],
+    active_clause_changes: list[dict[str, Any]],
+    *,
+    structure_nodes_by_section: dict[str, list[dict[str, Any]]] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Classify a base section against active clause changes.
+
+    Returns:
+      - ('UNAFFECTED', [])
+      - ('REPLACED', matching_changes): exact/ancestor change replaces whole section
+      - ('PARTIAL', matching_changes): change hits a sub-clause inside section (e.g. dieu_4.khoan_2 inside dieu_4)
+    """
+    if not active_clause_changes:
+        return "UNAFFECTED", []
+    sec_keys = section_clause_keys(section, structure_nodes_by_section=structure_nodes_by_section)
+    replaced_hits: list[dict[str, Any]] = []
+    partial_hits: list[dict[str, Any]] = []
+
+    for ch in active_clause_changes:
+        tgt_ck = (ch.get("target_clause_key") or "").strip().lower()
+        if not tgt_ck or tgt_ck == "*":
+            replaced_hits.append(ch)
+            continue
+        for sk in sec_keys:
+            if sk == tgt_ck or sk.startswith(f"{tgt_ck}."):
+                replaced_hits.append(ch)
+                break
+            if tgt_ck.startswith(f"{sk}."):
+                partial_hits.append(ch)
+                break
+        # Also catch section where heading lacks normalized key but matches article number in content
+        if not sec_keys:
+            content_ck = normalize_clause_key((section.get("content") or "")[:120])
+            if content_ck == tgt_ck:
+                replaced_hits.append(ch)
+
+    if replaced_hits:
+        return "REPLACED", replaced_hits + partial_hits
+    if partial_hits:
+        return "PARTIAL", partial_hits
+    return "UNAFFECTED", []
+
+
 def select_relevant_primary_sections(
     question: str,
     sections: list[dict[str, Any]],
     *,
     limit: int = 4,
+    structure_nodes: list[dict[str, Any]] | None = None,
+    clause_keys: list[str] | None = None,
+    preferred_section_ids: set[str] | None = None,
+    require_positive_match: bool = False,
 ) -> list[dict[str, Any]]:
-    """Replace fixed secs[:2] summary expansion with question-aware scoring across ALL primary sections.
+    """Question- and structure-aware scoring across ALL primary sections.
 
-    Ensures an answer in Article 15 or a trailing appendix/exception is always discovered!
+    Uses document_structure_nodes (when available) so deep clauses/sub-clauses and parent
+    headings are resolved accurately without guessing via secs[:2].
     """
     primary = [s for s in sections if (s.get("source_kind") or "EXTRACTED_TEXT") in PRIMARY_SOURCE_KINDS]
     if not primary:
         return []
-    if not (question or "").strip():
-        return primary[:limit]
+    if not (question or "").strip() and not clause_keys and not preferred_section_ids:
+        return [] if require_positive_match else primary[:limit]
 
-    q_ascii = strip_accents(question).lower()
-    q_tokens = {w for w in re.split(r"[^a-z0-9]+", q_ascii) if len(w) >= 2}
-    q_clause_keys = set()
-    for m in _CLAUSE_QUERY_RE.finditer(question):
+    nodes_by_sec: dict[str, list[dict[str, Any]]] = {}
+    for n in structure_nodes or []:
+        sid = n.get("stable_section_id")
+        if sid:
+            nodes_by_sec.setdefault(str(sid), []).append(n)
+
+    q_ascii = strip_accents(question or "").lower()
+    _stopwords = {
+        "la", "gi", "cua", "cho", "va", "co", "duoc", "trong", "nhu", "the", "nao",
+        "bao", "nhieu", "ngay", "thang", "nam", "may", "khi", "tu", "den", "voi",
+        "theo", "cac", "nhung", "mot", "tai", "nay", "hien", "toi", "can", "xem",
+        "quy", "dinh", "van", "ban", "da", "chua", "khong", "se", "dang", "tren",
+    }
+    q_tokens = {
+        w for w in re.split(r"[^a-z0-9]+", q_ascii)
+        if len(w) >= 2 and w not in _stopwords and not w.isdigit()
+    }
+    q_clause_keys = set(ck.strip().lower() for ck in (clause_keys or []) if ck)
+    for m in _CLAUSE_QUERY_RE.finditer(question or ""):
         parts = []
         if m.group(3):
             parts.append(f"dieu_{m.group(3).lower()}")
@@ -357,29 +483,41 @@ def select_relevant_primary_sections(
 
     scored: list[tuple[float, int, dict[str, Any]]] = []
     for idx, sec in enumerate(primary):
-        heading = strip_accents(sec.get("heading") or "").lower()
+        sid = str(sec.get("stable_section_id") or sec.get("id") or "")
+        heading = strip_accents(f"{sec.get('heading') or ''} {sec.get('display_heading') or ''}").lower()
         body = strip_accents(sec.get("content") or "").lower()
+        sec_nodes = nodes_by_sec.get(sid) or []
+        node_keys = {(n.get("norm_clause_key") or "").lower() for n in sec_nodes if n.get("norm_clause_key")}
         h_key = normalize_clause_key(sec.get("heading") or "")
+        if h_key:
+            node_keys.add(h_key)
+
         score = 0.0
+        if preferred_section_ids and sid in preferred_section_ids:
+            score += 25.0
         for qk in q_clause_keys:
-            if h_key and _clause_matches(h_key, qk):
-                score += 20.0
+            if any(_clause_matches(nk, qk) for nk in node_keys):
+                score += 22.0
             elif qk.replace("_", " ") in body:
                 score += 10.0
         for tok in q_tokens:
             if tok in heading:
                 score += 3.0
             elif tok in body:
-                score += 1.0
-        if "ngoai le" in body or "tru truong hop" in body or "phu luc" in heading:
+                score += 1.5
+        if score > 0 and ("ngoai le" in body or "tru truong hop" in body or "phu luc" in heading):
             score += 0.5
         scored.append((score, idx, sec))
 
     scored.sort(key=lambda item: (-item[0], item[1]))
+    if require_positive_match and (not scored or scored[0][0] <= 0):
+        return []
     chosen_indices: list[int] = []
     for sc, idx, _ in scored:
         if sc <= 0 and chosen_indices:
             break
+        if require_positive_match and sc <= 0:
+            continue
         chosen_indices.append(idx)
         # Keep adjacent exception / appendix continuation chunk right after a top hit
         if sc > 0 and idx + 1 < len(primary) and len(chosen_indices) < limit:

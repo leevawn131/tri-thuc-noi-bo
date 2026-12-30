@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext.jsx';
 import { useKnowledge } from '../../contexts/KnowledgeContext.jsx';
 import { ACCESS_SCOPES, DOCUMENT_TYPES } from '../../services/mockData.js';
@@ -28,6 +28,7 @@ import RelatedDocumentsPanel from './RelatedDocumentsPanel.jsx';
 
 export function DocumentDetailPage() {
   const { id } = useParams();
+  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { user, permissions } = useAuth();
   const isAdmin = user?.role === 'ADMIN';
@@ -204,6 +205,21 @@ export function DocumentDetailPage() {
         return hay.includes(q);
       });
   }, [sections, sectionSearch]);
+
+  useEffect(() => {
+    const requestedSection = searchParams.get('section');
+    if (!requestedSection || !filteredSections.length) return;
+    const idx = filteredSections.findIndex(
+      (entry) =>
+        entry.section?.stableSectionId === requestedSection ||
+        entry.section?.id === requestedSection
+    );
+    if (idx >= 0) {
+      setReaderDraftSection(null);
+      setReaderStartEdit(false);
+      setReaderIndex(idx);
+    }
+  }, [searchParams, filteredSections.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Compute EXACT changed dossier fields (NO sections sent here!)
   const dossierDelta = useMemo(() => {
@@ -601,9 +617,23 @@ export function DocumentDetailPage() {
   async function handleUpdateRelation(relId, payload) {
     await documentService.updateDocumentRelation(doc.id, relId, payload);
     if (IS_MOCK_MODE) {
-      const nextStatus = payload.action === 'approve' ? 'APPROVED' : 'REJECTED';
+      const nextStatus =
+        payload.action === 'approve'
+          ? 'APPROVED'
+          : payload.action === 'reject'
+            ? 'REJECTED'
+            : undefined;
       const patch = (list) =>
-        (list || []).map((r) => (r.id === relId ? { ...r, approvalStatus: nextStatus } : r));
+        (list || []).map((r) =>
+          r.id === relId
+            ? {
+                ...r,
+                ...payload,
+                ...(nextStatus ? { approvalStatus: nextStatus } : {}),
+                ...(payload.targetDocumentId ? { resolutionStatus: 'RESOLVED' } : {}),
+              }
+            : r
+        );
       setRelations((prev) => ({
         ...prev,
         outgoing: patch(prev.outgoing),
@@ -613,7 +643,29 @@ export function DocumentDetailPage() {
       const refreshed = await documentService.getDocumentRelations(doc.id);
       setRelations(refreshed);
     }
-    setBanner({ tone: 'success', message: 'Đã cập nhật trạng thái quan hệ văn bản.' });
+    setBanner({
+      tone: 'success',
+      message:
+        payload.action === 'update'
+          ? 'Đã lưu chỉnh sửa liên kết văn bản.'
+          : 'Đã cập nhật trạng thái quan hệ văn bản.',
+    });
+  }
+
+  function handleOpenSourceSection(sectionId) {
+    if (!sectionId) return;
+    const idx = filteredSections.findIndex(
+      (entry) =>
+        entry.section?.stableSectionId === sectionId || entry.section?.id === sectionId
+    );
+    if (idx >= 0) {
+      openSectionReader(idx);
+    } else {
+      setBanner({
+        tone: 'info',
+        message: 'Không tìm thấy mục nguồn trong bộ lọc hiện tại. Hãy xóa ô tìm kiếm mục để xem đầy đủ.',
+      });
+    }
   }
 
   const activeModalEntry =
@@ -1108,6 +1160,9 @@ export function DocumentDetailPage() {
           relations={relations}
           loading={relationsLoading}
           canManage={canEdit}
+          currentDocId={doc.id}
+          availableDocs={documents}
+          onOpenSourceSection={handleOpenSourceSection}
           onCreateRelation={handleCreateRelation}
           onUpdateRelation={handleUpdateRelation}
         />

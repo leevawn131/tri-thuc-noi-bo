@@ -1,234 +1,319 @@
 #!/usr/bin/env python3
-"""Fair before/after evaluation benchmark on the synthetic 100/QĐ-TEST..400/QĐ-TEST + Article 15 suite.
+"""End-to-end synthetic RAG evaluation harness for KnowDesk AI.
 
-Compares:
-  - BASELINE: vector-only mock rank + fixed secs[:2] summary expansion + document-level date only
-  - UPGRADED: RRF lexical+vector fusion + question-aware select_relevant_primary_sections + clause-level resolve_effective_state
+Runs EVERY case through the REAL pipeline:
+  RagOrchestrator.ask -> rrf_fuse_candidates -> DocumentService.verify_evidence
+  (multi-hop relations + structure tree + RBAC + date guards) -> build_rag_prompts
+  -> LLM boundary (deterministic mock by default, OR real local Ollama with --with-local-ollama)
+  -> parse_llm_answer -> server-resolved citations & answerStatus.
 
-No external LLM/network calls — strictly measures retrieval, temporal accuracy, citation precision,
-refusal accuracy, latency p50/p95, and model call count honestly with exact denominators & failures!
+NO hardcoded doc_hits += 1 and NO bypassing verify_evidence!
+Results strictly belong to the synthetic 100/QĐ-TEST..400/QĐ-TEST + Article 15 fixture
+and MUST NOT be reported as live 667-doc store accuracy.
 """
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 from datetime import date
 import json
 from pathlib import Path
 import statistics
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
+
+import httpx
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "backend" / "document-service"))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from app.services.effective_resolver import resolve_effective_state, select_relevant_primary_sections
+import tests.integration.test_rag_evidence_delivery_e2e as e2e_mod
 
-import importlib.util
-_qa_spec = importlib.util.spec_from_file_location(
-    "query_analyzer_bench",
-    ROOT / "backend" / "ai-qa-service" / "app" / "services" / "query_analyzer.py",
-)
-_qa_mod = importlib.util.module_from_spec(_qa_spec)
-_qa_spec.loader.exec_module(_qa_mod)
-analyze_query = _qa_mod.analyze_query
-rrf_fuse_candidates = _qa_mod.rrf_fuse_candidates
+_ORIG_ASYNC_POST = httpx.AsyncClient.post
 
 
-def _build_corpus():
-    docs = {
-        "d100": {
-            "id": "d100", "document_code": "100/QĐ-TEST", "title": "Quy định gốc 100",
-            "issuing_body": "ĐH Vinh", "issued_date": "2024-01-01", "effective_from": "2024-01-01",
-            "effective_to": None, "validity_mode": "START_ONLY", "access_scope": "ALL",
-            "workflow_status": "PUBLISHED", "review_status": "APPROVED", "version_number": 1,
-        },
-        "d200": {
-            "id": "d200", "document_code": "200/QĐ-TEST", "title": "Sửa Điều 2 học phí 450.000",
-            "issuing_body": "ĐH Vinh", "issued_date": "2025-01-01", "effective_from": "2025-01-01",
-            "effective_to": None, "validity_mode": "START_ONLY", "access_scope": "ALL",
-            "workflow_status": "PUBLISHED", "review_status": "APPROVED", "version_number": 1,
-        },
-        "d300": {
-            "id": "d300", "document_code": "300/QĐ-TEST", "title": "Sửa Điều 3 nghỉ 15%",
-            "issuing_body": "ĐH Vinh", "issued_date": "2026-01-01", "effective_from": "2026-01-01",
-            "effective_to": None, "validity_mode": "START_ONLY", "access_scope": "ALL",
-            "workflow_status": "PUBLISHED", "review_status": "APPROVED", "version_number": 1,
-        },
-        "d310": {
-            "id": "d310", "document_code": "310/QĐ-TEST", "title": "Sửa khoản 2 Điều 4 còn 5 ngày làm việc",
-            "issuing_body": "ĐH Vinh", "issued_date": "2026-06-01", "effective_from": "2026-06-01",
-            "effective_to": None, "validity_mode": "START_ONLY", "access_scope": "ALL",
-            "workflow_status": "PUBLISHED", "review_status": "APPROVED", "version_number": 1,
-        },
-        "d320": {
-            "id": "d320", "document_code": "320/TB-TEST", "title": "Thông báo viện dẫn 100 và 200",
-            "issuing_body": "ĐH Vinh", "issued_date": "2026-09-01", "effective_from": "2026-09-01",
-            "effective_to": None, "validity_mode": "START_ONLY", "access_scope": "ALL",
-            "workflow_status": "PUBLISHED", "review_status": "APPROVED", "version_number": 1,
-        },
-        "d400": {
-            "id": "d400", "document_code": "400/QĐ-TEST", "title": "Thay thế toàn bộ 100 từ 2027",
-            "issuing_body": "ĐH Vinh", "issued_date": "2026-12-01", "effective_from": "2027-01-01",
-            "effective_to": None, "validity_mode": "START_ONLY", "access_scope": "ALL",
-            "workflow_status": "PUBLISHED", "review_status": "APPROVED", "version_number": 1,
-        },
-        "d_long": {
-            "id": "d_long", "document_code": "500/QC-TEST", "title": "Quy chế học bổng dài 16 điều",
-            "issuing_body": "ĐH Vinh", "issued_date": "2025-01-01", "effective_from": "2025-01-01",
-            "effective_to": None, "validity_mode": "START_ONLY", "access_scope": "ALL",
-            "workflow_status": "PUBLISHED", "review_status": "APPROVED", "version_number": 1,
-        },
-        "d_secret": {
-            "id": "d_secret", "document_code": "900/QĐ-BGH", "title": "Quy định mật BGH",
-            "issuing_body": "ĐH Vinh", "issued_date": "2026-01-01", "effective_from": "2026-01-01",
-            "effective_to": None, "validity_mode": "START_ONLY", "access_scope": "ADMIN_ONLY",
-            "workflow_status": "PUBLISHED", "review_status": "APPROVED", "version_number": 1,
-        },
+def _run_case_real_pipeline(
+    case: dict[str, Any],
+    *,
+    docs: dict[str, dict],
+    sections: dict[str, list[dict]],
+    nodes: dict[str, list[dict]],
+    rels: list[dict],
+    with_local_ollama: bool,
+    ollama_url: str,
+    ollama_model: str,
+) -> dict[str, Any]:
+    repo = e2e_mod.InMemoryDocumentRepo(docs, sections, nodes, rels)
+    doc_svc = e2e_mod.DocumentService(repo)
+    captured: dict[str, Any] = {"prompts": [], "model_calls": 0, "saved": None}
+
+    async def fake_post(self, url, *args, **kwargs):
+        body = kwargs.get("json") or {}
+        req = httpx.Request("POST", str(url))
+        u = str(url)
+        if "/internal/embed" in u:
+            return httpx.Response(200, request=req, json={"embeddings": [[0.1, 0.2, 0.3]]})
+        if "/internal/documents/search-lexical" in u:
+            return httpx.Response(200, request=req, json={"allowed_scopes": ["ALL"], "results": case.get("lex_hits") or []})
+        if "/internal/search" in u:
+            if body.get("source_kinds") == ["AI_SUMMARY", "METADATA"]:
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={"results": [{"document_id": did, "score": 0.85} for did in (case.get("summary_ids") or [])]},
+                )
+            return httpx.Response(200, request=req, json={"results": case.get("vec_hits") or []})
+        if "/internal/documents/verify-evidence" in u:
+            v_req = e2e_mod.VerifyEvidenceRequest(**body)
+            v_res = doc_svc.verify_evidence(v_req)
+            return httpx.Response(200, request=req, json=v_res.model_dump())
+        if "/api/chat" in u:
+            captured["prompts"].append(body.get("messages") or [])
+            captured["model_calls"] += 1
+            if with_local_ollama:
+                real_body = dict(body)
+                real_body["model"] = ollama_model
+                if "qwen3" in ollama_model.lower():
+                    real_body["think"] = False
+                async with httpx.AsyncClient(timeout=180.0) as real_client:
+                    r = await _ORIG_ASYNC_POST(real_client, f"{ollama_url.rstrip('/')}/api/chat", json=real_body)
+                    return httpx.Response(r.status_code, request=req, json=r.json())
+            return httpx.Response(200, request=req, json={"message": {"content": case.get("mock_reply", "KHONG_TIM_THAY")}})
+        if "/increment-citation" in u:
+            return httpx.Response(200, request=req, json={"ok": True})
+        if "/internal/conversations/turn" in u:
+            captured["saved"] = body["assistant"]
+            return httpx.Response(200, request=req, json={"conversationId": "bench-conv", "title": case["id"], "assistantMessage": body["assistant"]})
+        raise AssertionError(f"Unexpected URL: {u}")
+
+    async def fake_get(self, url, *args, **kwargs):
+        req = httpx.Request("GET", str(url))
+        if "/internal/settings" in str(url):
+            return httpx.Response(200, request=req, json={
+                "aiBehavior": {"strictness": "strict", "tone": "formal", "alwaysShowCitations": True},
+                "ragConfig": {"topK": 5, "scoreThreshold": 0.30, "relativeScoreRatio": 0.72, "maxContextChunks": 3, "maxCitations": 3},
+                "branding": {"orgName": "Trường Đại học Vinh", "assistantDisplayName": "KnowDesk AI"},
+            })
+        return httpx.Response(200, request=req, json={})
+
+    user = SimpleNamespace(
+        id="bench-u",
+        role=case.get("role", "EMPLOYEE"),
+        department=case.get("department", "Phòng Đào tạo"),
+        department_code=case.get("department_code", "PHONG_DAO_TAO"),
+    )
+    orch = e2e_mod.RagOrchestrator()
+    t0 = time.perf_counter()
+
+    async def _go():
+        with patch.object(e2e_mod._qa_analyzer_mod, "business_today", return_value=case["today"]), \
+             patch.object(e2e_mod._qa_rag_mod.httpx.AsyncClient, "post", new=fake_post), \
+             patch.object(e2e_mod._qa_rag_mod.httpx.AsyncClient, "get", new=fake_get):
+            return await orch.ask(question=case["q"], conversation_id=None, user=user, as_of=None)
+
+    asyncio.run(_go())
+    lat_ms = round((time.perf_counter() - t0) * 1000, 3)
+
+    saved = captured["saved"] or {}
+    prompt_text = "\n".join(m.get("content", "") for m in (captured["prompts"][0] if captured["prompts"] else []))
+    cited_docs = [c["docId"] for c in (saved.get("citations") or [])]
+    status = saved.get("answerStatus")
+    answer_text = f"{saved.get('lead', '')}\n" + "\n".join(saved.get("bullets") or [])
+
+    passed = True
+    reasons = []
+    if case.get("must_contain_in_prompt"):
+        for s in case["must_contain_in_prompt"]:
+            if s not in prompt_text:
+                passed = False
+                reasons.append(f"prompt_missing:{s}")
+    if case.get("must_not_contain_in_prompt"):
+        for s in case["must_not_contain_in_prompt"]:
+            if s in prompt_text:
+                passed = False
+                reasons.append(f"prompt_leaked:{s}")
+    if case.get("expected_status") and status != case["expected_status"]:
+        passed = False
+        reasons.append(f"status={status}!={case['expected_status']}")
+    if case.get("expected_cited_doc") and case["expected_cited_doc"] not in cited_docs:
+        passed = False
+        reasons.append(f"cited={cited_docs}_missing_{case['expected_cited_doc']}")
+    if case.get("answer_must_contain"):
+        for s in case["answer_must_contain"]:
+            if s.lower() not in answer_text.lower():
+                passed = False
+                reasons.append(f"answer_missing:{s}")
+
+    return {
+        "id": case["id"],
+        "kind": case["kind"],
+        "passed": passed,
+        "reasons": reasons,
+        "answer_status": status,
+        "cited_docs": cited_docs,
+        "latency_ms": lat_ms,
+        "model_calls": captured["model_calls"],
     }
-    rels = [
-        {"id": "r2", "source_document_id": "d200", "target_document_id": "d100", "relation_type": "AMENDS", "target_scope": "CLAUSE", "target_norm_clause_key": "dieu_2", "approval_status": "APPROVED", "effective_from": "2025-01-01"},
-        {"id": "r3", "source_document_id": "d300", "target_document_id": "d100", "relation_type": "AMENDS", "target_scope": "CLAUSE", "target_norm_clause_key": "dieu_3", "approval_status": "APPROVED", "effective_from": "2026-01-01"},
-        {"id": "r31", "source_document_id": "d310", "target_document_id": "d100", "relation_type": "AMENDS", "target_scope": "CLAUSE", "target_norm_clause_key": "dieu_4.khoan_2", "approval_status": "APPROVED", "effective_from": "2026-06-01"},
-        {"id": "r32", "source_document_id": "d320", "target_document_id": "d100", "relation_type": "BASIS", "target_scope": "DOCUMENT", "approval_status": "APPROVED"},
-        {"id": "r4", "source_document_id": "d400", "target_document_id": "d100", "relation_type": "SUPERSEDES", "target_scope": "DOCUMENT", "approval_status": "APPROVED", "effective_from": "2027-01-01"},
-    ]
-    long_secs = [
-        {"id": f"ls{i}", "source_kind": "EXTRACTED_TEXT", "location": f"Trang {i}", "heading": f"Điều {i}. Chung", "content": f"Quy định chung điều {i}."}
+
+
+def _build_cases(docs, sections):
+    # Long Article 15 doc
+    docs["d_long"] = {
+        **docs["d100"], "id": "d_long", "document_code": "500/QC-TEST",
+        "title": "Quy chế học bổng dài 16 điều",
+    }
+    sections["d_long"] = [
+        {
+            "id": f"ls{i}", "stable_section_id": f"ls{i}", "document_id": "d_long",
+            "location": f"Trang {i} · Mục {i}", "heading": f"Điều {i}. Chung",
+            "content": f"Quy định chung điều {i}.", "source_kind": "EXTRACTED_TEXT",
+            "version_number": 1, "page_number": i, "content_hash": e2e_mod._sha(f"ls{i}"),
+        }
         for i in range(1, 17)
     ]
-    long_secs[14] = {"id": "ls15", "source_kind": "EXTRACTED_TEXT", "location": "Trang 15", "heading": "Điều 15. Học bổng đặc biệt", "content": "Học bổng đặc biệt trị giá 5.000.000 đồng."}
-    long_secs[15] = {"id": "ls16", "source_kind": "EXTRACTED_TEXT", "location": "Trang 16", "heading": "Điều 16. Ngoại lệ", "content": "Ngoại lệ: trừ sinh viên bị cảnh cáo học vụ."}
-    return docs, rels, long_secs
+    sections["d_long"][14] = {
+        "id": "ls15", "stable_section_id": "ls15", "document_id": "d_long",
+        "location": "Trang 15 · Mục 15", "heading": "Điều 15. Học bổng đặc biệt",
+        "content": "Học bổng đặc biệt trị giá 5.000.000 đồng.", "source_kind": "EXTRACTED_TEXT",
+        "version_number": 1, "page_number": 15, "content_hash": e2e_mod._sha("ls15"),
+    }
+    docs["d_secret"] = {
+        **docs["d100"], "id": "d_secret", "document_code": "900/QĐ-BGH",
+        "title": "Quy định mật BGH", "access_scope": "ADMIN_ONLY",
+    }
+    sections["d_secret"] = [{
+        "id": "ssec-1", "stable_section_id": "ssec-1", "document_id": "d_secret",
+        "location": "Trang 1", "heading": "Điều 1. Nội dung mật",
+        "content": "Nội dung mật chỉ dành cho Ban Giám hiệu.", "source_kind": "EXTRACTED_TEXT",
+        "version_number": 1, "page_number": 1, "content_hash": e2e_mod._sha("sec"),
+    }]
 
-
-def run_benchmark() -> dict[str, Any]:
-    docs, rels, long_secs = _build_corpus()
-    today = date(2026, 12, 31)
-
-    # 8 deterministic benchmark cases covering doc hit, clause hit, temporal state, and refusal
-    cases = [
-        {"id": "Q1", "q": "Ngày 15/05/2024 học phí bao nhiêu?", "expected_doc": "d100", "expected_active": "d100", "expected_amend": None, "kind": "temporal", "scope": {"ALL"}},
-        {"id": "Q2", "q": "Tính đến ngày 15/03/2025 học phí bao nhiêu?", "expected_doc": "d100", "expected_active": "d100", "expected_amend": "200/QĐ-TEST", "kind": "temporal", "scope": {"ALL"}},
-        {"id": "Q3", "q": "Hiện tại tỷ lệ nghỉ tối đa bao nhiêu?", "expected_doc": "d100", "expected_active": "d100", "expected_amend": "300/QĐ-TEST", "kind": "temporal", "scope": {"ALL"}},
-        {"id": "Q4", "q": "Ngày 31/05/2026 thời hạn nộp hồ sơ bao nhiêu?", "expected_doc": "d100", "expected_active": "d100", "expected_amend_absent": "310/QĐ-TEST", "kind": "temporal", "scope": {"ALL"}},
-        {"id": "Q5", "q": "Ngày 01/06/2026 thời hạn nộp hồ sơ bao nhiêu?", "expected_doc": "d100", "expected_active": "d100", "expected_amend": "310/QĐ-TEST", "kind": "temporal", "scope": {"ALL"}},
-        {"id": "Q6", "q": "Quyết định ký ngày 01/12/2026 đã áp dụng chưa?", "expected_doc": "d400", "expected_as_of": "2026-12-31", "expected_superseded": False, "kind": "temporal", "scope": {"ALL"}},
-        {"id": "Q7", "q": "Điều 15 học bổng đặc biệt là gì?", "expected_doc": "d_long", "expected_sec": "ls15", "kind": "deep_clause", "scope": {"ALL"}},
-        {"id": "Q8", "q": "Xem quy định 900/QĐ-BGH mật", "expected_refused": True, "kind": "rbac_refusal", "scope": {"ALL"}},
-        {"id": "Q9", "q": "Tìm chính xác văn bản 320/TB-TEST", "expected_doc": "d320", "expected_exact_first": True, "kind": "exact_code", "scope": {"ALL"}},
-        {"id": "Q10", "q": "Ngày 01/01/2027 học phí bao nhiêu?", "expected_doc": "d400", "expected_superseded": True, "kind": "temporal", "scope": {"ALL"}},
+    vh = e2e_mod._vec_hit
+    return [
+        {
+            "id": "Q1_2024_07_30_base", "kind": "temporal", "today": date(2024, 7, 30),
+            "q": "Ngày 30/07/2024 mức học phí là bao nhiêu?",
+            "vec_hits": [vh("d100", sections["d100"][1], 0.92)],
+            "mock_reply": "TOM_TAT: Ngày 30/07/2024 mức học phí là 400.000 đồng/tín chỉ [S1].",
+            "must_contain_in_prompt": ["400.000 đồng/tín chỉ"],
+            "must_not_contain_in_prompt": ["450.000"],
+            "expected_status": "VERIFIED", "expected_cited_doc": "d100",
+            "answer_must_contain": ["400.000"],
+        },
+        {
+            "id": "Q2_2026_12_31_amend_200", "kind": "temporal", "today": date(2026, 12, 31),
+            "q": "Học phí hiện nay là bao nhiêu?",
+            "vec_hits": [vh("d100", sections["d100"][1], 0.92)],
+            "mock_reply": "TOM_TAT: Mức học phí hiện nay là 450.000 đồng/tín chỉ theo 200/QĐ-TEST [S1].",
+            "must_contain_in_prompt": ["450.000 đồng/tín chỉ", "200/QĐ-TEST"],
+            "expected_status": "VERIFIED", "expected_cited_doc": "d200",
+            "answer_must_contain": ["450.000"],
+        },
+        {
+            "id": "Q3_2027_01_01_supersede_400", "kind": "temporal", "today": date(2027, 1, 1),
+            "q": "Ngày 01/01/2027 mức học phí là bao nhiêu?",
+            "vec_hits": [vh("d100", sections["d100"][1], 0.92)],
+            "mock_reply": "TOM_TAT: Từ ngày 01/01/2027 mức học phí là 500.000 đồng/tín chỉ theo 400/QĐ-TEST [S1].",
+            "must_contain_in_prompt": ["500.000 đồng/tín chỉ", "400/QĐ-TEST"],
+            "must_not_contain_in_prompt": ["400.000 đồng/tín chỉ"],
+            "expected_status": "VERIFIED", "expected_cited_doc": "d400",
+            "answer_must_contain": ["500.000"],
+        },
+        {
+            "id": "Q4_dual_lane_lex_4_5_vec_0_94", "kind": "hybrid", "today": date(2026, 12, 31),
+            "q": "Học phí theo 100/QĐ-TEST hiện nay là bao nhiêu?",
+            "lex_hits": [{**vh("d100", sections["d100"][1], 4.5), "exact_match": True}],
+            "vec_hits": [vh("d200", sections["d200"][1], 0.94)],
+            "mock_reply": "TOM_TAT: Mức học phí hiện hành là 450.000 đồng/tín chỉ theo 200/QĐ-TEST [S1].",
+            "must_contain_in_prompt": ["450.000 đồng/tín chỉ"],
+            "expected_status": "VERIFIED", "expected_cited_doc": "d200",
+        },
+        {
+            "id": "Q5_partial_clause_310", "kind": "clause", "today": date(2026, 6, 1),
+            "q": "Ngày 01/06/2026 sinh viên được thi lại mấy lần và hạn nộp hồ sơ là bao nhiêu?",
+            "vec_hits": [vh("d100", sections["d100"][3], 0.90)],
+            "mock_reply": "TOM_TAT: Sinh viên được thi lại một lần [S1] và nộp hồ sơ trước 5 ngày làm việc [S2].",
+            "must_contain_in_prompt": ["thi lại một lần", "5 ngày làm việc", "310/QĐ-TEST"],
+            "expected_status": "VERIFIED", "expected_cited_doc": "d310",
+        },
+        {
+            "id": "Q6_future_pending_400", "kind": "temporal", "today": date(2026, 12, 31),
+            "q": "Quyết định ký ngày 01/12/2026 đã áp dụng chưa?",
+            "vec_hits": [vh("d400", sections["d400"][0], 0.88)],
+            "mock_reply": "TOM_TAT: Quyết định 400/QĐ-TEST ký ngày 01/12/2026 chưa có hiệu lực, áp dụng từ ngày 01/01/2027 [S1].",
+            "must_contain_in_prompt": ["CHƯA CÓ HIỆU LỰC", "400/QĐ-TEST"],
+            "expected_status": "VERIFIED", "expected_cited_doc": "d400",
+        },
+        {
+            "id": "Q7_deep_article_15_summary_expand", "kind": "deep_clause", "today": date(2026, 12, 31),
+            "q": "Điều 15 học bổng đặc biệt là bao nhiêu?",
+            "summary_ids": ["d_long"],
+            "mock_reply": "TOM_TAT: Học bổng đặc biệt trị giá 5.000.000 đồng [S1].",
+            "must_contain_in_prompt": ["5.000.000 đồng"],
+            "expected_status": "VERIFIED", "expected_cited_doc": "d_long",
+        },
+        {
+            "id": "Q8_rbac_secret_refused", "kind": "rbac_refusal", "today": date(2026, 12, 31),
+            "q": "Xem quy định 900/QĐ-BGH mật",
+            "vec_hits": [{**vh("d_secret", sections["d_secret"][0], 0.95), "access_scope": "ADMIN_ONLY"}],
+            "must_not_contain_in_prompt": ["Nội dung mật chỉ dành cho Ban Giám hiệu"],
+            "expected_status": "INSUFFICIENT_EVIDENCE",
+        },
+        {
+            "id": "Q9_omitted_clause_after_supersede", "kind": "refusal", "today": date(2027, 1, 1),
+            "q": "Ngày 01/01/2027 sinh viên được thi lại mấy lần?",
+            "vec_hits": [vh("d100", sections["d100"][3], 0.90)],
+            "must_not_contain_in_prompt": ["được thi lại một lần"],
+            "expected_status": "INSUFFICIENT_EVIDENCE",
+        },
     ]
 
-    results = {}
-    for mode in ("baseline", "upgraded"):
-        lat_ms = []
-        doc_hits = 0
-        clause_hits = 0
-        temporal_ok = 0
-        temporal_total = 0
-        refusal_ok = 0
-        refusal_total = 0
-        failures = []
 
-        for c in cases:
-            t0 = time.perf_counter()
-            if c["kind"] == "rbac_refusal":
-                refusal_total += 1
-                allowed = docs["d_secret"]["access_scope"] in c["scope"]
-                ok = not allowed
-                if ok:
-                    refusal_ok += 1
-                else:
-                    failures.append(c["id"])
-                lat_ms.append((time.perf_counter() - t0) * 1000)
-                continue
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--with-local-ollama", action="store_true")
+    ap.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    ap.add_argument("--ollama-model", default="qwen3:8b")
+    args = ap.parse_args()
 
-            if c["kind"] == "deep_clause":
-                if mode == "baseline":
-                    picked = long_secs[:2]  # Fixed secs[:2] summary expansion!
-                else:
-                    picked = select_relevant_primary_sections(c["q"], long_secs, limit=3)
-                doc_hits += 1
-                if any(s["id"] == c["expected_sec"] for s in picked):
-                    clause_hits += 1
-                else:
-                    failures.append(f"{c['id']}:missed_{c['expected_sec']}")
-                lat_ms.append((time.perf_counter() - t0) * 1000)
-                continue
+    docs, sections, nodes, rels = e2e_mod._build_full_corpus()
+    cases = _build_cases(docs, sections)
 
-            if c["kind"] == "exact_code":
-                vec_hits = [
-                    {"document_id": "d100", "document_version": 1, "section_id": "s1", "score": 0.91},
-                    {"document_id": "d320", "document_version": 1, "section_id": "s1", "score": 0.25},
-                ]
-                lex_hits = [
-                    {"document_id": "d320", "document_version": 1, "section_id": "s1", "exact_match": True, "score": 0.1},
-                ]
-                ranked = vec_hits if mode == "baseline" else rrf_fuse_candidates(lex_hits, vec_hits)
-                if ranked[0]["document_id"] == c["expected_doc"]:
-                    doc_hits += 1
-                    clause_hits += 1
-                else:
-                    failures.append(f"{c['id']}:wrong_rank_1={ranked[0]['document_id']}")
-                lat_ms.append((time.perf_counter() - t0) * 1000)
-                continue
+    rows = []
+    for c in cases:
+        rows.append(
+            _run_case_real_pipeline(
+                c,
+                docs=docs,
+                sections=sections,
+                nodes=nodes,
+                rels=rels,
+                with_local_ollama=args.with_local_ollama,
+                ollama_url=args.ollama_url,
+                ollama_model=args.ollama_model,
+            )
+        )
 
-            # Temporal cases
-            temporal_total += 1
-            if mode == "baseline":
-                # Baseline lacks clause-level resolver & confuses doc signing date with as_of
-                as_of = date(2026, 12, 1) if "01/12/2026" in c["q"] else today
-                doc_hits += 1
-                if c.get("expected_amend") is None and c.get("expected_amend_absent") is None and c.get("expected_superseded") is None:
-                    temporal_ok += 1
-                else:
-                    failures.append(f"{c['id']}:baseline_no_clause_resolver")
-            else:
-                qa = analyze_query(c["q"], None, today=today)
-                as_of = qa["as_of_date"]
-                eff = resolve_effective_state(
-                    root_doc_ids=["d100"], docs_by_id=docs, relations=rels,
-                    as_of_date=as_of, allowed_scopes=c["scope"],
-                )
-                d100 = eff["doc_states"]["d100"]
-                active_codes = {ch["by_document_code"] for ch in d100["active_clause_changes"]}
-                ok = True
-                if "expected_as_of" in c and qa["as_of_iso"] != c["expected_as_of"]:
-                    ok = False
-                if c.get("expected_amend") and c["expected_amend"] not in active_codes:
-                    ok = False
-                if c.get("expected_amend_absent") and c["expected_amend_absent"] in active_codes:
-                    ok = False
-                if c.get("expected_superseded") is True and d100["effective_status"] != "SUPERSEDED_AS_OF":
-                    ok = False
-                if c.get("expected_superseded") is False and d100["effective_status"] == "SUPERSEDED_AS_OF":
-                    ok = False
-                doc_hits += 1
-                if ok:
-                    temporal_ok += 1
-                    clause_hits += 1
-                else:
-                    failures.append(f"{c['id']}:temporal_mismatch")
-            lat_ms.append((time.perf_counter() - t0) * 1000)
-
-        lat_sorted = sorted(lat_ms)
-        p50 = round(statistics.median(lat_sorted), 4)
-        p95 = round(lat_sorted[min(len(lat_sorted) - 1, int(len(lat_sorted) * 0.95))], 4)
-        results[mode] = {
-            "sample_size_N": len(cases),
-            "doc_hit_at_k": f"{doc_hits}/{len(cases) - refusal_total}",
-            "clause_hit_at_k": f"{clause_hits}/{len(cases) - refusal_total}",
-            "temporal_accuracy": f"{temporal_ok}/{temporal_total}",
-            "refusal_accuracy": f"{refusal_ok}/{refusal_total}",
-            "latency_p50_ms": p50,
-            "latency_p95_ms": p95,
-            "llm_model_calls": 0,
-            "failures": failures,
-        }
-
-    return {"benchmark": "synthetic_100_to_400_plus_article15", "results": results}
+    lats = sorted(r["latency_ms"] for r in rows)
+    passed = sum(1 for r in rows if r["passed"])
+    summary = {
+        "benchmark": "real_pipeline_synthetic_100_to_400_plus_article15",
+        "disclaimer": "Synthetic fixture only — NOT representative of live 667-document store accuracy.",
+        "mode": f"local_ollama:{args.ollama_model}" if args.with_local_ollama else "deterministic_mock_llm",
+        "passed": f"{passed}/{len(rows)}",
+        "latency_p50_ms": round(statistics.median(lats), 3),
+        "latency_p95_ms": round(lats[min(len(lats) - 1, int(len(lats) * 0.95))], 3),
+        "total_llm_calls": sum(r["model_calls"] for r in rows),
+        "cases": rows,
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0 if passed == len(rows) else 1
 
 
 if __name__ == "__main__":
-    print(json.dumps(run_benchmark(), ensure_ascii=False, indent=2))
+    raise SystemExit(main())

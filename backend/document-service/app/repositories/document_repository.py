@@ -961,6 +961,7 @@ class DocumentRepository:
             "target_document_id", "target_raw_code", "target_norm_code", "target_clause_path",
             "target_norm_clause_key", "target_scope", "relation_type", "replacement_text",
             "replaced_phrase", "condition_note", "audience_scope", "effective_from", "effective_to",
+            "evidence_excerpt", "evidence_hash",
             "resolution_status", "approval_status", "approved_by", "approved_at", "change_reason",
             "candidate_target_ids",
         )
@@ -1053,6 +1054,67 @@ class DocumentRepository:
                 return cur.rowcount or 0
             return 0
 
+    def prepare_index_cutover(
+        self,
+        doc_id: str,
+        *,
+        expected_version: int,
+        pending_index_version: int,
+    ) -> dict[str, Any] | None:
+        """Atomically fence an index cutover if DB version matches and doc is not revoked."""
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE documents.documents
+                SET pending_index_version = %s,
+                    updated_at = NOW()
+                WHERE id::text = %s
+                  AND COALESCE(version_number, 1) = %s
+                  AND COALESCE(workflow_status, 'PUBLISHED') <> 'REVOKED'
+                RETURNING id::text AS id,
+                          COALESCE(version_number, 1) AS version_number,
+                          COALESCE(active_index_version, 1) AS active_index_version,
+                          pending_index_version
+                """,
+                (int(pending_index_version), doc_id, int(expected_version)),
+            ).fetchone()
+            conn.commit()
+            return row
+
+    def clear_pending_index_version(
+        self,
+        doc_id: str,
+        *,
+        pending_index_version: int | None = None,
+        active_index_version: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Clear pending_index_version (and optionally restore/commit active_index_version)."""
+        fields = ["pending_index_version = NULL", "updated_at = NOW()"]
+        params: list[Any] = []
+        if active_index_version is not None:
+            fields.append("active_index_version = %s")
+            params.append(int(active_index_version))
+        where = ["id::text = %s"]
+        params.append(doc_id)
+        if pending_index_version is not None:
+            where.append("pending_index_version = %s")
+            params.append(int(pending_index_version))
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                f"""
+                UPDATE documents.documents
+                SET {', '.join(fields)}
+                WHERE {' AND '.join(where)}
+                RETURNING id::text AS id,
+                          COALESCE(version_number, 1) AS version_number,
+                          COALESCE(active_index_version, 1) AS active_index_version,
+                          pending_index_version
+                """,
+                tuple(params),
+            ).fetchone()
+            conn.commit()
+            return row
+
     def search_documents_lexical(
         self,
         *,
@@ -1063,7 +1125,10 @@ class DocumentRepository:
         exclude_workflow_statuses: list[str],
         limit: int = 10,
     ) -> list[dict[str, Any]]:
-        """Direct SQL lexical search across codes, titles, headings, and sections (RBAC enforced in SQL!)."""
+        """Direct SQL lexical search across codes, titles, structure nodes, headings, and sections.
+
+        RBAC is enforced in SQL and relevance ranking runs via ORDER BY before LIMIT.
+        """
         if not allowed_scopes:
             return []
         raw_q = (query or "").strip()
@@ -1073,81 +1138,138 @@ class DocumentRepository:
         def _esc(val: str) -> str:
             return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-        or_parts: list[str] = []
-        match_params: list[Any] = []
-        if norm_codes:
-            for nc in norm_codes[:4]:
-                or_parts.append("UPPER(REGEXP_REPLACE(COALESCE(d.document_code, ''), '\\s+', '', 'g')) = %s")
-                match_params.append(nc.upper())
-                or_parts.append("REPLACE(REPLACE(UPPER(COALESCE(d.document_code, '')), 'Đ', 'D'), ' ', '') ILIKE %s ESCAPE '\\'")
-                match_params.append(f"%{_esc(nc.upper())}%")
-        if like_pat:
-            or_parts.append("d.title ILIKE %s ESCAPE '\\'")
-            match_params.append(like_pat)
-            or_parts.append("s.heading ILIKE %s ESCAPE '\\'")
-            match_params.append(like_pat)
-            or_parts.append("s.content ILIKE %s ESCAPE '\\'")
-            match_params.append(like_pat)
-        for ck in clause_keys[:3]:
-            art_part = ck.split(".")[0].replace("dieu_", "Điều ").replace("phu_luc_", "Phụ lục ")
-            or_parts.append("s.heading ILIKE %s ESCAPE '\\'")
-            match_params.append(f"%{_esc(art_part)}%")
-            or_parts.append("s.content ILIKE %s ESCAPE '\\'")
-            match_params.append(f"%{_esc(art_part)}%")
-
-        # Fallback token matching if full phrase fails
-        tokens = [t for t in raw_q.split() if len(t) >= 3][:5]
-        for tok in tokens:
-            esc_t = f"%{_esc(tok)}%"
-            or_parts.append("s.content ILIKE %s ESCAPE '\\'")
-            match_params.append(esc_t)
-
-        if not or_parts:
-            return []
-
-        wf_clause = ""
-        params: list[Any] = [allowed_scopes]
-        if exclude_workflow_statuses:
-            wf_clause = "AND COALESCE(d.workflow_status, 'PUBLISHED') <> ALL(%s)"
-            params.append(exclude_workflow_statuses)
-        params.extend(match_params)
-        params.append(max(1, min(40, int(limit) * 3)))
-
-        sql = f"""
-            SELECT
-                d.id::text AS document_id,
-                d.title AS doc_title,
-                d.document_code,
-                d.issuing_body,
-                d.category,
-                d.access_scope,
-                COALESCE(d.workflow_status, 'PUBLISHED') AS workflow_status,
-                COALESCE(d.review_status, 'LEGACY_UNVERIFIED') AS review_status,
-                COALESCE(d.version_number, 1) AS document_version,
-                COALESCE(d.active_index_version, 1) AS index_version,
-                d.issued_date,
-                d.effective_from,
-                d.effective_to,
-                COALESCE(d.validity_mode, 'UNKNOWN') AS validity_mode,
-                s.id::text AS section_id,
-                COALESCE(s.stable_section_id, s.id::text) AS stable_section_id,
-                COALESCE(s.source_kind, 'EXTRACTED_TEXT') AS source_kind,
-                s.location,
-                s.heading,
-                s.display_heading,
-                s.content,
-                s.content_hash,
-                s.page_number,
-                s.sheet_name,
-                s.row_start,
-                s.row_end
-            FROM documents.documents d
-            JOIN documents.document_sections s ON s.document_id = d.id
-            WHERE d.access_scope = ANY(%s)
-              {wf_clause}
-              AND COALESCE(s.source_kind, 'EXTRACTED_TEXT') IN ('EXTRACTED_TEXT', 'OCR_TEXT', 'HUMAN_APPROVED', 'TABLE_ROW')
-              AND ({' OR '.join(or_parts)})
-            LIMIT %s
-        """
         with self.pool.connection() as conn:
+            tbl_row = conn.execute(
+                "SELECT to_regclass('documents.document_structure_nodes') AS tbl"
+            ).fetchone()
+            has_struct = bool(tbl_row and (tbl_row.get("tbl") if isinstance(tbl_row, dict) else False))
+
+            or_parts: list[str] = []
+            match_params: list[Any] = []
+            score_parts: list[str] = []
+            score_params: list[Any] = []
+
+            if norm_codes:
+                for nc in norm_codes[:4]:
+                    nc_up = nc.upper()
+                    nc_like = f"%{_esc(nc_up)}%"
+                    or_parts.append("UPPER(REGEXP_REPLACE(COALESCE(d.document_code, ''), '\\s+', '', 'g')) = %s")
+                    match_params.append(nc_up)
+                    or_parts.append("REPLACE(REPLACE(UPPER(COALESCE(d.document_code, '')), 'Đ', 'D'), ' ', '') ILIKE %s ESCAPE '\\'")
+                    match_params.append(nc_like)
+                    score_parts.append("(CASE WHEN UPPER(REGEXP_REPLACE(COALESCE(d.document_code, ''), '\\s+', '', 'g')) = %s THEN 50 WHEN REPLACE(REPLACE(UPPER(COALESCE(d.document_code, '')), 'Đ', 'D'), ' ', '') ILIKE %s ESCAPE '\\' THEN 20 ELSE 0 END)")
+                    score_params.extend([nc_up, nc_like])
+            if like_pat:
+                or_parts.append("d.title ILIKE %s ESCAPE '\\'")
+                match_params.append(like_pat)
+                or_parts.append("s.heading ILIKE %s ESCAPE '\\'")
+                match_params.append(like_pat)
+                or_parts.append("s.content ILIKE %s ESCAPE '\\'")
+                match_params.append(like_pat)
+                score_parts.append("(CASE WHEN d.title ILIKE %s ESCAPE '\\' THEN 10 ELSE 0 END)")
+                score_params.append(like_pat)
+                score_parts.append("(CASE WHEN s.heading ILIKE %s ESCAPE '\\' THEN 12 ELSE 0 END)")
+                score_params.append(like_pat)
+                score_parts.append("(CASE WHEN s.content ILIKE %s ESCAPE '\\' THEN 8 ELSE 0 END)")
+                score_params.append(like_pat)
+            for ck in clause_keys[:3]:
+                ck_low = ck.strip().lower()
+                art_part = ck_low.split(".")[0].replace("dieu_", "Điều ").replace("phu_luc_", "Phụ lục ")
+                art_like = f"%{_esc(art_part)}%"
+                if has_struct and ck_low:
+                    or_parts.append("sn.norm_clause_key = %s")
+                    match_params.append(ck_low)
+                    or_parts.append("sn.norm_clause_key LIKE %s ESCAPE '\\'")
+                    match_params.append(f"{_esc(ck_low)}.%")
+                    score_parts.append("(CASE WHEN sn.norm_clause_key = %s THEN 35 WHEN sn.norm_clause_key LIKE %s ESCAPE '\\' THEN 22 ELSE 0 END)")
+                    score_params.extend([ck_low, f"{_esc(ck_low)}.%"])
+                or_parts.append("s.heading ILIKE %s ESCAPE '\\'")
+                match_params.append(art_like)
+                or_parts.append("s.content ILIKE %s ESCAPE '\\'")
+                match_params.append(art_like)
+                score_parts.append("(CASE WHEN s.heading ILIKE %s ESCAPE '\\' THEN 15 WHEN s.content ILIKE %s ESCAPE '\\' THEN 6 ELSE 0 END)")
+                score_params.extend([art_like, art_like])
+
+            # Fallback token matching if full phrase fails
+            tokens = [t for t in raw_q.split() if len(t) >= 3][:5]
+            for tok in tokens:
+                esc_t = f"%{_esc(tok)}%"
+                or_parts.append("s.content ILIKE %s ESCAPE '\\'")
+                match_params.append(esc_t)
+                score_parts.append("(CASE WHEN s.heading ILIKE %s ESCAPE '\\' THEN 4 WHEN s.content ILIKE %s ESCAPE '\\' THEN 2 ELSE 0 END)")
+                score_params.extend([esc_t, esc_t])
+
+            if not or_parts:
+                return []
+
+            score_expr = " + ".join(score_parts) if score_parts else "0"
+            struct_select = (
+                "sn.clause_path AS clause_path, sn.norm_clause_key AS norm_clause_key,"
+                if has_struct
+                else "NULL::text AS clause_path, NULL::text AS norm_clause_key,"
+            )
+            struct_join = (
+                """
+                LEFT JOIN LATERAL (
+                    SELECT n.clause_path, n.norm_clause_key
+                    FROM documents.document_structure_nodes n
+                    WHERE n.document_id = d.id
+                      AND n.version_number = COALESCE(d.version_number, 1)
+                      AND n.stable_section_id = COALESCE(s.stable_section_id, s.id::text)
+                    ORDER BY n.node_order ASC
+                    LIMIT 1
+                ) sn ON TRUE
+                """
+                if has_struct
+                else ""
+            )
+
+            wf_clause = ""
+            params: list[Any] = [*score_params, allowed_scopes]
+            if exclude_workflow_statuses:
+                wf_clause = "AND COALESCE(d.workflow_status, 'PUBLISHED') <> ALL(%s)"
+                params.append(exclude_workflow_statuses)
+            params.extend(match_params)
+            params.append(max(1, min(40, int(limit) * 3)))
+
+            sql = f"""
+                SELECT
+                    d.id::text AS document_id,
+                    d.title AS doc_title,
+                    d.document_code,
+                    d.issuing_body,
+                    d.category,
+                    d.access_scope,
+                    COALESCE(d.workflow_status, 'PUBLISHED') AS workflow_status,
+                    COALESCE(d.review_status, 'LEGACY_UNVERIFIED') AS review_status,
+                    COALESCE(d.version_number, 1) AS document_version,
+                    COALESCE(d.active_index_version, 1) AS index_version,
+                    d.issued_date,
+                    d.effective_from,
+                    d.effective_to,
+                    COALESCE(d.validity_mode, 'UNKNOWN') AS validity_mode,
+                    s.id::text AS section_id,
+                    COALESCE(s.stable_section_id, s.id::text) AS stable_section_id,
+                    COALESCE(s.source_kind, 'EXTRACTED_TEXT') AS source_kind,
+                    s.location,
+                    s.heading,
+                    s.display_heading,
+                    s.content,
+                    s.content_hash,
+                    s.page_number,
+                    s.sheet_name,
+                    s.row_start,
+                    s.row_end,
+                    {struct_select}
+                    ({score_expr})::float AS relevance_score
+                FROM documents.documents d
+                JOIN documents.document_sections s ON s.document_id = d.id
+                {struct_join}
+                WHERE d.access_scope = ANY(%s)
+                  {wf_clause}
+                  AND COALESCE(s.source_kind, 'EXTRACTED_TEXT') IN ('EXTRACTED_TEXT', 'OCR_TEXT', 'HUMAN_APPROVED', 'TABLE_ROW')
+                  AND ({' OR '.join(or_parts)})
+                ORDER BY relevance_score DESC, s.section_order ASC
+                LIMIT %s
+            """
             return conn.execute(sql, tuple(params)).fetchall()

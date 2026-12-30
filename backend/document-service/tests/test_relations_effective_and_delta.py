@@ -325,3 +325,62 @@ def test_delta_save_noop_optimistic_lock_display_heading_and_preserve_table_row(
         assert repo.sections[0]["source_kind"] == "TABLE_ROW"
 
     asyncio.run(_run())
+
+
+def test_relation_approval_blocks_unresolved_missing_evidence_or_missing_clause():
+    from app.schemas.document import UpdateRelationRequest
+
+    class _FakeRelRepo:
+        def __init__(self):
+            self.docs = {
+                "src": {"id": "src", "title": "VB 200", "access_scope": "ALL", "version_number": 1},
+            }
+            self.rel = {
+                "id": "rel-1", "source_document_id": "src", "source_version_number": 1,
+                "target_document_id": None, "target_raw_code": "100/QĐ-TEST",
+                "target_norm_code": "100/QD-TEST", "target_scope": "CLAUSE",
+                "target_clause_path": None, "relation_type": "AMENDS",
+                "evidence_excerpt": "Sửa đổi Điều 2", "evidence_hash": "eh1",
+                "resolution_status": "UNRESOLVED", "approval_status": "PROPOSED",
+            }
+        def get_relation_by_id(self, rid):
+            return dict(self.rel) if rid == "rel-1" else None
+        def get_document(self, did):
+            return self.docs.get(did)
+        def update_relation(self, rid, **upd):
+            self.rel.update(upd)
+            return dict(self.rel)
+        def record_revision(self, *args, **kwargs):
+            pass
+
+    svc = DocumentService(_FakeRelRepo())
+    admin = SimpleNamespace(id="u1", email="a@v.vn", full_name="Admin", role="ADMIN", department="BGH", department_code="BAN_GIAM_HIEU")
+    with pytest.raises(HTTPException) as exc:
+        svc.update_relation("src", "rel-1", admin, UpdateRelationRequest(action="approve"))
+    assert exc.value.status_code == 400
+
+
+def test_lexical_sql_ranks_before_limit():
+    from app.repositories.document_repository import DocumentRepository
+
+    captured_sql = []
+    class _FakeConn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params=None):
+            captured_sql.append(sql)
+            return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: {"exists": True})
+    class _FakePool:
+        def connection(self): return _FakeConn()
+
+    repo = DocumentRepository(_FakePool())
+    repo.search_documents_lexical(
+        allowed_scopes=["ALL"],
+        query="Điều 15 học bổng đặc biệt",
+        norm_codes=["500/QC-TEST"],
+        clause_keys=["dieu_15"],
+        exclude_workflow_statuses=["REVOKED"],
+        limit=5,
+    )
+    lex_sql = next(s for s in captured_sql if "FROM documents.documents" in s)
+    assert "ORDER BY" in lex_sql.upper(), f"SQL must rank with ORDER BY before LIMIT! Got:\n{lex_sql}"

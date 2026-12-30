@@ -14,12 +14,16 @@ AnswerStatus = Literal[
 
 class CitationDTO(BaseModel):
     docId: str
+    documentCode: str | None = None
     docTitle: str
+    clausePath: str | None = None
     location: str
     preview: str
     excerpt: str
     chunkId: str | None = None
     sectionId: str | None = None
+    stableSectionId: str | None = None
+    contentHash: str | None = None
     documentVersion: int = 1
     sourceKind: str = "LEGACY_UNKNOWN"
     sheetName: str | None = None
