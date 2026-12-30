@@ -20,7 +20,7 @@ Hệ thống cho phép:
 
 ## 2. Nguyên tắc làm việc của agent
 
-1. **Khảo sát trước khi sửa:** kiểm tra cấu trúc repository, README, cấu hình, các service hiện có và trạng thái Git trước khi thay đổi.
+1. **Khảo sát trước khi sửa:** Ưu tiên sử dụng Graphify để xác định cấu trúc và phạm vi ảnh hưởng. Chỉ đọc mã nguồn, README, cấu hình và tài liệu liên quan trực tiếp đến nhiệm vụ. Luôn kiểm tra trạng thái Git và đối chiếu mã nguồn thực tế trước khi thay đổi.
 2. **Tôn trọng hiện trạng:** không giả định cấu trúc trong tài liệu này đã được triển khai đầy đủ. Cấu trúc và công nghệ đang có trong repository là nguồn tham chiếu thực tế.
 3. **Không tự ý viết lại:** không thay framework, database, thư viện cốt lõi, cách tổ chức service hoặc API đã thống nhất nếu chưa có yêu cầu rõ ràng.
 4. **Ưu tiên thay đổi nhỏ:** chỉ sửa những phần cần thiết để hoàn thành yêu cầu; tránh refactor diện rộng không được yêu cầu.
@@ -30,6 +30,48 @@ Hệ thống cho phép:
 8. **Không tự ý thay đổi dữ liệu người dùng:** không xóa database, volume, file tải lên, migration hoặc dữ liệu demo nếu chưa được yêu cầu.
 9. **Bảo mật thông tin:** không ghi API key, mật khẩu, token, secret hoặc thông tin nhạy cảm vào source code, log, commit hay tài liệu mẫu.
 10. **Không over-engineer:** chỉ dùng pattern, abstraction, queue hoặc công cụ bổ sung khi có nhu cầu rõ ràng trong phạm vi đồ án.
+
+## 2.1. Graphify và tối ưu tài nguyên AI
+
+Dự án sử dụng Graphify để hỗ trợ phân tích kiến trúc,
+quan hệ phụ thuộc và phạm vi ảnh hưởng của mã nguồn.
+
+### Khảo sát trước khi triển khai
+
+- Kiểm tra sự tồn tại của graphify-out/graph.json.
+- Với nhiệm vụ liên quan nhiều file hoặc service,
+  ưu tiên truy vấn Graphify trước khi đọc diện rộng.
+- Sử dụng graphify query, graphify path và graphify explain
+  để xác định các thành phần liên quan.
+- Ưu tiên ngân sách 1000 token cho truy vấn ban đầu.
+- Chỉ mở rộng phạm vi khi kết quả chưa đủ thông tin.
+- Không đọc toàn bộ graph.json hoặc GRAPH_REPORT.md
+  cho những nhiệm vụ nhỏ.
+- Luôn đối chiếu kết quả với mã nguồn thực tế trước khi sửa.
+- Nếu graph không tồn tại hoặc đã lỗi thời,
+  tiếp tục khảo sát trực tiếp các file liên quan.
+
+### Tiết kiệm quota
+
+- Không tự động chạy lại toàn bộ Graphify mỗi phiên.
+- Không tự động sử dụng nhiều subagent cho nhiệm vụ đơn giản.
+- Không đọc lại file đã phân tích nếu chưa thay đổi.
+- Không refactor ngoài phạm vi yêu cầu.
+- Ưu tiên chạy test liên quan trước, mở rộng kiểm thử
+  khi thay đổi có ảnh hưởng liên service.
+- Không tạo báo cáo dài hoặc tài liệu dư thừa.
+- Với nhiệm vụ lớn, duy trì checklist tiến độ ngắn
+  để có thể tiếp tục ở phiên sau.
+
+### Quản lý knowledge graph
+
+- Ưu tiên cập nhật graph theo phần thay đổi khi cần.
+- Không tự động chạy semantic extraction tốn tài nguyên
+  nếu người dùng chưa yêu cầu.
+- Không đưa .env, credentials, backup, dữ liệu cá nhân,
+  tài liệu nội bộ và dữ liệu production vào Graphify.
+- Phân biệt Graphify phục vụ phân tích mã nguồn với
+  hệ thống RAG phục vụ người dùng KnowDesk AI.
 
 ## 3. Kiến trúc định hướng
 
@@ -316,3 +358,12 @@ Sau khi thực hiện:
 4. Nêu rõ phần chưa hoàn thành hoặc giả định còn tồn tại.
 
 **Nguyên tắc cuối cùng:** Hãy xây dựng một đồ án Microservices có cấu trúc rõ ràng, hiểu được và có thể demo trọn vẹn. Ưu tiên tính đúng đắn của nghiệp vụ, ranh giới service, luồng dữ liệu và khả năng giải thích kiến trúc hơn số lượng công nghệ hoặc độ phức tạp của code.
+
+## 14. Codebase Architecture & Impact Analysis (Graphify)
+
+When `graphify-out/` exists in this repository, always consult the knowledge graph **before** running broad `grep` searches or reading many raw source files:
+
+1. Check `graphify-out/GRAPH_REPORT.md` first to orient on architecture, god nodes, and community boundaries.
+2. Use `graphify query "<question>"`, `graphify path "<NodeA>" "<NodeB>"`, and `graphify explain "<Node>"` to trace call flows, cross-service dependencies, and change impact before editing code.
+3. Read raw source files only after narrowing down exact `source_file` and `source_location` targets via the graph (or directly when `graphify-out/` is not present).
+4. After doc/paper/image changes, refresh semantic coverage with `/graphify --update`; code AST updates run automatically via the installed Git hook on commit.
