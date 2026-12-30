@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     deployment_license_mode: str = "academic"  # "academic" or "commercial"
     allow_non_commercial_models: bool = False
 
+    enable_logical_structure: bool = True
+    enable_document_relations: bool = True
+    enable_staged_index_cutover: bool = True
+    auto_retrofit_legacy_store: bool = False
+
     @property
     def effective_metadata_model(self) -> str:
         return (self.ollama_metadata_model or "").strip() or self.ollama_llm_model

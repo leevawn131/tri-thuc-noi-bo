@@ -11,6 +11,10 @@ from pypdf.generic import NameObject
 
 from app.core.config import get_settings
 from app.services.chunker import clean_text, compute_content_hash
+from app.services.structure_analyzer import (
+    detect_repeated_margin_lines,
+    split_page_into_structured_sections,
+)
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 _CID_PATTERN = re.compile(r"\(cid:\d+\)")
@@ -303,36 +307,18 @@ def _split_heading_and_body(
     page_num: int,
     *,
     source_kind: str = "EXTRACTED_TEXT",
+    repeated_margins: set[str] | None = None,
+    active_article_heading: str | None = None,
+    starting_section_idx: int = 1,
 ) -> list[dict]:
-    cleaned = clean_text(page_text)
-    if not cleaned:
-        return []
-
-    blocks = [b.strip() for b in re.split(r"\n(?=#{1,3}\s|Mục\s+\d+|Điều\s+\d+|\d+\.\s+[A-ZÀ-Ỹ])", cleaned) if b.strip()]
-    if not blocks:
-        blocks = [cleaned]
-
-    sections: list[dict] = []
-    for idx, block in enumerate(blocks, start=1):
-        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
-        if len(lines) >= 2 and len(lines[0]) <= 110:
-            heading = lines[0].lstrip("# ").strip()
-            body = "\n".join(lines[1:]).strip()
-        else:
-            heading = f"Nội dung trang {page_num} (Mục {idx})"
-            body = block
-
-        if body:
-            sections.append(
-                {
-                    "location": f"Trang {page_num} · Mục {idx}",
-                    "heading": heading,
-                    "content": body,
-                    "source_kind": source_kind,
-                    "page_number": page_num,
-                    "content_hash": compute_content_hash(f"{heading}\n{body}"),
-                }
-            )
+    sections, _ = split_page_into_structured_sections(
+        page_text,
+        page_num,
+        source_kind=source_kind,
+        repeated_margins=repeated_margins,
+        active_article_heading=active_article_heading,
+        starting_section_idx=starting_section_idx,
+    )
     return sections
 
 
@@ -407,14 +393,36 @@ def _extract_docx(file_bytes: bytes) -> list[dict]:
         else:
             current_lines.append(text)
 
-    for table in doc.tables:
+    for t_idx, table in enumerate(doc.tables, start=1):
         table_lines = []
-        for row in table.rows:
+        headers: list[str] = []
+        for r_idx, row in enumerate(table.rows, start=1):
             cells = [clean_text(cell.text) for cell in row.cells]
-            if any(cells):
-                table_lines.append(" | ".join(cells))
+            if not any(cells):
+                continue
+            if not headers and len([c for c in cells if c]) >= 2:
+                headers = cells
+                table_lines.append("Cột dữ liệu: " + " | ".join(cells))
+            else:
+                table_lines.append(f"[Dòng {r_idx}] " + " | ".join(cells))
         if table_lines:
-            current_lines.append("\n".join(table_lines))
+            flush()
+            table_body = "\n".join(table_lines)
+            t_heading = f"Bảng dữ liệu {t_idx}"
+            sections.append(
+                {
+                    "location": f"Bảng {t_idx} · Dòng 1–{len(table.rows)}",
+                    "heading": t_heading,
+                    "display_heading": t_heading,
+                    "content": table_body,
+                    "source_kind": "TABLE_ROW",
+                    "page_number": 1,
+                    "row_start": 1,
+                    "row_end": len(table.rows),
+                    "content_hash": compute_content_hash(f"{t_heading}\n{table_body}"),
+                }
+            )
+            sec_idx += 1
 
     flush()
     return sections
@@ -503,9 +511,15 @@ async def extract_document_sections(
     mime_type: str,
     needs_ocr: bool,
     pdf_dpi: int | None = None,
+    target_ocr_pages: list[int] | None = None,
 ) -> ExtractionResult:
     ext = Path(filename or "").suffix.lower()
     ocr_extra = {"pdf_dpi": pdf_dpi} if pdf_dpi is not None else {}
+
+    if target_ocr_pages is not None and len(target_ocr_pages) > 0 and ext != ".pdf":
+        raise ValueError(
+            f"Định dạng tệp '{ext or filename}' không hỗ trợ OCR chọn lọc theo trang; cần người quản lý duyệt phương án khác."
+        )
 
     if ext in IMAGE_EXTENSIONS:
         ocr_pages = await _call_ocr_service(file_bytes, filename, mime_type, **ocr_extra)
@@ -566,6 +580,48 @@ async def extract_document_sections(
                 summary="Tệp PDF không có trang nào để trích xuất.",
             )
 
+        if target_ocr_pages:
+            valid_targets = sorted({int(p) for p in target_ocr_pages if 1 <= int(p) <= total_pages})
+            invalid_targets = sorted({int(p) for p in target_ocr_pages if not (1 <= int(p) <= total_pages)})
+            if invalid_targets or not valid_targets:
+                raise ValueError(
+                    f"Danh sách trang OCR không hợp lệ ({target_ocr_pages}); PDF chỉ có {total_pages} trang."
+                )
+            ocr_pages_data = await _call_ocr_service(
+                file_bytes,
+                filename,
+                "application/pdf",
+                page_numbers=valid_targets,
+                **ocr_extra,
+            )
+            ocr_text_by_page = {
+                int(p.get("page_number", 0)): p.get("text", "") for p in ocr_pages_data
+            }
+            repeated_margins = detect_repeated_margin_lines(inspected)
+            sections = []
+            header_ocr_text = ocr_text_by_page.get(1, "")
+            active_art: str | None = None
+            for p_num in valid_targets:
+                p_secs, active_art = split_page_into_structured_sections(
+                    ocr_text_by_page.get(p_num, ""),
+                    p_num,
+                    source_kind="OCR_TEXT",
+                    repeated_margins=repeated_margins,
+                    active_article_heading=active_art,
+                )
+                sections.extend(p_secs)
+            pages_label = ", ".join(str(p) for p in valid_targets)
+            return ExtractionResult(
+                sections=sections,
+                ocr_used=True,
+                ocr_pages=valid_targets,
+                total_pages=total_pages,
+                summary=f"Đã chạy OCR chọn lọc đúng {len(valid_targets)}/{total_pages} trang PDF (trang {pages_label}).",
+                header_ocr_text=header_ocr_text.strip(),
+            )
+
+        repeated_margins = detect_repeated_margin_lines(inspected)
+
         if needs_ocr:
             all_pages = [p for p, _, _ in inspected]
             ocr_pages_data = await _call_ocr_service(
@@ -577,11 +633,19 @@ async def extract_document_sections(
             )
             sections = []
             header_ocr_text = ""
+            active_art = None
             for p in ocr_pages_data:
                 p_num = int(p.get("page_number", 1))
                 if p_num == 1 and not header_ocr_text:
                     header_ocr_text = p.get("text", "") or ""
-                sections.extend(_split_heading_and_body(p.get("text", ""), p_num, source_kind="OCR_TEXT"))
+                p_secs, active_art = split_page_into_structured_sections(
+                    p.get("text", ""),
+                    p_num,
+                    source_kind="OCR_TEXT",
+                    repeated_margins=repeated_margins,
+                    active_article_heading=active_art,
+                )
+                sections.extend(p_secs)
             return ExtractionResult(
                 sections=sections,
                 ocr_used=True,
@@ -605,10 +669,18 @@ async def extract_document_sections(
             }
             ocr_set = set(pages_to_ocr)
             sections = []
+            active_art = None
             for idx, pypdf_text, _ in inspected:
                 page_text = ocr_text_by_page.get(idx, "") if idx in ocr_set else pypdf_text
                 page_kind = "OCR_TEXT" if idx in ocr_set else "EXTRACTED_TEXT"
-                sections.extend(_split_heading_and_body(page_text, idx, source_kind=page_kind))
+                p_secs, active_art = split_page_into_structured_sections(
+                    page_text,
+                    idx,
+                    source_kind=page_kind,
+                    repeated_margins=repeated_margins,
+                    active_article_heading=active_art,
+                )
+                sections.extend(p_secs)
 
             header_ocr_text = ocr_text_by_page.get(1, "")
             if 1 not in ocr_set and _header_has_missing_stamped_fields(inspected[0][1]):
@@ -651,8 +723,16 @@ async def extract_document_sections(
             )
 
         sections = []
+        active_art = None
         for idx, page_text, _ in inspected:
-            sections.extend(_split_heading_and_body(page_text, idx, source_kind="EXTRACTED_TEXT"))
+            p_secs, active_art = split_page_into_structured_sections(
+                page_text,
+                idx,
+                source_kind="EXTRACTED_TEXT",
+                repeated_margins=repeated_margins,
+                active_article_heading=active_art,
+            )
+            sections.extend(p_secs)
         return ExtractionResult(
             sections=sections,
             ocr_used=False,

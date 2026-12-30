@@ -205,3 +205,113 @@ export function formatProcessingError(rawError) {
 
   return { summary, suggestion, recommendedAction, detail };
 }
+
+export function normalizeVietnameseSearch(value) {
+  return String(value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const _PAGE_NUM_ONLY_RE =
+  /^\s*(?:[-–—*[(]?\s*\d{1,4}\s*[-–—*\])]?|trang\s+\d{1,4}(?:\s*\/\s*\d{1,4})?|page\s+\d{1,4})\s*$/i;
+const _PRIZE_ROW_RE =
+  /^\s*\d+\s+[A-ZÀ-Ỹa-zà-ỹ][^.\n]{0,70}\b(?:Nhất|Nhì|Ba|Khuyến\s+khích|HCB|HCV|HCĐ|Đội\s+số\s+\d+)\b/i;
+const _TABLE_COL_HEADER_RE =
+  /^\s*(?:STT|TT|Số\s*TT)\b(?:\s*[|;\t]\s*|\s{2,}|\s+(?:Họ\s+và\s+tên|Tên|Đơn\s+vị|Nội\s+dung|Môn|Giải|Mã))/i;
+const _PERSON_ROW_RE =
+  /^\s*\d{1,3}[.)]?\s+[A-ZĐÂĂÊÔƠƯ][a-zà-ỹđ]+(?:\s+[A-ZĐÂĂÊÔƠƯ][a-zà-ỹđ]+){1,4}\s*(?:[|;]|Khoa|Phòng|Viện|Trường|Lớp|Đội)\b/;
+
+export function getSafeSectionDisplayTitle(section, index = 0) {
+  if (!section) return `Mục ${index + 1}`;
+  const explicit = String(section.displayHeading || '').trim();
+  if (explicit) return explicit;
+
+  const raw = String(section.heading || '').trim();
+  const content = String(section.content || '');
+  const pgMatch = String(section.location || '').match(/Trang\s+(\d+)/i);
+  const pg = section.pageNumber || (pgMatch ? Number(pgMatch[1]) : 1);
+
+  const isBadRaw =
+    !raw ||
+    _PAGE_NUM_ONLY_RE.test(raw) ||
+    _PRIZE_ROW_RE.test(raw) ||
+    _TABLE_COL_HEADER_RE.test(raw) ||
+    _PERSON_ROW_RE.test(raw) ||
+    raw.split('|').length >= 3 ||
+    raw.toLowerCase().startsWith('nội dung trang') ||
+    raw.toLowerCase().startsWith('mục nội dung');
+
+  if (!isBadRaw) return raw;
+
+  const looksTable =
+    section.sourceKind === 'TABLE_ROW' ||
+    _PRIZE_ROW_RE.test(raw) ||
+    _TABLE_COL_HEADER_RE.test(raw) ||
+    content.split('\n').filter((ln) => ln.includes('|')).length >= 2 ||
+    _PRIZE_ROW_RE.test(content);
+
+  if (looksTable) {
+    const isSports = /giải\s+thể\s+thao|cầu\s+lông|bóng\s+chuyền|đơn\s+nam|đơn\s+nữ/i.test(
+      `${raw}\n${content}`
+    );
+    return isSports ? `Bảng kết quả · Trang ${pg}` : `Bảng dữ liệu · Trang ${pg}`;
+  }
+  if (pg > 1) return `Nội dung tiếp theo · Trang ${pg}`;
+  return `Nội dung · Trang ${pg} (Mục ${index + 1})`;
+}
+
+export const VALIDITY_MODE_OPTIONS = [
+  { value: 'BOUNDED', label: 'Có thời hạn' },
+  { value: 'START_ONLY', label: 'Chỉ có ngày bắt đầu' },
+  { value: 'CONFIRMED_NO_EXPIRY', label: 'Không thời hạn' },
+  { value: 'UNKNOWN', label: 'Chưa xác định' },
+];
+
+export const RELATION_TYPE_META = {
+  BASIS: { label: 'Căn cứ', tone: 'neutral' },
+  CITES: { label: 'Viện dẫn', tone: 'neutral' },
+  AMENDS: { label: 'Sửa đổi', tone: 'processing' },
+  SUPPLEMENTS: { label: 'Bổ sung', tone: 'primary' },
+  REPEALS: { label: 'Bãi bỏ', tone: 'failed' },
+  SUPERSEDES: { label: 'Thay thế toàn văn', tone: 'failed' },
+  REPLACES_PHRASE: { label: 'Thay cụm từ', tone: 'processing' },
+  CORRIGENDUM: { label: 'Đính chính', tone: 'primary' },
+  EXTENDS: { label: 'Gia hạn', tone: 'ready' },
+  SUSPENDS: { label: 'Tạm ngưng', tone: 'failed' },
+  RESTORES: { label: 'Khôi phục', tone: 'ready' },
+  ATTACHED_REGULATION: { label: 'Quy chế kèm theo', tone: 'primary' },
+  HAS_APPENDIX: { label: 'Phụ lục', tone: 'neutral' },
+  CANDIDATE_SIMILAR: { label: 'Gợi ý tương tự', tone: 'neutral' },
+};
+
+export function getRelationApprovalMeta(status) {
+  switch (status) {
+    case 'APPROVED':
+      return { tone: 'ready', label: 'Đã duyệt' };
+    case 'REJECTED':
+      return { tone: 'failed', label: 'Đã từ chối' };
+    case 'NEEDS_RECHECK':
+      return { tone: 'failed', label: 'Cần kiểm tra lại' };
+    case 'PROPOSED':
+    default:
+      return { tone: 'processing', label: 'Đề xuất chờ duyệt' };
+  }
+}
+
+export function getRelationResolutionMeta(status) {
+  switch (status) {
+    case 'RESOLVED':
+      return { tone: 'ready', label: 'Đã nối đích' };
+    case 'AMBIGUOUS':
+      return { tone: 'failed', label: 'Nhiều đích khả dĩ' };
+    case 'STALE_EVIDENCE':
+      return { tone: 'failed', label: 'Bằng chứng đã sửa' };
+    case 'UNRESOLVED':
+    default:
+      return { tone: 'neutral', label: 'Chưa tìm thấy đích' };
+  }
+}

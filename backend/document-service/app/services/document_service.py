@@ -19,17 +19,25 @@ from app.repositories.document_repository import DocumentRepository
 from app.schemas.document import (
     CheckAccessRequest,
     CheckAccessResponse,
+    CreateRelationRequest,
     DocumentAccessStatus,
     DocumentExcerptResponse,
+    DocumentRelationDTO,
+    DocumentRelationsResponse,
     DocumentResponse,
     DocumentRevisionDTO,
     DocumentSectionDTO,
     DocumentStatsResponse,
     InternalDocumentInfo,
     InternalSectionDTO,
+    LexicalSearchRequest,
+    LexicalSearchResponse,
     ProcessingLogDTO,
     ProcessingResultUpdate,
+    ResolveEffectiveRequest,
+    StructureNodeDTO,
     UpdateDocumentRequest,
+    UpdateRelationRequest,
     VALID_ACCESS_SCOPES,
     VerifyEvidenceRequest,
     VerifyEvidenceResponse,
@@ -40,6 +48,20 @@ from app.schemas.document import (
     format_iso_date,
     format_vn_date,
     parse_iso_date,
+)
+from app.services.effective_resolver import (
+    resolve_effective_state,
+    select_relevant_primary_sections,
+    topic_conflict_key,
+)
+from app.services.relation_service import (
+    detect_supersede_cycle,
+    evidence_hash,
+    filter_relations_for_user,
+    normalize_clause_key,
+    normalize_doc_code_key,
+    resolve_relation_target,
+    strip_accents,
 )
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".xlsx", ".png", ".jpg", ".jpeg"}
@@ -155,15 +177,64 @@ def _section_to_dto(s: dict[str, Any]) -> DocumentSectionDTO:
         stableSectionId=s.get("stable_section_id") or s.get("id"),
         location=s["location"],
         heading=s["heading"],
+        displayHeading=s.get("display_heading"),
         content=s["content"],
         sourceKind=s.get("source_kind") or "EXTRACTED_TEXT",
         versionNumber=int(s.get("version_number") or 1),
         pageNumber=s.get("page_number"),
+        pageEnd=s.get("page_end"),
+        charStart=s.get("char_start"),
+        charEnd=s.get("char_end"),
         sheetName=s.get("sheet_name"),
         rowStart=s.get("row_start"),
         rowEnd=s.get("row_end"),
         contentHash=s.get("content_hash"),
         manuallyEdited=bool(s.get("manually_edited", False)),
+    )
+
+
+def _relation_to_dto(r: dict[str, Any]) -> DocumentRelationDTO:
+    return DocumentRelationDTO(
+        id=str(r["id"]),
+        sourceDocumentId=str(r["source_document_id"]),
+        sourceVersionNumber=int(r.get("source_version_number") or 1),
+        sourceTitle=r.get("source_title"),
+        sourceDocumentCode=r.get("source_document_code"),
+        sourceStableSectionId=r.get("source_stable_section_id"),
+        sourcePage=r.get("source_page"),
+        sourceCharStart=r.get("source_char_start"),
+        sourceCharEnd=r.get("source_char_end"),
+        evidenceExcerpt=r.get("evidence_excerpt") or "",
+        evidenceHash=r.get("evidence_hash") or "",
+        targetDocumentId=r.get("target_document_id"),
+        targetTitle=r.get("target_title"),
+        targetDocumentCode=r.get("target_document_code"),
+        targetStableNodeId=r.get("target_stable_node_id"),
+        targetRawCode=r.get("target_raw_code"),
+        targetNormCode=r.get("target_norm_code"),
+        targetIssuedDate=format_iso_date(r.get("target_issued_date")),
+        targetIssuingBody=r.get("target_issuing_body"),
+        targetClausePath=r.get("target_clause_path"),
+        targetNormClauseKey=r.get("target_norm_clause_key"),
+        targetScope=r.get("target_scope") or "DOCUMENT",
+        candidateTargetIds=list(r.get("candidate_target_ids") or []),
+        relationType=r["relation_type"],
+        replacementText=r.get("replacement_text"),
+        replacedPhrase=r.get("replaced_phrase"),
+        conditionNote=r.get("condition_note"),
+        audienceScope=r.get("audience_scope"),
+        effectiveFrom=format_iso_date(r.get("effective_from")),
+        effectiveTo=format_iso_date(r.get("effective_to")),
+        resolutionStatus=r.get("resolution_status") or "UNRESOLVED",
+        approvalStatus=r.get("approval_status") or "PROPOSED",
+        confidence=float(r.get("confidence") or 0.8),
+        extractionMethod=r.get("extraction_method") or "rule",
+        ruleVersion=r.get("rule_version") or "v1",
+        approvedBy=r.get("approved_by"),
+        approvedAt=r["approved_at"].isoformat() if hasattr(r.get("approved_at"), "isoformat") else r.get("approved_at"),
+        changeReason=r.get("change_reason"),
+        createdAt=r["created_at"].isoformat() if hasattr(r.get("created_at"), "isoformat") else str(r.get("created_at") or ""),
+        updatedAt=r["updated_at"].isoformat() if hasattr(r.get("updated_at"), "isoformat") else str(r.get("updated_at") or ""),
     )
 
 
@@ -229,10 +300,12 @@ def to_document_response(
         manualLockedFields=list(row.get("manual_locked_fields") or []),
         sectionsManuallyEdited=bool(row.get("sections_manually_edited", False)),
         extractedMilestones=list(row.get("extracted_milestones") or []),
+        referencedDocuments=list(row.get("referenced_documents") or []),
         contentHash=row.get("content_hash"),
         embeddingProvider=row.get("embedding_provider"),
         embeddingModel=row.get("embedding_model"),
         embeddingDim=row.get("embedding_dim"),
+        pendingIndexVersion=row.get("pending_index_version"),
         scopeReviewRequired=bool(row.get("scope_review_required", False)),
         source=row["source"],
         sourceUrl=row.get("source_url"),
@@ -285,11 +358,187 @@ def _snapshot_doc(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _topic_key(row: dict[str, Any]) -> str | None:
-    """Heuristic key to detect un-superseded conflicting active documents (same title/code prefix)."""
-    code = (row.get("document_code") or "").strip().lower()
-    if code:
-        return f"code:{code}"
-    return None
+    return topic_conflict_key(row)
+
+
+def _compute_section_hash(heading: str, content: str) -> str:
+    import hashlib
+    norm = re.sub(r"\s+", " ", f"{heading}\n{content}".strip())
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _diff_and_merge_sections(
+    existing_sections: list[dict[str, Any]],
+    *,
+    full_sections: list[DocumentSectionDTO] | None,
+    section_ops: Any | None,
+    doc_version: int,
+) -> tuple[list[dict[str, Any]] | None, list[str], bool]:
+    """Compare incoming sections/sectionOps against saved sections.
+
+    Guarantees:
+    - Unchanged sections KEEP exact id, stable_section_id, source_kind (TABLE_ROW/OCR_TEXT/EXTRACTED_TEXT),
+      page/sheet/row metadata, content_hash, and manually_edited flag!
+    - Only genuinely added/modified sections become HUMAN_APPROVED + manually_edited=True.
+    - Returns (merged_sections_or_None_if_no_change, modified_stable_section_ids, text_changed).
+    """
+    existing_by_key: dict[str, dict[str, Any]] = {}
+    for s in existing_sections:
+        if s.get("id"):
+            existing_by_key[str(s["id"])] = s
+        if s.get("stable_section_id"):
+            existing_by_key[str(s["stable_section_id"])] = s
+
+    modified_ids: list[str] = []
+    if section_ops is not None:
+        merged_list = [dict(s) for s in existing_sections]
+        delete_set = {str(d) for d in (section_ops.deleteIds or [])}
+        text_changed = False
+
+        if delete_set:
+            before_len = len(merged_list)
+            for s in merged_list:
+                if str(s.get("id")) in delete_set or str(s.get("stable_section_id")) in delete_set:
+                    modified_ids.append(str(s.get("stable_section_id") or s.get("id")))
+            merged_list = [
+                s for s in merged_list
+                if str(s.get("id")) not in delete_set and str(s.get("stable_section_id")) not in delete_set
+            ]
+            if len(merged_list) != before_len:
+                text_changed = True
+
+        for inc in (section_ops.upsert or []):
+            inc_dict = inc.model_dump()
+            lookup_key = str(inc_dict.get("stableSectionId") or inc_dict.get("id") or "")
+            old = existing_by_key.get(lookup_key) if lookup_key else None
+            if old is None:
+                # New section addition
+                new_id = lookup_key or str(uuid.uuid4())
+                ch = _compute_section_hash(inc_dict["heading"], inc_dict["content"])
+                merged_list.append(
+                    {
+                        "id": new_id,
+                        "stable_section_id": new_id,
+                        "location": inc_dict["location"],
+                        "heading": inc_dict["heading"],
+                        "display_heading": inc_dict.get("displayHeading"),
+                        "content": inc_dict["content"],
+                        "source_kind": "HUMAN_APPROVED",
+                        "version_number": doc_version + 1,
+                        "page_number": inc_dict.get("pageNumber"),
+                        "page_end": inc_dict.get("pageEnd"),
+                        "char_start": inc_dict.get("charStart"),
+                        "char_end": inc_dict.get("charEnd"),
+                        "sheet_name": inc_dict.get("sheetName"),
+                        "row_start": inc_dict.get("rowStart"),
+                        "row_end": inc_dict.get("rowEnd"),
+                        "content_hash": ch,
+                        "manually_edited": True,
+                    }
+                )
+                text_changed = True
+                continue
+
+            heading_changed = (inc_dict["heading"] or "").strip() != (old.get("heading") or "").strip()
+            content_changed = (inc_dict["content"] or "").strip() != (old.get("content") or "").strip()
+            disp_changed = (
+                "displayHeading" in inc.model_fields_set
+                and inc_dict.get("displayHeading") != old.get("display_heading")
+            )
+            if not heading_changed and not content_changed and not disp_changed:
+                continue
+
+            target_sid = str(old.get("stable_section_id") or old.get("id"))
+            for i, cur_s in enumerate(merged_list):
+                if str(cur_s.get("stable_section_id") or cur_s.get("id")) == target_sid:
+                    if heading_changed or content_changed:
+                        merged_list[i] = {
+                            **cur_s,
+                            "heading": inc_dict["heading"],
+                            "display_heading": inc_dict.get("displayHeading") if "displayHeading" in inc.model_fields_set else cur_s.get("display_heading"),
+                            "content": inc_dict["content"],
+                            "source_kind": "HUMAN_APPROVED",
+                            "manually_edited": True,
+                            "content_hash": _compute_section_hash(inc_dict["heading"], inc_dict["content"]),
+                        }
+                        modified_ids.append(target_sid)
+                        text_changed = True
+                    else:
+                        merged_list[i] = {**cur_s, "display_heading": inc_dict.get("displayHeading")}
+                    break
+
+        if not text_changed:
+            return None, [], False
+        return merged_list, modified_ids, True
+
+    if full_sections is None:
+        return None, [], False
+
+    # Legacy full-array PUT: preserve untouched sections byte-for-byte (including TABLE_ROW/OCR_TEXT)!
+    merged_legacy: list[dict[str, Any]] = []
+    any_change = len(full_sections) != len(existing_sections)
+    seen_old_keys: set[str] = set()
+
+    for idx, inc in enumerate(full_sections):
+        inc_dict = inc.model_dump()
+        lookup_key = str(inc_dict.get("stableSectionId") or inc_dict.get("id") or "")
+        old = existing_by_key.get(lookup_key) if lookup_key else None
+        if old is not None:
+            sid = str(old.get("stable_section_id") or old.get("id"))
+            seen_old_keys.add(sid)
+            heading_changed = (inc_dict["heading"] or "").strip() != (old.get("heading") or "").strip()
+            content_changed = (inc_dict["content"] or "").strip() != (old.get("content") or "").strip()
+            location_changed = (inc_dict["location"] or "").strip() != (old.get("location") or "").strip()
+            if not heading_changed and not content_changed and not location_changed:
+                merged_legacy.append(dict(old))
+                if idx >= len(existing_sections) or str(existing_sections[idx].get("stable_section_id") or existing_sections[idx].get("id")) != sid:
+                    any_change = True
+                continue
+            merged_legacy.append(
+                {
+                    **old,
+                    "location": inc_dict["location"],
+                    "heading": inc_dict["heading"],
+                    "display_heading": inc_dict.get("displayHeading") if "displayHeading" in inc.model_fields_set else old.get("display_heading"),
+                    "content": inc_dict["content"],
+                    "source_kind": "HUMAN_APPROVED",
+                    "manually_edited": True,
+                    "content_hash": _compute_section_hash(inc_dict["heading"], inc_dict["content"]),
+                }
+            )
+            modified_ids.append(sid)
+            any_change = True
+        else:
+            new_id = lookup_key or str(uuid.uuid4())
+            merged_legacy.append(
+                {
+                    "id": new_id,
+                    "stable_section_id": new_id,
+                    "location": inc_dict["location"],
+                    "heading": inc_dict["heading"],
+                    "display_heading": inc_dict.get("displayHeading"),
+                    "content": inc_dict["content"],
+                    "source_kind": "HUMAN_APPROVED",
+                    "version_number": doc_version + 1,
+                    "page_number": inc_dict.get("pageNumber"),
+                    "sheet_name": inc_dict.get("sheetName"),
+                    "row_start": inc_dict.get("rowStart"),
+                    "row_end": inc_dict.get("rowEnd"),
+                    "content_hash": _compute_section_hash(inc_dict["heading"], inc_dict["content"]),
+                    "manually_edited": True,
+                }
+            )
+            any_change = True
+
+    for old in existing_sections:
+        sid = str(old.get("stable_section_id") or old.get("id"))
+        if sid not in seen_old_keys:
+            modified_ids.append(sid)
+            any_change = True
+
+    if not any_change:
+        return None, [], False
+    return merged_legacy, modified_ids, True
 
 
 class DocumentService:
@@ -347,8 +596,10 @@ class DocumentService:
         *,
         section_id: str | None = None,
         location: str | None = None,
+        content_hash: str | None = None,
+        expected_version: int | None = None,
     ) -> DocumentExcerptResponse:
-        """Authenticated read-only single-excerpt view (never exposes logs/full file/edit rights)."""
+        """Authenticated read-only single-excerpt view anchored by stable ID/hash (never jumps to wrong clause!)."""
         row = self.repo.get_document(doc_id)
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy tài liệu.")
@@ -371,13 +622,17 @@ class DocumentService:
                 (s for s in sections if s.get("id") == section_id or s.get("stable_section_id") == section_id),
                 None,
             )
-        if matched is None and location:
+        if matched is None and content_hash:
+            matched = next((s for s in sections if s.get("content_hash") == content_hash), None)
+        if matched is None and location and not section_id:
             matched = next((s for s in sections if s.get("location") == location), None)
         if matched is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Không tìm thấy đoạn trích được yêu cầu.",
+                detail="Không tìm thấy đoạn trích gốc khớp định danh (tài liệu có thể đã được chia lại mục hoặc đổi phiên bản).",
             )
+        cur_ver = int(row.get("version_number") or 1)
+        v_mismatch = bool(expected_version is not None and int(expected_version) != cur_ver)
         v_status, v_label = compute_validity(
             row.get("effective_from"),
             row.get("effective_to"),
@@ -388,7 +643,9 @@ class DocumentService:
             docId=row["id"],
             docTitle=row["title"],
             documentCode=row.get("document_code"),
-            documentVersion=int(row.get("version_number") or 1),
+            documentVersion=int(expected_version) if expected_version is not None else cur_ver,
+            activeDocumentVersion=cur_ver,
+            versionMismatch=v_mismatch,
             workflowStatus=row.get("workflow_status") or "PUBLISHED",
             reviewStatus=row.get("review_status") or "LEGACY_UNVERIFIED",
             validityStatus=v_status,
@@ -398,7 +655,9 @@ class DocumentService:
             sectionId=matched.get("stable_section_id") or matched.get("id"),
             location=matched["location"],
             heading=matched["heading"],
+            displayHeading=matched.get("display_heading"),
             content=matched["content"],
+            contentHash=matched.get("content_hash"),
             sourceKind=matched.get("source_kind") or "EXTRACTED_TEXT",
             sheetName=matched.get("sheet_name"),
             rowStart=matched.get("row_start"),
@@ -591,21 +850,53 @@ class DocumentService:
                 detail="Chỉ Ban Giám hiệu / Quản trị viên mới được đặt phạm vi ADMIN_ONLY.",
             )
 
+        cur_version = int(existing.get("version_number") or 1)
+        if payload.expectedVersion is not None and int(payload.expectedVersion) != cur_version:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Tài liệu đã được cập nhật lên phiên bản v{cur_version} ở tab hoặc phiên khác. "
+                    "Vui lòng tải lại trước khi lưu để tránh ghi đè."
+                ),
+            )
+
+        existing_sections = self.repo.get_sections(doc_id)
+        existing_logs = self.repo.get_logs(doc_id)
+
+        # UI-only displayHeading updates: NEVER bump version, lock text, or trigger embedding!
+        display_headings_updated = False
+        if payload.sectionOps is not None and payload.sectionOps.displayHeadings:
+            clean_map = {
+                str(k): (_clean_optional_text(v) if v is not None else None)
+                for k, v in payload.sectionOps.displayHeadings.items()
+            }
+            if hasattr(self.repo, "update_display_headings"):
+                self.repo.update_display_headings(doc_id, clean_map)
+                display_headings_updated = True
+
         fields_set = payload.model_fields_set
         meta_kwargs: dict[str, Any] = {}
         locked = set(existing.get("manual_locked_fields") or [])
         provenance = dict(existing.get("field_provenance") or {})
+        changed_meta_keys: list[str] = []
 
         if payload.title is not None:
-            meta_kwargs["title"] = payload.title.strip()
-            locked.add("title")
-            provenance["title"] = {"value": meta_kwargs["title"], "source": "human_approved", "method": "manual", "updated_by": user.email, "status": "APPROVED"}
+            new_title = payload.title.strip()
+            if new_title != (existing.get("title") or "").strip():
+                meta_kwargs["title"] = new_title
+                locked.add("title")
+                changed_meta_keys.append("title")
+                provenance["title"] = {"value": new_title, "source": "human_approved", "method": "manual", "updated_by": user.email, "status": "APPROVED"}
 
         resolved_type = _clean_optional_text(payload.documentType) or _clean_optional_text(payload.category)
         if resolved_type is not None:
-            meta_kwargs["document_type"] = resolved_type
-            meta_kwargs["category"] = resolved_type
-            locked.add("document_type")
+            old_type = _clean_optional_text(existing.get("document_type")) or _clean_optional_text(existing.get("category"))
+            if resolved_type != old_type:
+                meta_kwargs["document_type"] = resolved_type
+                meta_kwargs["category"] = resolved_type
+                locked.add("document_type")
+                changed_meta_keys.append("document_type")
+                provenance["document_type"] = {"value": resolved_type, "source": "human_approved", "method": "manual", "updated_by": user.email, "status": "APPROVED"}
 
         text_field_map = (
             ("documentCode", "document_code"),
@@ -618,78 +909,99 @@ class DocumentService:
         for dto_key, db_col in text_field_map:
             if dto_key in fields_set:
                 val = _clean_optional_text(getattr(payload, dto_key))
-                meta_kwargs[db_col] = val
-                locked.add(db_col)
-                provenance[db_col] = {"value": val, "source": "human_approved", "method": "manual", "updated_by": user.email, "status": "APPROVED"}
+                old_val = _clean_optional_text(existing.get(db_col))
+                if val != old_val:
+                    meta_kwargs[db_col] = val
+                    locked.add(db_col)
+                    changed_meta_keys.append(db_col)
+                    provenance[db_col] = {"value": val, "source": "human_approved", "method": "manual", "updated_by": user.email, "status": "APPROVED"}
 
         if "issuedDate" in fields_set:
-            meta_kwargs["issued_date"] = _parse_optional_date(
+            new_issued = _parse_optional_date(
                 payload.issuedDate, field_label="Ngày ban hành", strict=True
             )
-            locked.add("issued_date")
-            provenance["issued_date"] = {
-                "value": format_iso_date(meta_kwargs["issued_date"]),
-                "source": "human_approved",
-                "method": "manual",
-                "updated_by": user.email,
-                "status": "APPROVED",
-            }
+            old_issued = parse_iso_date(existing.get("issued_date"))
+            if new_issued != old_issued:
+                meta_kwargs["issued_date"] = new_issued
+                locked.add("issued_date")
+                changed_meta_keys.append("issued_date")
+                provenance["issued_date"] = {
+                    "value": format_iso_date(new_issued),
+                    "source": "human_approved",
+                    "method": "manual",
+                    "updated_by": user.email,
+                    "status": "APPROVED",
+                }
 
+        old_eff_from = parse_iso_date(existing.get("effective_from"))
+        old_eff_to = parse_iso_date(existing.get("effective_to"))
         final_eff_from = (
             _parse_optional_date(payload.effectiveFrom, field_label="Hiệu lực từ ngày", strict=True)
             if "effectiveFrom" in fields_set
-            else parse_iso_date(existing.get("effective_from"))
+            else old_eff_from
         )
         final_eff_to = (
             _parse_optional_date(payload.effectiveTo, field_label="Hiệu lực đến ngày", strict=True)
             if "effectiveTo" in fields_set
-            else parse_iso_date(existing.get("effective_to"))
+            else old_eff_to
         )
         if final_eff_from and final_eff_to and final_eff_from > final_eff_to:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Ngày bắt đầu hiệu lực phải nhỏ hơn hoặc bằng ngày hết hạn.",
             )
-        if "effectiveFrom" in fields_set:
+        if "effectiveFrom" in fields_set and final_eff_from != old_eff_from:
             meta_kwargs["effective_from"] = final_eff_from
             locked.add("effective_from")
+            changed_meta_keys.append("effective_from")
             provenance["effective_from"] = {"value": format_iso_date(final_eff_from), "source": "human_approved", "method": "manual", "updated_by": user.email, "status": "APPROVED"}
-        if "effectiveTo" in fields_set:
+        if "effectiveTo" in fields_set and final_eff_to != old_eff_to:
             meta_kwargs["effective_to"] = final_eff_to
             locked.add("effective_to")
+            changed_meta_keys.append("effective_to")
             provenance["effective_to"] = {"value": format_iso_date(final_eff_to), "source": "human_approved", "method": "manual", "updated_by": user.email, "status": "APPROVED"}
 
+        old_vmode = existing.get("validity_mode") or "UNKNOWN"
         if "validityMode" in fields_set and payload.validityMode is not None:
-            meta_kwargs["validity_mode"] = payload.validityMode
-            locked.add("validity_mode")
-        elif "effectiveFrom" in fields_set or "effectiveTo" in fields_set:
+            if payload.validityMode != old_vmode:
+                meta_kwargs["validity_mode"] = payload.validityMode
+                locked.add("validity_mode")
+                changed_meta_keys.append("validity_mode")
+        elif "effective_from" in changed_meta_keys or "effective_to" in changed_meta_keys:
             if final_eff_from and final_eff_to:
-                meta_kwargs["validity_mode"] = "BOUNDED"
+                derived_mode = "BOUNDED"
             elif final_eff_to:
-                meta_kwargs["validity_mode"] = "BOUNDED"
+                derived_mode = "BOUNDED"
             elif final_eff_from:
-                meta_kwargs["validity_mode"] = "START_ONLY"
+                derived_mode = "START_ONLY"
             else:
-                meta_kwargs["validity_mode"] = "UNKNOWN"
+                derived_mode = "UNKNOWN"
+            if derived_mode != old_vmode:
+                meta_kwargs["validity_mode"] = derived_mode
 
-        sections_changed = payload.sections is not None
-        sections_data = None
-        if sections_changed and payload.sections is not None:
-            sections_data = []
-            for sec in payload.sections:
-                sd = sec.model_dump()
-                sd["source_kind"] = "HUMAN_APPROVED"
-                sd["manually_edited"] = True
-                sections_data.append(sd)
+        scope_changed = payload.accessScope is not None and payload.accessScope != existing.get("access_scope")
+
+        # Diff sections accurately so untouched TABLE_ROW/OCR_TEXT sections stay intact!
+        sections_data, modified_section_ids, sections_changed = _diff_and_merge_sections(
+            existing_sections,
+            full_sections=payload.sections,
+            section_ops=payload.sectionOps,
+            doc_version=cur_version,
+        )
+
+        # TRUE NO-OP: no metadata, no scope, no section text changes -> 0 version bump, 0 job, 0 embedding!
+        if not changed_meta_keys and not scope_changed and not sections_changed:
+            refreshed_secs = self.repo.get_sections(doc_id) if display_headings_updated else existing_sections
+            return to_document_response(existing, sections=refreshed_secs, logs=existing_logs)
 
         # Save revision snapshot of previous version before updating
         self.repo.record_revision(
             doc_id,
-            version_number=int(existing.get("version_number") or 1),
+            version_number=cur_version,
             action="BEFORE_UPDATE",
             actor_id=user.id,
             actor_name=user.full_name,
-            snapshot=_snapshot_doc(existing),
+            snapshot={**_snapshot_doc(existing), "changed_fields": changed_meta_keys + (["access_scope"] if scope_changed else []) + (["sections"] if sections_changed else [])},
             note="Bản chụp trước khi chỉnh sửa thủ công.",
         )
 
@@ -700,6 +1012,7 @@ class DocumentService:
             dispatch_mode = payload.syncVectorMode
 
         target_status = existing["status"] if dispatch_mode in {"update_payload", "none"} else "PROCESSING"
+        # NEVER auto-promote entire document review_status to APPROVED just because a user edited a date/scope!
         updated = self.repo.update_document_and_sections(
             doc_id,
             sections=sections_data,
@@ -708,14 +1021,25 @@ class DocumentService:
             manual_locked_fields=sorted(locked),
             sections_manually_edited=True if sections_changed else None,
             field_provenance=provenance,
-            review_status="APPROVED" if locked else existing.get("review_status"),
+            review_status=existing.get("review_status"),
             log_message=(
-                f"Đã lưu chỉnh sửa thủ công (đồng bộ vector: {dispatch_mode})."
+                f"Đã lưu chỉnh sửa thủ công ({', '.join(changed_meta_keys + (['access_scope'] if scope_changed else []) + (['sections'] if sections_changed else []))}; đồng bộ: {dispatch_mode})."
             ),
-            **({"access_scope": payload.accessScope} if payload.accessScope is not None else {}),
+            **({"access_scope": payload.accessScope} if scope_changed else {}),
             **meta_kwargs,
         )
         assert updated is not None
+
+        # Mark relations referencing edited evidence sections as NEEDS_RECHECK
+        if modified_section_ids and hasattr(self.repo, "mark_relations_recheck_for_sections"):
+            self.repo.mark_relations_recheck_for_sections(doc_id, modified_section_ids)
+
+        # If document_code changed, try targeted resolution of waiting UNRESOLVED relations
+        if "document_code" in changed_meta_keys and updated.get("document_code") and hasattr(self.repo, "resolve_pending_relations_for_code"):
+            self.repo.resolve_pending_relations_for_code(
+                normalize_doc_code_key(updated["document_code"]),
+                doc_id,
+            )
 
         if dispatch_mode != "none":
             if dispatch_mode == "update_payload":
@@ -872,6 +1196,7 @@ class DocumentService:
         mode: str = "full",
         force_ocr: bool = False,
         override_manual: bool = False,
+        target_pages: list[int] | None = None,
     ) -> DocumentResponse:
         existing = self.repo.get_document(doc_id)
         if not existing:
@@ -880,6 +1205,16 @@ class DocumentService:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bạn không có quyền xử lý lại tài liệu này.")
         if mode not in {"full", "reindex_sections", "update_payload", "reextract_metadata", "ocr_pages"}:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Chế độ xử lý '{mode}' không hợp lệ.")
+        clean_pages: list[int] | None = None
+        if mode == "ocr_pages":
+            clean_pages = sorted({int(p) for p in (target_pages or []) if int(p) >= 1})
+            if not clean_pages:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Chế độ ocr_pages bắt buộc phải chỉ định danh sách trang cần OCR (targetPages).",
+                )
+            # Never silently turn selective ocr_pages into whole-file force_ocr!
+            force_ocr = False
 
         updated = self.repo.mark_for_reprocess(doc_id, mode=mode, force_ocr=force_ocr)
         assert updated is not None
@@ -888,6 +1223,7 @@ class DocumentService:
             mode=mode,
             expected_version=int(updated.get("version_number") or 1),
             override_manual=override_manual,
+            target_pages=clean_pages,
         )
         return to_document_response(
             updated,
@@ -1008,12 +1344,23 @@ class DocumentService:
 
             cur_version = int(doc.get("version_number") or 1)
             cur_index_version = int(doc.get("active_index_version") or 1)
-            if cand.document_version is not None and int(cand.document_version) != cur_version:
-                # Stale chunk version
-                dropped.append({"document_id": cand.document_id, "reason": "STALE_VERSION"})
-                continue
+            # Only drop if index_version is explicitly stale (do NOT make doc vanish right after metadata-only version bump!)
             if cand.index_version is not None and int(cand.index_version) > 1 and int(cand.index_version) != cur_index_version:
                 dropped.append({"document_id": cand.document_id, "reason": "STALE_INDEX_VERSION"})
+                continue
+            if (
+                cand.document_version is not None
+                and int(cand.document_version) > cur_version
+            ):
+                dropped.append({"document_id": cand.document_id, "reason": "FUTURE_VERSION"})
+                continue
+            if (
+                cand.document_version is not None
+                and int(cand.document_version) < cur_version
+                and cand.index_version is not None
+                and int(cand.index_version) != cur_index_version
+            ):
+                dropped.append({"document_id": cand.document_id, "reason": "STALE_VERSION"})
                 continue
 
             if cand.source_kind in {"AI_SUMMARY", "METADATA"}:
@@ -1093,16 +1440,18 @@ class DocumentService:
                     "source_kind": resolved_kind,
                     "location": resolved_location,
                     "heading": resolved_heading,
+                    "display_heading": cand.display_heading,
                     "content": resolved_content,
                     "sheet_name": resolved_sheet,
                     "row_start": resolved_rstart,
                     "row_end": resolved_rend,
                     "page_number": resolved_page,
                     "score": cand.score,
+                    "exact_match": bool(cand.exact_match),
                 }
             )
 
-        # Expand summary-discovered candidate docs into authorized primary sections (bounded!)
+        # Expand summary-discovered candidate docs using question-aware scoring across ALL primary sections!
         existing_verified_docs = {v["document_id"] for v in verified}
         for doc_id in payload.summary_candidate_doc_ids[:3]:
             if doc_id in existing_verified_docs:
@@ -1114,11 +1463,12 @@ class DocumentService:
             if not ok:
                 dropped.append({"document_id": doc_id, "reason": f"SUMMARY_EXPAND_{reason}"})
                 continue
-            secs = [
-                s for s in _get_doc_sections(doc_id)
-                if (s.get("source_kind") or "EXTRACTED_TEXT") in PRIMARY_SOURCE_KINDS
-            ]
-            for s in secs[:2]:
+            secs = select_relevant_primary_sections(
+                payload.question,
+                _get_doc_sections(doc_id),
+                limit=4,
+            )
+            for s in secs:
                 cur_version = int(doc.get("version_number") or 1)
                 sec_id = s.get("stable_section_id") or s.get("id")
                 dedup_key = (doc_id, cur_version, str(sec_id or ""), s["location"])
@@ -1143,7 +1493,9 @@ class DocumentService:
                         "source_kind": s.get("source_kind") or "EXTRACTED_TEXT",
                         "location": s["location"],
                         "heading": s["heading"],
+                        "display_heading": s.get("display_heading"),
                         "content": s["content"],
+                        "content_hash": s.get("content_hash"),
                         "sheet_name": s.get("sheet_name"),
                         "row_start": s.get("row_start"),
                         "row_end": s.get("row_end"),
@@ -1152,7 +1504,52 @@ class DocumentService:
                     }
                 )
 
-        # Detect un-superseded conflicting active documents sharing the same document_code
+        # Clause-level & whole-doc effective relation resolution (RBAC fail-closed on restricted amending docs!)
+        effective_states: dict[str, Any] = {}
+        chain_truncated = False
+        relation_conflicts: list[dict[str, Any]] = []
+        settings = get_settings()
+        if settings.enable_clause_effective_resolver and hasattr(self.repo, "get_relations_for_documents"):
+            verified_doc_ids = sorted({v["document_id"] for v in verified})
+            if verified_doc_ids:
+                rels = self.repo.get_relations_for_documents(verified_doc_ids)
+                # Ensure all linked source/target docs are fetched for permission & date evaluation
+                linked_ids = sorted(
+                    {
+                        *(r["source_document_id"] for r in rels if r.get("source_document_id")),
+                        *(r["target_document_id"] for r in rels if r.get("target_document_id")),
+                    }
+                    - set(docs_by_id.keys())
+                )
+                if linked_ids:
+                    for extra_doc in self.repo.get_documents_by_ids(linked_ids):
+                        docs_by_id[extra_doc["id"]] = extra_doc
+                eff_res = resolve_effective_state(
+                    root_doc_ids=verified_doc_ids,
+                    docs_by_id=docs_by_id,
+                    relations=rels,
+                    as_of_date=as_of,
+                    allowed_scopes=allowed_set,
+                    clause_key=payload.clause_key,
+                )
+                effective_states = eff_res["doc_states"]
+                chain_truncated = bool(eff_res["chain_truncated"])
+                relation_conflicts = eff_res["conflict_groups"]
+
+                # Suppress chunks whose document/clause was superseded by a restricted doc (ZERO LEAK!)
+                filtered_verified: list[dict[str, Any]] = []
+                for v in verified:
+                    st = effective_states.get(v["document_id"]) or {}
+                    if st.get("withheld_restricted") or st.get("clause_withheld_restricted"):
+                        dropped.append({"document_id": v["document_id"], "reason": "SUPERSEDED_BY_RESTRICTED_DOC"})
+                        continue
+                    v["effective_status"] = st.get("effective_status", "ACTIVE")
+                    v["active_clause_changes"] = st.get("active_clause_changes") or []
+                    v["future_supersedes"] = st.get("future_supersedes") or []
+                    filtered_verified.append(v)
+                verified = filtered_verified
+
+        # Detect un-superseded conflicting active documents sharing (norm_code, issuing_body)
         active_by_topic: dict[str, list[dict[str, Any]]] = {}
         seen_doc_ids = {v["document_id"] for v in verified}
         for doc_id in seen_doc_ids:
@@ -1162,22 +1559,23 @@ class DocumentService:
             tkey = _topic_key(doc)
             if tkey:
                 active_by_topic.setdefault(tkey, []).append(doc)
-        conflict_groups = []
+        conflict_groups = list(relation_conflicts)
         for tkey, group_docs in active_by_topic.items():
             if len(group_docs) <= 1:
                 continue
-            # If one explicitly supersedes the other, not a conflict
-            sup_links = {
-                (d["id"], d.get("supersedes_document_id"))
+            # Check pairwise superseding links among these exact docs (not just any unrelated link!)
+            group_ids = {d["id"] for d in group_docs}
+            has_pairwise_sup = any(
+                d.get("supersedes_document_id") in group_ids
                 for d in group_docs
-                if d.get("supersedes_document_id")
-            }
-            if len(sup_links) == 0:
+            )
+            if not has_pairwise_sup:
                 conflict_groups.append(
                     {
                         "key": tkey,
                         "document_ids": [d["id"] for d in group_docs],
                         "titles": [d["title"] for d in group_docs],
+                        "reason": "Trùng mã văn bản cùng đơn vị ban hành mà chưa xác định quan hệ thay thế.",
                     }
                 )
 
@@ -1187,6 +1585,8 @@ class DocumentService:
             verified_chunks=verified,
             dropped=dropped,
             conflict_groups=conflict_groups,
+            effective_states=effective_states,
+            chain_truncated=chain_truncated,
         )
 
     def check_access(self, payload: CheckAccessRequest) -> CheckAccessResponse:
@@ -1350,6 +1750,7 @@ class DocumentService:
             "chunking_config",
             "field_provenance",
             "extracted_milestones",
+            "referenced_documents",
         ):
             if direct_key in fields_set:
                 meta_kwargs[direct_key] = getattr(payload, direct_key)
@@ -1369,7 +1770,353 @@ class DocumentService:
         )
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+
+        doc_ver = int(row.get("version_number") or 1)
+        if payload.structure_nodes is not None and hasattr(self.repo, "replace_structure_nodes"):
+            self.repo.replace_structure_nodes(doc_id, doc_ver, payload.structure_nodes)
+        if payload.proposed_relations is not None and hasattr(self.repo, "upsert_relations"):
+            all_headers = self.repo.list_all_document_headers() if hasattr(self.repo, "list_all_document_headers") else []
+            existing_rels = self.repo.get_relations_for_document(doc_id) if hasattr(self.repo, "get_relations_for_document") else []
+            prepared = []
+            for raw_rel in payload.proposed_relations:
+                r = dict(raw_rel)
+                r["source_document_id"] = doc_id
+                resolved = resolve_relation_target(r, all_headers, existing_edges=existing_rels)
+                r.update(resolved)
+                r["approval_status"] = "PROPOSED"
+                prepared.append(r)
+            self.repo.upsert_relations(doc_id, doc_ver, prepared)
+        if row.get("document_code") and hasattr(self.repo, "resolve_pending_relations_for_code"):
+            self.repo.resolve_pending_relations_for_code(normalize_doc_code_key(row["document_code"]), doc_id)
+
         return to_document_response(row, sections=self.repo.get_sections(doc_id), logs=self.repo.get_logs(doc_id))
+
+    def get_structure_nodes(self, doc_id: str, user: AuthUser) -> list[StructureNodeDTO]:
+        row = self.repo.get_document(doc_id)
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy tài liệu.")
+        if row["access_scope"] not in compute_allowed_scopes(user):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bạn không có quyền truy cập tài liệu này.")
+        nodes = self.repo.get_structure_nodes(doc_id)
+        return [
+            StructureNodeDTO(
+                id=n.get("id"),
+                documentId=n.get("document_id"),
+                versionNumber=int(n.get("version_number") or 1),
+                stableNodeId=n["stable_node_id"],
+                parentStableNodeId=n.get("parent_stable_node_id"),
+                nodeType=n["node_type"],
+                ordinalLabel=n.get("ordinal_label"),
+                clausePath=n["clause_path"],
+                normClauseKey=n["norm_clause_key"],
+                rawHeading=n.get("raw_heading"),
+                displayLabel=n["display_label"],
+                stableSectionId=n.get("stable_section_id"),
+                charStart=n.get("char_start"),
+                charEnd=n.get("char_end"),
+                pageStart=n.get("page_start"),
+                pageEnd=n.get("page_end"),
+                nodeOrder=int(n.get("node_order") or 1),
+                sourceMethod=n.get("source_method") or "rule",
+                confidence=float(n.get("confidence") or 1.0),
+            )
+            for n in nodes
+        ]
+
+    def get_relations(self, doc_id: str, user: AuthUser) -> DocumentRelationsResponse:
+        row = self.repo.get_document(doc_id)
+        if not row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy tài liệu.")
+        allowed = set(compute_allowed_scopes(user))
+        if row["access_scope"] not in allowed:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bạn không có quyền truy cập tài liệu này.")
+        raw_rels = self.repo.get_relations_for_document(doc_id)
+        doc_ids = sorted(
+            {
+                doc_id,
+                *(r["source_document_id"] for r in raw_rels if r.get("source_document_id")),
+                *(r["target_document_id"] for r in raw_rels if r.get("target_document_id")),
+                *(cid for r in raw_rels for cid in (r.get("candidate_target_ids") or [])),
+            }
+        )
+        docs_by_id = {d["id"]: d for d in self.repo.get_documents_by_ids(doc_ids)}
+        # Dual-end RBAC filtering (counts ONLY reflect visible relations!)
+        visible = filter_relations_for_user(raw_rels, docs_by_id, allowed, user.role)
+        outgoing = [_relation_to_dto(r) for r in visible if r["source_document_id"] == doc_id]
+        incoming = [_relation_to_dto(r) for r in visible if r.get("target_document_id") == doc_id and r["source_document_id"] != doc_id]
+        return DocumentRelationsResponse(
+            outgoing=outgoing,
+            incoming=incoming,
+            counts={
+                "outgoing": len(outgoing),
+                "incoming": len(incoming),
+                "pendingReview": sum(1 for r in visible if r.get("approval_status") in {"PROPOSED", "NEEDS_RECHECK"}),
+            },
+        )
+
+    def create_relation(self, doc_id: str, user: AuthUser, payload: CreateRelationRequest) -> DocumentRelationDTO:
+        src = self.repo.get_document(doc_id)
+        if not src:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy văn bản nguồn.")
+        if not can_manage_document(user, src["access_scope"]):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bạn không có quyền thêm quan hệ cho văn bản này.")
+        allowed = set(compute_allowed_scopes(user))
+        if payload.targetDocumentId:
+            tgt = self.repo.get_document(payload.targetDocumentId)
+            if not tgt or tgt["access_scope"] not in allowed:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không tìm thấy hoặc không có quyền với văn bản đích.")
+            if payload.relationType == "SUPERSEDES":
+                edges = self.repo.get_relations_for_documents([doc_id, payload.targetDocumentId])
+                if detect_supersede_cycle(edges, doc_id, payload.targetDocumentId):
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Không thể tạo vòng lặp thay thế (SUPERSEDES cycle).")
+        norm_code = normalize_doc_code_key(payload.targetRawCode) if payload.targetRawCode else None
+        norm_ck = normalize_clause_key(payload.targetClausePath) if payload.targetClausePath else None
+        ev_h = evidence_hash(payload.evidenceExcerpt)
+        rel_obj: dict[str, Any] = {
+            "source_document_id": doc_id,
+            "source_stable_section_id": payload.sourceStableSectionId,
+            "source_page": payload.sourcePage,
+            "evidence_excerpt": payload.evidenceExcerpt.strip(),
+            "evidence_hash": ev_h,
+            "target_document_id": payload.targetDocumentId,
+            "target_raw_code": _clean_optional_text(payload.targetRawCode),
+            "target_norm_code": norm_code,
+            "target_issued_date": _parse_optional_date(payload.targetIssuedDate, field_label="Ngày VB đích", strict=True),
+            "target_issuing_body": _clean_optional_text(payload.targetIssuingBody),
+            "target_clause_path": _clean_optional_text(payload.targetClausePath),
+            "target_norm_clause_key": norm_ck or None,
+            "target_scope": payload.targetScope,
+            "relation_type": payload.relationType,
+            "replacement_text": _clean_optional_text(payload.replacementText),
+            "replaced_phrase": _clean_optional_text(payload.replacedPhrase),
+            "condition_note": _clean_optional_text(payload.conditionNote),
+            "audience_scope": _clean_optional_text(payload.audienceScope),
+            "effective_from": _parse_optional_date(payload.effectiveFrom, field_label="Hiệu lực từ", strict=True),
+            "effective_to": _parse_optional_date(payload.effectiveTo, field_label="Hiệu lực đến", strict=True),
+            "resolution_status": "RESOLVED" if payload.targetDocumentId else "UNRESOLVED",
+            "approval_status": "APPROVED" if (payload.approveImmediately and user.role in {"ADMIN", "KNOWLEDGE_MANAGER"}) else "PROPOSED",
+            "confidence": 1.0,
+            "extraction_method": "manual",
+            "rule_version": "manual",
+            "change_reason": _clean_optional_text(payload.changeReason),
+        }
+        if not payload.targetDocumentId and norm_code:
+            res = resolve_relation_target(rel_obj, self.repo.list_all_document_headers(), existing_edges=self.repo.get_relations_for_document(doc_id))
+            rel_obj.update(res)
+        self.repo.upsert_relations(doc_id, int(src.get("version_number") or 1), [rel_obj])
+        self.repo.record_revision(
+            doc_id,
+            version_number=int(src.get("version_number") or 1),
+            action="RELATION_CREATED",
+            actor_id=user.id,
+            actor_name=user.full_name,
+            snapshot={"relation_type": payload.relationType, "target_code": norm_code, "target_id": rel_obj.get("target_document_id")},
+            note=payload.changeReason,
+        )
+        matched = next(
+            (r for r in self.repo.get_relations_for_document(doc_id) if r["evidence_hash"] == ev_h and r["relation_type"] == payload.relationType),
+            None,
+        )
+        if not matched:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Quan hệ này đã tồn tại.")
+        return _relation_to_dto(matched)
+
+    def update_relation(self, doc_id: str, rel_id: str, user: AuthUser, payload: UpdateRelationRequest) -> DocumentRelationDTO:
+        rel = self.repo.get_relation_by_id(rel_id)
+        if not rel or (rel["source_document_id"] != doc_id and rel.get("target_document_id") != doc_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy quan hệ văn bản.")
+        src = self.repo.get_document(rel["source_document_id"])
+        if not src or not can_manage_document(user, src["access_scope"]):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bạn không có quyền duyệt hoặc sửa quan hệ này.")
+
+        allowed = set(compute_allowed_scopes(user))
+        updates: dict[str, Any] = {}
+        fields_set = payload.model_fields_set
+        if "targetDocumentId" in fields_set:
+            if payload.targetDocumentId:
+                tgt = self.repo.get_document(payload.targetDocumentId)
+                if not tgt or tgt["access_scope"] not in allowed:
+                    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Không có quyền với văn bản đích được chọn.")
+                if (payload.relationType or rel["relation_type"]) == "SUPERSEDES":
+                    edges = self.repo.get_relations_for_documents([rel["source_document_id"], payload.targetDocumentId])
+                    if detect_supersede_cycle(edges, rel["source_document_id"], payload.targetDocumentId):
+                        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phát hiện vòng lặp thay thế (SUPERSEDES cycle).")
+                updates["target_document_id"] = payload.targetDocumentId
+                updates["resolution_status"] = "RESOLVED"
+                updates["candidate_target_ids"] = []
+            else:
+                updates["target_document_id"] = None
+                updates["resolution_status"] = "UNRESOLVED"
+        for dto_k, col_k in (
+            ("targetRawCode", "target_raw_code"),
+            ("targetClausePath", "target_clause_path"),
+            ("targetScope", "target_scope"),
+            ("relationType", "relation_type"),
+            ("replacementText", "replacement_text"),
+            ("replacedPhrase", "replaced_phrase"),
+            ("conditionNote", "condition_note"),
+            ("audienceScope", "audience_scope"),
+            ("changeReason", "change_reason"),
+        ):
+            if dto_k in fields_set:
+                updates[col_k] = getattr(payload, dto_k)
+        if "targetRawCode" in fields_set:
+            updates["target_norm_code"] = normalize_doc_code_key(payload.targetRawCode) or None
+        if "targetClausePath" in fields_set:
+            updates["target_norm_clause_key"] = normalize_clause_key(payload.targetClausePath) or None
+        if "effectiveFrom" in fields_set:
+            updates["effective_from"] = _parse_optional_date(payload.effectiveFrom, field_label="Hiệu lực từ", strict=True)
+        if "effectiveTo" in fields_set:
+            updates["effective_to"] = _parse_optional_date(payload.effectiveTo, field_label="Hiệu lực đến", strict=True)
+
+        if payload.action == "approve":
+            if user.role not in {"ADMIN", "KNOWLEDGE_MANAGER"}:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Chỉ Quản trị viên hoặc Quản lý tri thức được duyệt quan hệ.")
+            updates["approval_status"] = "APPROVED"
+            updates["approved_by"] = user.id
+            from datetime import datetime, timezone
+            updates["approved_at"] = datetime.now(timezone.utc)
+        elif payload.action == "reject":
+            updates["approval_status"] = "REJECTED"
+        elif payload.action == "mark_recheck":
+            updates["approval_status"] = "NEEDS_RECHECK"
+
+        updated = self.repo.update_relation(rel_id, **updates)
+        assert updated is not None
+        self.repo.record_revision(
+            rel["source_document_id"],
+            version_number=int(src.get("version_number") or 1),
+            action=f"RELATION_{(payload.action or 'update').upper()}",
+            actor_id=user.id,
+            actor_name=user.full_name,
+            snapshot={"relation_id": rel_id, "updates": {k: str(v) for k, v in updates.items()}},
+            note=payload.changeReason,
+        )
+        return _relation_to_dto(updated)
+
+    def search_lexical(self, payload: LexicalSearchRequest) -> LexicalSearchResponse:
+        temp_user = AuthUser(
+            id="lexical",
+            email="",
+            full_name="",
+            role=payload.user_role,
+            department=payload.user_department,
+            department_code=payload.user_department_code,
+        )
+        allowed = compute_allowed_scopes(temp_user)
+        as_of = parse_iso_date(payload.as_of_date) if payload.as_of_date else business_today()
+        norm_codes = [normalize_doc_code_key(c) for c in payload.norm_codes if c]
+        raw_hits = self.repo.search_documents_lexical(
+            allowed_scopes=allowed,
+            query=payload.query,
+            norm_codes=norm_codes,
+            clause_keys=payload.clause_keys,
+            exclude_workflow_statuses=payload.exclude_workflow_statuses,
+            limit=payload.limit,
+        )
+        q_ascii = strip_accents(payload.query).lower()
+        q_tokens = [w for w in re.split(r"[^a-z0-9]+", q_ascii) if len(w) >= 2]
+        scored: list[dict[str, Any]] = []
+        for h in raw_hits:
+            v_status, v_label = compute_validity(
+                h.get("effective_from"),
+                h.get("effective_to"),
+                None,
+                validity_mode=h.get("validity_mode"),
+                today=as_of,
+            )
+            doc_code_norm = normalize_doc_code_key(h.get("document_code"))
+            heading_ascii = strip_accents(h.get("heading") or "").lower()
+            content_ascii = strip_accents(h.get("content") or "").lower()
+            title_ascii = strip_accents(h.get("doc_title") or "").lower()
+            lex_score = 0.0
+            exact_match = False
+            for nc in norm_codes:
+                if nc and doc_code_norm == nc:
+                    lex_score += 50.0
+                    exact_match = True
+                elif nc and nc in doc_code_norm:
+                    lex_score += 20.0
+            for ck in payload.clause_keys:
+                if ck and normalize_clause_key(h.get("heading") or "") == ck:
+                    lex_score += 30.0
+                    exact_match = True
+                elif ck and ck.split(".")[0].replace("dieu_", "dieu ") in content_ascii:
+                    lex_score += 10.0
+            for tok in q_tokens:
+                if tok in title_ascii:
+                    lex_score += 3.0
+                if tok in heading_ascii:
+                    lex_score += 4.0
+                if tok in content_ascii:
+                    lex_score += 1.5
+            if lex_score <= 0:
+                continue
+            scored.append(
+                {
+                    "document_id": h["document_id"],
+                    "doc_title": h["doc_title"],
+                    "document_code": h.get("document_code"),
+                    "category": h.get("category") or "",
+                    "access_scope": h["access_scope"],
+                    "section_id": h.get("stable_section_id") or h.get("section_id"),
+                    "stable_section_id": h.get("stable_section_id") or h.get("section_id"),
+                    "document_version": int(h.get("document_version") or 1),
+                    "index_version": int(h.get("index_version") or 1),
+                    "source_kind": h.get("source_kind") or "EXTRACTED_TEXT",
+                    "workflow_status": h.get("workflow_status") or "PUBLISHED",
+                    "review_status": h.get("review_status") or "LEGACY_UNVERIFIED",
+                    "validity_status": v_status,
+                    "validity_label": v_label,
+                    "issued_date": format_iso_date(h.get("issued_date")),
+                    "effective_from": format_iso_date(h.get("effective_from")),
+                    "effective_to": format_iso_date(h.get("effective_to")),
+                    "location": h["location"],
+                    "heading": h["heading"],
+                    "display_heading": h.get("display_heading"),
+                    "content": h["content"],
+                    "content_hash": h.get("content_hash"),
+                    "page_number": h.get("page_number"),
+                    "sheet_name": h.get("sheet_name"),
+                    "row_start": h.get("row_start"),
+                    "row_end": h.get("row_end"),
+                    "score": round(lex_score, 3),
+                    "exact_match": exact_match,
+                }
+            )
+        scored.sort(key=lambda x: (-float(x["score"]), x["document_id"]))
+        return LexicalSearchResponse(allowed_scopes=allowed, results=scored[: payload.limit])
+
+    def resolve_effective(self, payload: ResolveEffectiveRequest) -> dict[str, Any]:
+        temp_user = AuthUser(
+            id="resolve",
+            email="",
+            full_name="",
+            role=payload.user_role,
+            department=payload.user_department,
+            department_code=payload.user_department_code,
+        )
+        allowed = set(compute_allowed_scopes(temp_user))
+        as_of = parse_iso_date(payload.as_of_date) if payload.as_of_date else business_today()
+        rels = self.repo.get_relations_for_documents(payload.document_ids)
+        all_ids = sorted(
+            {
+                *payload.document_ids,
+                *(r["source_document_id"] for r in rels if r.get("source_document_id")),
+                *(r["target_document_id"] for r in rels if r.get("target_document_id")),
+            }
+        )
+        docs_by_id = {d["id"]: d for d in self.repo.get_documents_by_ids(all_ids)}
+        return resolve_effective_state(
+            root_doc_ids=payload.document_ids,
+            docs_by_id=docs_by_id,
+            relations=rels,
+            as_of_date=as_of,
+            allowed_scopes=allowed,
+            clause_key=payload.clause_key,
+            max_depth=payload.max_depth,
+            max_sources=payload.max_sources,
+        )
 
     def increment_citation(self, doc_id: str) -> None:
         self.repo.increment_citation(doc_id)

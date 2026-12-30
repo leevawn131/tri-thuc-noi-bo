@@ -234,6 +234,7 @@ class RetrievalRepository:
         # 2. Verify every new point is persisted.
         # 3. Only THEN remove obsolete points from prior index versions.
         new_version = payload.index_version
+        initial_active = not bool(payload.stage_only)
         points = [
             models.PointStruct(
                 id=deterministic_point_id(
@@ -250,7 +251,7 @@ class RetrievalRepository:
                     "access_scope": payload.access_scope,
                     "document_version": payload.document_version,
                     "index_version": new_version,
-                    "is_active_version": True,
+                    "is_active_version": initial_active,
                     "workflow_status": payload.workflow_status,
                     "review_status": payload.review_status,
                     "document_code": payload.document_code,
@@ -284,25 +285,37 @@ class RetrievalRepository:
                 wait=True,
             )
 
-        # Verify persisted count for the new version before retiring obsolete points
+        # Verify persisted count & mandatory payload fields for the new version before retiring or activating
         after_points = self.list_document_points(payload.document_id, with_vectors=False).points
-        new_count = sum(
-            1
+        new_ver_points = [
+            pt
             for pt in after_points
             if int((pt.get("payload") or {}).get("index_version") or 0) == new_version
-        )
-        if new_count != len(points):
+        ]
+        if len(new_ver_points) != len(points):
             raise RuntimeError(
-                f"Versioned index verification failed for {payload.document_id}: expected {len(points)} v{new_version} points, found {new_count}."
+                f"Versioned index verification failed for {payload.document_id}: expected {len(points)} v{new_version} points, found {len(new_ver_points)}."
             )
+        required_fields = ("document_id", "access_scope", "workflow_status", "source_kind", "location", "content")
+        for pt in new_ver_points:
+            pl = pt.get("payload") or {}
+            missing = [f for f in required_fields if not pl.get(f)]
+            if missing:
+                raise RuntimeError(
+                    f"Versioned index payload check failed for {payload.document_id}: point {pt.get('id')} missing {missing}."
+                )
 
-        self._delete_other_versions(payload.document_id, keep_index_version=new_version)
+        # NEVER delete previous versions during staged cutover or explicit retention!
+        if not payload.stage_only and not payload.retain_previous_versions:
+            self._delete_other_versions(payload.document_id, keep_index_version=new_version)
 
         return IndexDocumentResponse(
             document_id=payload.document_id,
             indexed_chunks=len(points),
             index_version=new_version,
             collection=self.collection_name,
+            staged=bool(payload.stage_only),
+            active_version_preserved=bool(payload.stage_only or payload.retain_previous_versions),
         )
 
     def update_document_payload(
@@ -347,18 +360,34 @@ class RetrievalRepository:
         )
 
     def activate_version(self, document_id: str, target_index_version: int) -> dict[str, Any]:
+        """Atomically switch serving version without ever activating all points by document_id.
+
+        Treats legacy points missing index_version as version 1 so rollback to v1 works cleanly!
+        """
         existing = self.list_document_points(document_id, with_vectors=False).points
-        activate_ids = [
-            pt["id"]
-            for pt in existing
-            if int((pt.get("payload") or {}).get("index_version") or 0) == target_index_version
-        ]
+
+        def _pt_version(pt: dict[str, Any]) -> int:
+            raw = (pt.get("payload") or {}).get("index_version")
+            try:
+                return int(raw) if raw is not None else 1
+            except (TypeError, ValueError):
+                return 0
+
+        activate_ids = [pt["id"] for pt in existing if _pt_version(pt) == target_index_version]
         if not activate_ids:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Không tìm thấy vector phiên bản v{target_index_version} cho tài liệu {document_id}.",
             )
-        deactivate_ids = [pt["id"] for pt in existing if pt["id"] not in set(activate_ids)]
+        activate_set = set(activate_ids)
+        deactivate_ids = [pt["id"] for pt in existing if pt["id"] not in activate_set]
+        # Activate new version points ONLY, and deactivate all prior versions
+        self.client.set_payload(
+            collection_name=self.collection_name,
+            payload={"is_active_version": True},
+            points=activate_ids,
+            wait=True,
+        )
         if deactivate_ids:
             self.client.set_payload(
                 collection_name=self.collection_name,
@@ -366,16 +395,11 @@ class RetrievalRepository:
                 points=deactivate_ids,
                 wait=True,
             )
-        self.client.set_payload(
-            collection_name=self.collection_name,
-            payload={"is_active_version": True},
-            points=activate_ids,
-            wait=True,
-        )
         return {
             "document_id": document_id,
             "active_index_version": target_index_version,
             "active_points": len(activate_ids),
+            "deactivated_points": len(deactivate_ids),
         }
 
     def search(self, payload: SearchRequest) -> SearchResponse:

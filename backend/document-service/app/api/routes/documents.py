@@ -5,14 +5,21 @@ from app.api.dependencies import get_current_user, get_document_service, verify_
 from app.schemas.document import (
     CheckAccessRequest,
     CheckAccessResponse,
+    CreateRelationRequest,
     DocumentExcerptResponse,
+    DocumentRelationsResponse,
     DocumentResponse,
     DocumentRevisionDTO,
     DocumentStatsResponse,
     InternalDocumentInfo,
+    LexicalSearchRequest,
+    LexicalSearchResponse,
     ProcessingResultUpdate,
     ReprocessDocumentRequest,
+    ResolveEffectiveRequest,
+    StructureNodeDTO,
     UpdateDocumentRequest,
+    UpdateRelationRequest,
     VerifyEvidenceRequest,
     VerifyEvidenceResponse,
     WorkflowActionRequest,
@@ -60,6 +67,8 @@ def get_document_excerpt(
     doc_id: str,
     section_id: str | None = None,
     location: str | None = None,
+    content_hash: str | None = None,
+    expected_version: int | None = None,
     current_user: AuthUser = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
 ):
@@ -68,7 +77,48 @@ def get_document_excerpt(
         current_user,
         section_id=section_id,
         location=location,
+        content_hash=content_hash,
+        expected_version=expected_version,
     )
+
+
+@router.get("/api/documents/{doc_id}/structure", response_model=list[StructureNodeDTO])
+def get_document_structure(
+    doc_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.get_structure_nodes(doc_id, current_user)
+
+
+@router.get("/api/documents/{doc_id}/relations", response_model=DocumentRelationsResponse)
+def get_document_relations(
+    doc_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.get_relations(doc_id, current_user)
+
+
+@router.post("/api/documents/{doc_id}/relations", status_code=201)
+def create_document_relation(
+    doc_id: str,
+    payload: CreateRelationRequest,
+    current_user: AuthUser = Depends(get_current_user),
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.create_relation(doc_id, current_user, payload)
+
+
+@router.patch("/api/documents/{doc_id}/relations/{rel_id}")
+def update_document_relation(
+    doc_id: str,
+    rel_id: str,
+    payload: UpdateRelationRequest,
+    current_user: AuthUser = Depends(get_current_user),
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.update_relation(doc_id, rel_id, current_user, payload)
 
 
 @router.get("/api/documents/{doc_id}/revisions", response_model=list[DocumentRevisionDTO])
@@ -153,12 +203,14 @@ async def reprocess_document(
     effective_mode = payload.mode if payload else "full"
     effective_force_ocr = force_ocr or (payload.forceOcr if payload else False)
     effective_override = payload.overrideManual if payload else False
+    effective_pages = payload.targetPages if payload else None
     return await service.reprocess_document(
         doc_id,
         current_user,
         mode=effective_mode,
         force_ocr=effective_force_ocr,
         override_manual=effective_override,
+        target_pages=effective_pages,
     )
 
 
@@ -227,6 +279,29 @@ def verify_evidence(
     service: DocumentService = Depends(get_document_service),
 ):
     return service.verify_evidence(payload)
+
+
+@router.post(
+    "/internal/documents/search-lexical",
+    response_model=LexicalSearchResponse,
+    dependencies=[Depends(verify_internal_token)],
+)
+def search_lexical(
+    payload: LexicalSearchRequest,
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.search_lexical(payload)
+
+
+@router.post(
+    "/internal/documents/resolve-effective",
+    dependencies=[Depends(verify_internal_token)],
+)
+def resolve_effective(
+    payload: ResolveEffectiveRequest,
+    service: DocumentService = Depends(get_document_service),
+):
+    return service.resolve_effective(payload)
 
 
 @router.post(

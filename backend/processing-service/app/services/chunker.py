@@ -151,6 +151,9 @@ def build_chunks_from_sections(
         sec_row_start = sec.get("row_start")
         sec_row_end = sec.get("row_end")
         sec_version = int(sec.get("version_number") or document_version)
+        parent_ctx = clean_text(sec.get("parent_context", "") or "")
+        # Only prepend parent context for explicitly newly tagged sections so legacy hashes stay intact!
+        include_parent_ctx = bool(parent_ctx and sec.get("include_parent_context_in_chunk", False))
 
         if source_kind == "TABLE_ROW":
             row_pieces = _split_table_rows(
@@ -195,7 +198,12 @@ def build_chunks_from_sections(
             overlap_chars=overlap_chars,
         )
         for piece_idx, piece in enumerate(body_pieces):
-            enriched_content = f"{heading}\n{piece}" if heading not in piece else piece
+            base_enriched = f"{heading}\n{piece}" if heading not in piece else piece
+            enriched_content = (
+                f"[{parent_ctx}]\n{base_enriched}"
+                if include_parent_ctx and parent_ctx not in base_enriched
+                else base_enriched
+            )
             chunk_hash = compute_content_hash(enriched_content)
             chunk_id = f"{stable_section_id}:c{piece_idx}:{chunk_hash[:12]}"
             chunks.append(

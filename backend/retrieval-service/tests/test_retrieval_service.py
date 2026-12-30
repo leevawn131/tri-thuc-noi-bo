@@ -269,3 +269,65 @@ def test_dimension_mismatch_raises_409():
     with pytest.raises(HTTPException) as exc:
         repo.ensure_collection(1024)
     assert exc.value.status_code == 409
+
+
+def test_staged_cutover_retains_old_version_and_activates_legacy_v1():
+    client = FakeQdrantClient()
+    repo = RetrievalRepository(client, "knowdesk_documents")
+
+    # Seed legacy v1 point WITHOUT index_version field
+    repo.index_document(
+        IndexDocumentRequest(
+            document_id="doc-s",
+            title="Bản cũ",
+            category="Quy định",
+            access_scope="ALL",
+            index_version=1,
+            chunks=[
+                ChunkVectorItem(
+                    chunk_index=0, chunk_id="c1", source_kind="EXTRACTED_TEXT",
+                    location="Trang 1", heading="Điều 1", content="Bản v1.", vector=[0.1, 0.2, 0.3],
+                )
+            ],
+        )
+    )
+    client.points[0].payload.pop("index_version", None)
+
+    # Stage v2 hidden (is_active_version=False) and retain v1!
+    res = repo.index_document(
+        IndexDocumentRequest(
+            document_id="doc-s",
+            title="Bản mới",
+            category="Quy định",
+            access_scope="ALL",
+            index_version=2,
+            stage_only=True,
+            retain_previous_versions=True,
+            chunks=[
+                ChunkVectorItem(
+                    chunk_index=0, chunk_id="c1", source_kind="EXTRACTED_TEXT",
+                    location="Trang 1", heading="Điều 1", content="Bản v2.", vector=[0.1, 0.2, 0.3],
+                )
+            ],
+        )
+    )
+    assert res.staged is True
+    assert res.active_version_preserved is True
+    assert len(client.points) == 2
+
+    # Search MUST still serve ONLY v1 while v2 is staged!
+    s_before = repo.search(SearchRequest(query_vector=[0.1, 0.2, 0.3], user_role="EMPLOYEE"))
+    assert [r.content for r in s_before.results] == ["Bản v1."]
+
+    # Activate v2 -> search serves ONLY v2, v1 kept hidden!
+    act = repo.activate_version("doc-s", 2)
+    assert act["active_points"] == 1
+    assert act["deactivated_points"] == 1
+    s_after = repo.search(SearchRequest(query_vector=[0.1, 0.2, 0.3], user_role="EMPLOYEE"))
+    assert [r.content for r in s_after.results] == ["Bản v2."]
+
+    # Rollback to legacy v1 (missing index_version treated as v1!)
+    rb = repo.activate_version("doc-s", 1)
+    assert rb["active_points"] == 1
+    s_rb = repo.search(SearchRequest(query_vector=[0.1, 0.2, 0.3], user_role="EMPLOYEE"))
+    assert [r.content for r in s_rb.results] == ["Bản v1."]

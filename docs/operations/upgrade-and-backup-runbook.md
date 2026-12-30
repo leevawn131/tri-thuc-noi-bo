@@ -1,129 +1,104 @@
-# Quy trình Sao lưu, Kiểm kê và Nâng cấp Kho 500 Tài liệu KnowDesk AI
+# Quy trình Sao lưu, Kiểm kê và Nâng cấp Chọn lọc Kho Tài liệu KnowDesk AI (v2)
 
-> **NGUYÊN TẮC AN TOÀN:** Không chạy bất kỳ lệnh ghi (`--apply`, `up`, migration, `rollback`) lên kho thật khi chưa hoàn tất sao lưu, kiểm kê chỉ đọc và xác nhận của quản trị viên.
+> **NGUYÊN TẮC AN TOÀN TUYỆT ĐỐI:** Không chạy migration, `apply`, `rollback` hoặc khởi động lại `document-service` trên kho thật (`knowdesk_ai` / `knowdesk_documents_qwen3_4b`) khi chưa có sao lưu đã kiểm chứng, bản kế hoạch đã duyệt và phạm vi ID tường minh.
 
-## 1. Sao lưu nhất quán trước khi nâng cấp (Lệnh để bạn tự chạy khi sẵn sàng)
+## 1. Sao lưu nhất quán trước khi duyệt nâng cấp
 
 ```bash
-# Tạo thư mục sao lưu ngoài Git
 BACKUP_DIR="data/backups/$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$BACKUP_DIR"
 
-# 1) Sao lưu PostgreSQL (chạy trên container knowdesk-postgres đang mở)
+# 1) PostgreSQL dump (chạy chỉ đọc, không khóa ghi lâu)
 docker exec -t knowdesk-postgres pg_dump -U knowdesk -d knowdesk_ai -Fc > "$BACKUP_DIR/knowdesk_ai.dump"
 
-# 2) Tạo snapshot Qdrant cho collection hiện hành
-curl -sS -X POST "http://localhost:6333/collections/knowdesk_documents/snapshots" > "$BACKUP_DIR/qdrant_snapshot.json"
+# 2) Qdrant snapshot cho collection hiện hành
+curl -sS -X POST "http://localhost:6333/collections/knowdesk_documents_qwen3_4b/snapshots" > "$BACKUP_DIR/qdrant_snapshot.json"
 
-# 3) Sao lưu cấu hình (KHÔNG commit file .env)
+# 3) Sao lưu cấu hình (KHÔNG commit .env)
 cp .env "$BACKUP_DIR/.env.bak"
 cp docker-compose.yml "$BACKUP_DIR/docker-compose.yml.bak"
 
-# 4) Sao lưu MinIO (ví dụ dùng mc hoặc tarball volume chỉ đọc)
+# 4) Sao lưu MinIO chỉ đọc
 docker run --rm -v tri-thuc-noi-bo_minio_data:/src:ro -v "$(pwd)/$BACKUP_DIR:/dst" alpine tar -czf /dst/minio_data.tar.gz -C /src .
+
+# 5) Lập backup_manifest.json có checksum thật cho --backup-manifest
+sha256sum "$BACKUP_DIR/knowdesk_ai.dump" "$BACKUP_DIR/qdrant_snapshot.json" "$BACKUP_DIR/minio_data.tar.gz"
 ```
 
-### Kiểm tra dung lượng đĩa trước khi nâng cấp song song
-- Dung lượng trống đo hiện tại: **`31 GB`** (ổ `/` dùng `94%`).
-- Ước tính cần thêm khi sao lưu + tạo bản chỉ mục song song cho ~500 tệp:
-  - PostgreSQL dump: `~0.1 GB`
-  - Qdrant snapshot / collection song song: `~1.2 – 2.0 GB`
-  - MinIO tarball: `~3.0 GB`
-  - **Tổng đề xuất trống tối thiểu:** `~6 – 8 GB` (hiện đủ, nhưng nên dọn image/cache cũ không dùng nếu tải thêm tài liệu lớn).
-
-## 2. Lệnh kiểm kê CHỈ ĐỌC (100% không ghi DB/Qdrant/MinIO/RabbitMQ)
+## 2. Lệnh kiểm kê & lập kế hoạch CHỈ ĐỌC (`--dry-run` mặc định)
 
 ```bash
-# Chạy sau khi bạn chủ động bật postgres & qdrant của kho thật (KHÔNG tự động chạy migration vì không bật document-service)
-.venv/bin/python scripts/knowledge_upgrade.py inventory \
-  --dry-run \
-  --postgres-dsn "postgresql://knowdesk:<MAT_KHAU>@localhost:5432/knowdesk_ai" \
-  --qdrant-host localhost \
-  --qdrant-port 6333 \
-  --qdrant-collection knowdesk_documents \
-  --minio-endpoint localhost:9000 \
-  --minio-user "<MINIO_USER>" \
-  --minio-password "<MINIO_PASSWORD>" \
-  --rabbitmq-mgmt-url "http://localhost:15672" \
-  --expected-embedding-provider fastembed \
-  --expected-embedding-model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+# Đọc thông số kết nối từ .env trong shell con (không in secret)
+set -a && source .env && set +a
+.venv/bin/python scripts/knowledge_upgrade.py inventory --dry-run \
+  --postgres-dsn "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:${POSTGRES_PORT}/${POSTGRES_DB}" \
+  --qdrant-host localhost --qdrant-port "${QDRANT_PORT}" \
+  --qdrant-collection "${QDRANT_COLLECTION}" \
+  --minio-endpoint "localhost:${MINIO_API_PORT}" \
+  --minio-user "${MINIO_ROOT_USER}" --minio-password "${MINIO_ROOT_PASSWORD}" \
+  --expected-embedding-provider "${EMBEDDING_PROVIDER}" \
+  --expected-embedding-model "${OLLAMA_EMBEDDING_MODEL}" \
+  --expected-doc-count 667
 ```
 
-Báo cáo được lưu tại `data/upgrade-reports/inventory_<timestamp>.json` và `.csv` (đã lược bỏ nội dung văn bản thật và không đưa vào Git).
+Báo cáo được xuất tại `data/upgrade-reports/` (ngoài Git) gồm 3 định dạng: `.json`, `.csv`, `.md` kèm `manifest_checksum`, `plan_checksum`, `protected_ids` và danh sách `unverified_components`.
 
-## 3. Lập kế hoạch nâng cấp (chỉ đọc)
+## 3. Các quyết định chính (loại trừ lẫn nhau)
+- `KEEP_AS_IS`: Đã đạt yêu cầu — 0 OCR, 0 embedding, 0 ghi vector, 0 ghi DB.
+- `RELATIONS_ONLY`: Chỉ bổ sung đề xuất quan hệ (`PROPOSED`) vào `document_relations` (0 ghi vector).
+- `STRUCTURE_ONLY`: Chỉ dựng cây cấu trúc logic `document_structure_nodes` từ chữ đã lưu (0 ghi vector).
+- `METADATA_REVIEW_ONLY`: Đề xuất rà soát metadata nghi vấn, không ghi đè trường đã khóa.
+- `PAYLOAD_ONLY`: Chỉ đồng bộ chọn lọc payload trên point Qdrant hiện có (giữ nguyên vector).
+- `REEMBED_FROM_SECTIONS`: Tính lại vector từ `document_sections`, tái dùng vector tương thích, stage bản mới ẩn trước khi chuyển phiên bản (giữ nguyên bản cũ).
+- `REEXTRACT_TEXT_ONLY`: Đọc lại tệp gốc từ MinIO (cần duyệt & `--allow-minio-download`).
+- `OCR_REQUIRED`: Chỉ OCR đúng các trang lỗi font/scan (`OCR_PAGES:...`), không OCR lại trang tốt.
+- `SKIP_ACTIVE_JOB`, `CONFLICT_OR_DUPLICATE`, `MISSING_SOURCE_MANUAL`, `NEEDS_REVIEW`: Giữ nguyên chờ xử lý thủ công.
+
+## 4. Áp dụng lô nhỏ SAU KHI CHỦ KHO DUYỆT (Không chạy sẵn!)
 
 ```bash
-.venv/bin/python scripts/knowledge_upgrade.py plan \
-  --dry-run \
-  --postgres-dsn "postgresql://knowdesk:<MAT_KHAU>@localhost:5432/knowdesk_ai" \
-  --qdrant-host localhost \
-  --qdrant-port 6333 \
-  --qdrant-collection knowdesk_documents \
-  --expected-embedding-provider fastembed \
-  --expected-embedding-model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
-```
-
-Các nhóm hành động chính loại trừ lẫn nhau:
-- `KEEP_AS_IS`: giữ nguyên, không gọi OCR hay embedding.
-- `PAYLOAD_ONLY`: chỉ cập nhật chọn lọc payload quyền/ngày/nguồn/workflow trên Qdrant (`set_payload`), giữ nguyên vector.
-- `METADATA_REVIEW_ONLY`: đánh dấu `NEEDS_REVIEW` cho văn bản có khoảng ngày nghi vấn.
-- `REEMBED_FROM_SECTIONS`: tính lại vector từ `document_sections` (không tải MinIO, không OCR lại).
-- `REEXTRACT_TEXT_ONLY`: đọc lại tệp gốc từ MinIO (ưu tiên text layer, ví dụ XLSX thiếu dòng thật).
-- `OCR_REQUIRED`: chỉ OCR lại đúng tệp/trang lỗi font hoặc chưa có chữ.
-- `MISSING_SOURCE_MANUAL`: mất file gốc MinIO — giữ nguyên sections/vector hợp lệ, khôi phục backup trước.
-- `SKIP_ACTIVE_JOB`: đang xử lý dở — bỏ qua để tránh xung đột.
-- `CONFLICT_OR_DUPLICATE`: trùng `content_hash` hoặc đảo ngược ngày hiệu lực — chờ đối soát.
-
-## 4. Quy trình áp dụng (CHỈ CHẠY SAU KHI XÁC NHẬN KẾ HOẠCH & SAO LƯU)
-
-### Bước A — Thử nghiệm lô pilot 5–10 tài liệu
-```bash
+# Lô pilot đầu tiên: TỐI ĐA 5 tài liệu thực sự cần thao tác
 .venv/bin/python scripts/knowledge_upgrade.py apply \
   --apply \
-  --plan-file "data/upgrade-reports/plan_<timestamp>.json" \
-  --backup-verified \
-  --confirm-env knowdesk_ai \
-  --run-id pilot-001 \
-  --limit 10 \
-  --max-errors 2
-```
+  --plan-file "data/upgrade-reports/plan_<TIMESTAMP>.json" \
+  --backup-manifest "data/backups/<BACKUP>/backup_manifest.json" \
+  --confirm-env "<TEN_DB_DA_XAC_MINH>" \
+  --doc-ids "<ID1,ID2,...>" \
+  --pilot --max-docs 5 \
+  --max-point-writes <NGAN_SACH_POINT> \
+  --max-embed-chunks 0 --max-ocr-pages 0 --max-model-calls 0
 
-### Bước B — Kiểm tra kết quả & tiếp tục từng lô 20–30
-```bash
+# Tiếp tục (resume) sau khi kiểm tra kết quả lô pilot
+.venv/bin/python scripts/knowledge_upgrade.py apply \
+  --apply --resume --run-id "<RUN_ID>" \
+  --plan-file "data/upgrade-reports/plan_<TIMESTAMP>.json" \
+  --backup-manifest "data/backups/<BACKUP>/backup_manifest.json" \
+  --confirm-env "<TEN_DB_DA_XAC_MINH>" \
+  --allow-ids-file "<DUONG_DAN_ALLOWLIST>" \
+  --max-docs 20 --max-point-writes <NGAN_SACH_POINT>
+
+# Đối soát toàn vẹn tập ID gốc (bắt cả lỗi -1 + 1 hoán đổi ID)
 .venv/bin/python scripts/knowledge_upgrade.py verify \
-  --postgres-dsn "postgresql://knowdesk:<MAT_KHAU>@localhost:5432/knowdesk_ai" \
-  --qdrant-host localhost --qdrant-port 6333 --qdrant-collection knowdesk_documents
+  --baseline-manifest "data/upgrade-reports/inventory_<TIMESTAMP>.json" \
+  --postgres-dsn "..." --qdrant-host localhost --qdrant-port 6333 --qdrant-collection "..."
 
-# Tiếp tục cùng run-id sau khi tạm dừng
-.venv/bin/python scripts/knowledge_upgrade.py apply \
-  --apply \
-  --plan-file "data/upgrade-reports/plan_<timestamp>.json" \
-  --backup-verified \
-  --confirm-env knowdesk_ai \
-  --run-id pilot-001 \
-  --resume \
-  --limit 30
-```
-
-### Bước C — Quay lui an toàn (rollback)
-```bash
+# Quay lui an toàn (KHÔNG khôi phục tài liệu REVOKED hay nới rộng access_scope)
 .venv/bin/python scripts/knowledge_upgrade.py rollback \
-  --apply \
-  --run-id pilot-001 \
-  --confirm-env knowdesk_ai \
-  --postgres-dsn "postgresql://knowdesk:<MAT_KHAU>@localhost:5432/knowdesk_ai" \
-  --qdrant-host localhost --qdrant-port 6333 --qdrant-collection knowdesk_documents
+  --apply --run-id "<RUN_ID>" --confirm-env "<TEN_DB_DA_XAC_MINH>" \
+  --postgres-dsn "..." --qdrant-host localhost --qdrant-port 6333 --qdrant-collection "..."
 ```
-> **Lưu ý bảo mật:** Lệnh `rollback` luôn giữ nguyên `workflow_status='REVOKED'` và `access_scope` hiện tại — tuyệt đối không khôi phục quyền hoặc văn bản đã bị thu hồi.
 
-## 5. Điều kiện dừng ngay lập tức
-Dừng quá trình nếu xuất hiện bất kỳ dấu hiệu nào sau:
-- Số đoạn (`section_count`) giảm đột ngột hoặc mất phần sửa tay (`manual_locked_fields`).
-- Truy vấn mẫu của nhân viên trả về tài liệu ngoài phạm vi đơn vị.
-- Ngày hiệu lực quan trọng đổi sai so với bản gốc.
-- Tỷ lệ lỗi vượt 5% hoặc ≥ 2 lỗi liên tiếp trong lô pilot.
+## 5. Cờ tính năng & Đường quay về luồng cũ
+Tất cả nằm trong `.env`:
+- `ENABLE_LOGICAL_STRUCTURE=true|false`
+- `ENABLE_DOCUMENT_RELATIONS=true|false`
+- `ENABLE_HYBRID_LEXICAL_RAG=true|false`
+- `ENABLE_CLAUSE_EFFECTIVE_RESOLVER=true|false`
+- `ENABLE_STAGED_INDEX_CUTOVER=true|false`
+- `AUTO_RETROFIT_LEGACY_STORE=false` (bắt buộc giữ `false` để không tự sửa kho cũ).
 
-## 6. Ghi chú giấy phép mô hình Ollama
-- `qwen2.5:3b` (cấu hình mặc định đồ án) chịu **Qwen Research License**. Khi triển khai thương mại (`DEPLOYMENT_LICENSE_MODE=commercial`), AI/QA sẽ từ chối khởi chạy trừ khi bạn đổi sang mô hình Apache 2.0 (ví dụ `qwen2.5:7b` khi máy đủ RAM/VRAM) hoặc đặt `ALLOW_NON_COMMERCIAL_MODELS=true`.
-- Hệ thống dùng so khớp tag chính xác (`qwen2.5:7b` sẽ **không** nhận nhầm `qwen2.5:3b`).
+## 6. Điều kiện dừng ngay lập tức
+- Tập ID quan sát lệch khỏi `protected_ids` hoặc xuất hiện ID ngoài kế hoạch.
+- `mass_classification_circuit_breaker = true` (100% tài liệu bị xếp nhóm sửa).
+- Bất kỳ vi phạm quyền truy cập, lẫn phiên bản vector active hoặc mất trích dẫn nào.
+- Lỗi liên tiếp ≥ `--max-errors` hoặc vượt bất kỳ ngân sách tài nguyên nào.

@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     qdrant_port: int = 6333
     qdrant_collection: str = "knowdesk_documents"
     internal_service_token: str = "knowdesk-internal-service-token-change-me"
+    enable_staged_index_cutover: bool = True
 
 
 @lru_cache

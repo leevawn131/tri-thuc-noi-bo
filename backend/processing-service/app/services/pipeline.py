@@ -9,6 +9,8 @@ from app.core.config import get_settings
 from app.services.chunker import build_chunks_from_sections, compute_content_hash
 from app.services.extractor import extract_document_sections
 from app.services.metadata_extractor import extract_document_metadata_with_ai
+from app.services.relation_extractor import extract_relations_from_sections
+from app.services.structure_analyzer import build_logical_structure_nodes
 
 logger = logging.getLogger("processing-service")
 
@@ -229,25 +231,23 @@ async def _fetch_existing_points(
     headers: dict[str, str],
     document_id: str,
 ) -> list[dict[str, Any]]:
-    try:
-        resp = await client.get(
-            f"{settings.retrieval_service_url.rstrip('/')}/internal/documents/{document_id}/points",
-            headers=headers,
-            params={"with_vectors": "true"},
-            timeout=30.0,
-        )
-        if resp.status_code == 200:
-            return resp.json().get("points") or []
-    except Exception:
-        pass
-    return []
+    """Fetch existing Qdrant points strictly; NEVER swallow errors into [] (would trigger blind full re-embed!)."""
+    resp = await _request_with_retry(
+        client,
+        "GET",
+        f"{settings.retrieval_service_url.rstrip('/')}/internal/documents/{document_id}/points",
+        headers=headers,
+        params={"with_vectors": "true"},
+        timeout=30.0,
+    )
+    return resp.json().get("points") or []
 
 
 async def _fetch_active_embedding_info(
     client: httpx.AsyncClient,
     settings: Any,
     headers: dict[str, str],
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, int | None]:
     try:
         resp = await client.get(
             f"{settings.embedding_service_url.rstrip('/')}/health",
@@ -256,10 +256,40 @@ async def _fetch_active_embedding_info(
         )
         if resp.status_code == 200:
             body = resp.json()
-            return body.get("provider"), body.get("model")
+            dim = body.get("dimension")
+            return body.get("provider"), body.get("model"), int(dim) if dim is not None else None
     except Exception:
         pass
-    return None, None
+    return None, None, None
+
+
+def _merge_selective_ocr_sections(
+    existing_sections: list[dict[str, Any]],
+    ocr_sections: list[dict[str, Any]],
+    target_pages: list[int],
+    *,
+    override_manual: bool = False,
+) -> list[dict[str, Any]]:
+    """Replace ONLY non-manually-edited sections on target_pages; keep all other pages untouched!"""
+    target_set = {int(p) for p in target_pages}
+    preserved: list[dict[str, Any]] = []
+    manual_pages: set[int] = set()
+    for sec in existing_sections:
+        p_num = sec.get("page_number")
+        if p_num is not None and int(p_num) in target_set:
+            if sec.get("manually_edited") and not override_manual:
+                preserved.append(dict(sec))
+                manual_pages.add(int(p_num))
+            continue
+        preserved.append(dict(sec))
+    new_additions = [
+        dict(sec)
+        for sec in ocr_sections
+        if int(sec.get("page_number") or 0) not in manual_pages
+    ]
+    merged = preserved + new_additions
+    merged.sort(key=lambda s: int(s.get("page_number") or 1))
+    return merged
 
 
 async def process_document_event(
@@ -450,9 +480,18 @@ async def process_document_event(
                     "logs": logs,
                     "review_status": "CONFLICT" if has_conflicts else ("APPROVED" if doc.get("review_status") == "APPROVED" else "NEEDS_REVIEW"),
                     "extracted_milestones": extracted_meta.get("extracted_milestones") or [],
+                    "referenced_documents": extracted_meta.get("referenced_documents") or [],
                     "field_provenance": extracted_meta.get("field_provenance") or {},
                     "validity_mode": extracted_meta.get("validity_mode") or "UNKNOWN",
                 }
+                if settings.enable_logical_structure:
+                    update_body["structure_nodes"] = build_logical_structure_nodes(document_id, doc_version, sections)
+                if settings.enable_document_relations:
+                    update_body["proposed_relations"] = extract_relations_from_sections(
+                        sections,
+                        own_doc_code=extracted_meta.get("document_code") or doc.get("document_code"),
+                        own_effective_from=extracted_meta.get("effective_from") or doc.get("effective_from"),
+                    )
                 for k in (
                     "document_code",
                     "summary",
@@ -511,31 +550,56 @@ async def process_document_event(
                 )
 
                 # 3. Extract text (+ automatic per-page OCR & stamped header OCR)
-                force_ocr_flag = bool(doc.get("needs_ocr")) or mode == "ocr_pages"
-                extraction = await extract_document_sections(
-                    file_bytes,
-                    doc["original_filename"],
-                    doc["mime_type"],
-                    force_ocr_flag,
-                    pdf_dpi=ocr_pdf_dpi,
-                )
-                raw_sections = extraction.sections
-                if not raw_sections:
-                    raise ValueError(
-                        "Không trích xuất được nội dung văn bản (kể cả sau khi kiểm tra OCR tự động). Hãy kiểm tra chất lượng tệp hoặc dùng nút Xử lý lại (ép OCR)."
+                if mode == "ocr_pages":
+                    if not target_pages:
+                        raise ValueError(
+                            "Chế độ 'ocr_pages' yêu cầu danh sách target_pages hợp lệ (không tự động ép OCR toàn bộ tệp)."
+                        )
+                    extraction = await extract_document_sections(
+                        file_bytes,
+                        doc["original_filename"],
+                        doc["mime_type"],
+                        False,
+                        pdf_dpi=ocr_pdf_dpi,
+                        target_ocr_pages=target_pages,
                     )
-
-                if sections_manually_edited and not override_manual and doc.get("sections"):
-                    sections = _ensure_stable_section_ids(document_id, doc["sections"], doc_version)
-                    logs.append(
-                        {
-                            "stage": "EXTRACT",
-                            "status": "PRESERVED",
-                            "message": "Giữ nguyên các mục nội dung đã chỉnh sửa thủ công (không ghi đè bằng bản trích xuất mới).",
-                        }
+                    merged_raw = _merge_selective_ocr_sections(
+                        doc.get("sections") or [],
+                        extraction.sections,
+                        extraction.ocr_pages or target_pages,
+                        override_manual=override_manual,
                     )
+                    if not merged_raw:
+                        raise ValueError(
+                            f"Không nhận dạng được nội dung từ các trang OCR yêu cầu ({target_pages})."
+                        )
+                    sections = _ensure_stable_section_ids(document_id, merged_raw, doc_version)
                 else:
-                    sections = _ensure_stable_section_ids(document_id, raw_sections, doc_version)
+                    force_ocr_flag = bool(doc.get("needs_ocr"))
+                    extraction = await extract_document_sections(
+                        file_bytes,
+                        doc["original_filename"],
+                        doc["mime_type"],
+                        force_ocr_flag,
+                        pdf_dpi=ocr_pdf_dpi,
+                    )
+                    raw_sections = extraction.sections
+                    if not raw_sections:
+                        raise ValueError(
+                            "Không trích xuất được nội dung văn bản (kể cả sau khi kiểm tra OCR tự động). Hãy kiểm tra chất lượng tệp hoặc dùng nút Xử lý lại (ép OCR)."
+                        )
+
+                    if sections_manually_edited and not override_manual and doc.get("sections"):
+                        sections = _ensure_stable_section_ids(document_id, doc["sections"], doc_version)
+                        logs.append(
+                            {
+                                "stage": "EXTRACT",
+                                "status": "PRESERVED",
+                                "message": "Giữ nguyên các mục nội dung đã chỉnh sửa thủ công (không ghi đè bằng bản trích xuất mới).",
+                            }
+                        )
+                    else:
+                        sections = _ensure_stable_section_ids(document_id, raw_sections, doc_version)
 
                 ocr_used = extraction.ocr_used
                 source_label = "Tải lên trực tiếp (OCR)" if ocr_used else "Tải lên trực tiếp"
@@ -630,18 +694,24 @@ async def process_document_event(
                 }
             )
 
-            # 5. Reuse compatible existing vectors when chunk_hash + embedding fingerprint match
-            active_provider, active_model = await _fetch_active_embedding_info(client, settings, headers)
+            # 5. Reuse compatible existing vectors strictly (no silent fallback on cache read failure,
+            #    and NEVER reuse AI_SUMMARY/METADATA vectors for primary chunks!)
+            active_provider, active_model, active_dim = await _fetch_active_embedding_info(client, settings, headers)
             reusable_vectors: dict[str, list[float]] = {}
-            if mode == "reindex_sections" and active_provider and active_model:
+            if mode in {"reindex_sections", "ocr_pages"} and active_provider and active_model:
                 existing_points = await _fetch_existing_points(client, settings, headers, document_id)
                 for pt in existing_points:
                     pl = pt.get("payload") or {}
                     vec = pt.get("vector")
                     ch_hash = pl.get("chunk_hash")
+                    src_kind = pl.get("source_kind") or ""
+                    if src_kind in {"AI_SUMMARY", "METADATA"}:
+                        continue
+                    dim_ok = active_dim is None or (isinstance(vec, list) and len(vec) == active_dim)
                     if (
                         isinstance(vec, list)
                         and vec
+                        and dim_ok
                         and ch_hash
                         and pl.get("embedding_provider") == active_provider
                         and pl.get("embedding_model") == active_model
@@ -722,6 +792,7 @@ async def process_document_event(
                 }
                 for chunk, vec in zip(chunks, vectors)
             ]
+            staged_cutover = bool(settings.enable_staged_index_cutover)
             await _request_with_retry(
                 client,
                 "POST",
@@ -743,21 +814,44 @@ async def process_document_event(
                     "validity_mode": meta_source.get("validity_mode") or "UNKNOWN",
                     "embedding_provider": emb_provider,
                     "embedding_model": emb_model,
+                    "stage_only": staged_cutover,
+                    "retain_previous_versions": staged_cutover,
                     "chunks": index_chunks,
                 },
             )
+            if staged_cutover:
+                await _request_with_retry(
+                    client,
+                    "POST",
+                    f"{settings.retrieval_service_url.rstrip('/')}/internal/documents/{document_id}/activate-version",
+                    headers=headers,
+                    json={"index_version": new_index_version},
+                )
             logs.append(
                 {
                     "stage": "INDEXING",
                     "status": "COMPLETED",
                     "message": (
                         f"Đã lưu an toàn {len(index_chunks)} vector (v{new_index_version}) vào Qdrant "
-                        f"(scope: {doc['access_scope']}, workflow: {workflow_status})."
+                        f"({'staged cutover' if staged_cutover else 'direct'}, scope: {doc['access_scope']}, workflow: {workflow_status})."
                     ),
                 }
             )
 
-            # 7. Persist INDEXED status, version metadata, sections & provenance
+            # 6b. Derive logical structure nodes and proposed relations (without re-embedding)
+            structure_nodes: list[dict[str, Any]] | None = None
+            proposed_relations: list[dict[str, Any]] | None = None
+            if mode in {"full", "ocr_pages"}:
+                if settings.enable_logical_structure:
+                    structure_nodes = build_logical_structure_nodes(document_id, doc_version, sections)
+                if settings.enable_document_relations:
+                    proposed_relations = extract_relations_from_sections(
+                        sections,
+                        own_doc_code=meta_source.get("document_code"),
+                        own_effective_from=meta_source.get("effective_from"),
+                    )
+
+            # 7. Persist INDEXED status, version metadata, sections, structure, relations & provenance
             payload: dict[str, Any] = {
                 "status": "INDEXED",
                 "error_message": None,
@@ -776,11 +870,16 @@ async def process_document_event(
             if mode in {"full", "ocr_pages"}:
                 payload["ocr_used"] = ocr_used
                 payload["source"] = source_label
-                if not sections_manually_edited or override_manual:
+                if not sections_manually_edited or override_manual or mode == "ocr_pages":
                     payload["sections"] = sections
+                if structure_nodes is not None:
+                    payload["structure_nodes"] = structure_nodes
+                if proposed_relations is not None:
+                    payload["proposed_relations"] = proposed_relations
                 if extracted_meta is not None:
                     has_conflicts = bool(extracted_meta.get("conflicts"))
                     payload["extracted_milestones"] = extracted_meta.get("extracted_milestones") or []
+                    payload["referenced_documents"] = extracted_meta.get("referenced_documents") or []
                     payload["field_provenance"] = extracted_meta.get("field_provenance") or {}
                     payload["validity_mode"] = extracted_meta.get("validity_mode") or "UNKNOWN"
                     if has_conflicts:

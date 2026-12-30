@@ -28,8 +28,10 @@ export function SourceExcerptModal({ citation, onClose, canViewDocument }) {
     let active = true;
     documentService
       .getDocumentExcerpt(citation.docId, {
-        sectionId: citation.sectionId,
+        sectionId: citation.stableSectionId || citation.sectionId,
         location: citation.location,
+        contentHash: citation.contentHash,
+        expectedVersion: citation.documentVersion,
       })
       .then((res) => {
         if (active && res) setLiveExcerpt(res);
@@ -104,6 +106,16 @@ export function SourceExcerptModal({ citation, onClose, canViewDocument }) {
           <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-100 dark:bg-neutral-800 text-slate-600 dark:text-neutral-300">
             v{displayVersion}
           </span>
+          {(liveExcerpt?.documentCode || citation?.documentCode) && (
+            <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300">
+              {liveExcerpt?.documentCode || citation?.documentCode}
+            </span>
+          )}
+          {liveExcerpt?.versionMismatch && (
+            <StatusBadge tone="processing" icon="history">
+              Bản gốc lúc trả lời v{displayVersion} · Hiện hành v{liveExcerpt.activeDocumentVersion}
+            </StatusBadge>
+          )}
           {sheetInfo && (
             <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
               {sheetInfo}

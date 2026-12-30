@@ -55,6 +55,8 @@ class IndexDocumentRequest(BaseModel):
     validity_mode: str = "UNKNOWN"
     embedding_provider: str | None = None
     embedding_model: str | None = None
+    stage_only: bool = False
+    retain_previous_versions: bool = False
     chunks: list[ChunkVectorItem] = Field(min_length=1)
 
 
@@ -63,6 +65,8 @@ class IndexDocumentResponse(BaseModel):
     indexed_chunks: int
     index_version: int
     collection: str
+    staged: bool = False
+    active_version_preserved: bool = False
 
 
 class PayloadUpdateRequest(BaseModel):

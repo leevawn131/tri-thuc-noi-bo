@@ -70,10 +70,14 @@ class DocumentSectionDTO(BaseModel):
     stableSectionId: str | None = None
     location: str
     heading: str
+    displayHeading: str | None = None
     content: str
     sourceKind: str = "EXTRACTED_TEXT"
     versionNumber: int = 1
     pageNumber: int | None = None
+    pageEnd: int | None = None
+    charStart: int | None = None
+    charEnd: int | None = None
     sheetName: str | None = None
     rowStart: int | None = None
     rowEnd: int | None = None
@@ -86,15 +90,141 @@ class InternalSectionDTO(BaseModel):
     stable_section_id: str | None = None
     location: str
     heading: str
+    display_heading: str | None = None
     content: str
     source_kind: str = "EXTRACTED_TEXT"
     version_number: int = 1
     page_number: int | None = None
+    page_end: int | None = None
+    char_start: int | None = None
+    char_end: int | None = None
     sheet_name: str | None = None
     row_start: int | None = None
     row_end: int | None = None
     content_hash: str | None = None
     manually_edited: bool = False
+
+
+class StructureNodeDTO(BaseModel):
+    id: str | None = None
+    documentId: str | None = None
+    versionNumber: int = 1
+    stableNodeId: str
+    parentStableNodeId: str | None = None
+    nodeType: str
+    ordinalLabel: str | None = None
+    clausePath: str
+    normClauseKey: str
+    rawHeading: str | None = None
+    displayLabel: str
+    stableSectionId: str | None = None
+    charStart: int | None = None
+    charEnd: int | None = None
+    pageStart: int | None = None
+    pageEnd: int | None = None
+    nodeOrder: int = 1
+    sourceMethod: str = "rule"
+    confidence: float = 1.0
+
+
+class DocumentRelationDTO(BaseModel):
+    id: str
+    sourceDocumentId: str
+    sourceVersionNumber: int = 1
+    sourceTitle: str | None = None
+    sourceDocumentCode: str | None = None
+    sourceStableSectionId: str | None = None
+    sourcePage: int | None = None
+    sourceCharStart: int | None = None
+    sourceCharEnd: int | None = None
+    evidenceExcerpt: str
+    evidenceHash: str
+    targetDocumentId: str | None = None
+    targetTitle: str | None = None
+    targetDocumentCode: str | None = None
+    targetStableNodeId: str | None = None
+    targetRawCode: str | None = None
+    targetNormCode: str | None = None
+    targetIssuedDate: str | None = None
+    targetIssuingBody: str | None = None
+    targetClausePath: str | None = None
+    targetNormClauseKey: str | None = None
+    targetScope: str = "DOCUMENT"
+    candidateTargetIds: list[str] = Field(default_factory=list)
+    relationType: str
+    replacementText: str | None = None
+    replacedPhrase: str | None = None
+    conditionNote: str | None = None
+    audienceScope: str | None = None
+    effectiveFrom: str | None = None
+    effectiveTo: str | None = None
+    resolutionStatus: str = "UNRESOLVED"
+    approvalStatus: str = "PROPOSED"
+    confidence: float = 0.8
+    extractionMethod: str = "rule"
+    ruleVersion: str = "v1"
+    approvedBy: str | None = None
+    approvedAt: str | None = None
+    changeReason: str | None = None
+    createdAt: str = ""
+    updatedAt: str = ""
+
+
+class DocumentRelationsResponse(BaseModel):
+    outgoing: list[DocumentRelationDTO] = Field(default_factory=list)
+    incoming: list[DocumentRelationDTO] = Field(default_factory=list)
+    counts: dict[str, int] = Field(default_factory=dict)
+
+
+class CreateRelationRequest(BaseModel):
+    targetDocumentId: str | None = None
+    targetRawCode: str | None = Field(default=None, max_length=120)
+    targetIssuedDate: str | None = None
+    targetIssuingBody: str | None = Field(default=None, max_length=255)
+    targetClausePath: str | None = Field(default=None, max_length=200)
+    targetScope: Literal["DOCUMENT", "CLAUSE", "PHRASE", "APPENDIX"] = "DOCUMENT"
+    relationType: Literal[
+        "CITES", "BASIS", "AMENDS", "SUPPLEMENTS", "REPEALS", "SUPERSEDES",
+        "REPLACES_PHRASE", "CORRIGENDUM", "EXTENDS", "SUSPENDS", "RESTORES",
+        "ATTACHED_REGULATION", "HAS_APPENDIX", "CANDIDATE_SIMILAR",
+    ]
+    sourceStableSectionId: str | None = None
+    sourcePage: int | None = None
+    evidenceExcerpt: str = Field(min_length=1, max_length=2000)
+    replacementText: str | None = Field(default=None, max_length=2000)
+    replacedPhrase: str | None = Field(default=None, max_length=500)
+    conditionNote: str | None = Field(default=None, max_length=500)
+    audienceScope: str | None = Field(default=None, max_length=200)
+    effectiveFrom: str | None = None
+    effectiveTo: str | None = None
+    approveImmediately: bool = False
+    changeReason: str | None = Field(default=None, max_length=500)
+
+
+class UpdateRelationRequest(BaseModel):
+    action: Literal["approve", "reject", "update", "mark_recheck"] | None = None
+    targetDocumentId: str | None = None
+    targetRawCode: str | None = Field(default=None, max_length=120)
+    targetClausePath: str | None = Field(default=None, max_length=200)
+    targetScope: Literal["DOCUMENT", "CLAUSE", "PHRASE", "APPENDIX"] | None = None
+    relationType: Literal[
+        "CITES", "BASIS", "AMENDS", "SUPPLEMENTS", "REPEALS", "SUPERSEDES",
+        "REPLACES_PHRASE", "CORRIGENDUM", "EXTENDS", "SUSPENDS", "RESTORES",
+        "ATTACHED_REGULATION", "HAS_APPENDIX", "CANDIDATE_SIMILAR",
+    ] | None = None
+    replacementText: str | None = Field(default=None, max_length=2000)
+    replacedPhrase: str | None = Field(default=None, max_length=500)
+    conditionNote: str | None = Field(default=None, max_length=500)
+    audienceScope: str | None = Field(default=None, max_length=200)
+    effectiveFrom: str | None = None
+    effectiveTo: str | None = None
+    changeReason: str | None = Field(default=None, max_length=500)
+
+
+class SectionOperationsPayload(BaseModel):
+    upsert: list[DocumentSectionDTO] = Field(default_factory=list)
+    deleteIds: list[str] = Field(default_factory=list)
+    displayHeadings: dict[str, str | None] = Field(default_factory=dict)
 
 
 class ProcessingLogDTO(BaseModel):
@@ -152,10 +282,12 @@ class DocumentResponse(BaseModel):
     manualLockedFields: list[str] = Field(default_factory=list)
     sectionsManuallyEdited: bool = False
     extractedMilestones: list[dict[str, Any]] = Field(default_factory=list)
+    referencedDocuments: list[dict[str, Any]] = Field(default_factory=list)
     contentHash: str | None = None
     embeddingProvider: str | None = None
     embeddingModel: str | None = None
     embeddingDim: int | None = None
+    pendingIndexVersion: int | None = None
     scopeReviewRequired: bool = False
     source: str
     sourceUrl: str | None = None
@@ -178,6 +310,8 @@ class DocumentExcerptResponse(BaseModel):
     docTitle: str
     documentCode: str | None = None
     documentVersion: int = 1
+    activeDocumentVersion: int = 1
+    versionMismatch: bool = False
     workflowStatus: str = "PUBLISHED"
     reviewStatus: str = "LEGACY_UNVERIFIED"
     validityStatus: ValidityStatus = "UNKNOWN"
@@ -187,7 +321,9 @@ class DocumentExcerptResponse(BaseModel):
     sectionId: str | None = None
     location: str
     heading: str
+    displayHeading: str | None = None
     content: str
+    contentHash: str | None = None
     sourceKind: str = "EXTRACTED_TEXT"
     sheetName: str | None = None
     rowStart: int | None = None
@@ -211,6 +347,8 @@ class UpdateDocumentRequest(BaseModel):
     recipients: str | None = Field(default=None, max_length=1000)
     accessScope: AccessScope | None = None
     sections: list[DocumentSectionDTO] | None = None
+    sectionOps: SectionOperationsPayload | None = None
+    expectedVersion: int | None = None
     syncVectorMode: Literal["auto", "update_payload", "reindex_sections", "none"] = "auto"
 
 
@@ -218,6 +356,7 @@ class ReprocessDocumentRequest(BaseModel):
     mode: ProcessingMode = "full"
     forceOcr: bool = False
     overrideManual: bool = False
+    targetPages: list[int] | None = None
 
 
 class WorkflowActionRequest(BaseModel):
@@ -260,7 +399,10 @@ class ProcessingResultUpdate(BaseModel):
     chunking_config: dict[str, Any] | None = None
     field_provenance: dict[str, Any] | None = None
     extracted_milestones: list[dict[str, Any]] | None = None
+    referenced_documents: list[dict[str, Any]] | None = None
     sections: list[InternalSectionDTO] | None = None
+    structure_nodes: list[dict[str, Any]] | None = None
+    proposed_relations: list[dict[str, Any]] | None = None
     logs: list[ProcessingLogInput] = []
 
 
@@ -317,6 +459,8 @@ class EvidenceCandidate(BaseModel):
     row_start: int | None = None
     row_end: int | None = None
     score: float = 0.0
+    exact_match: bool = False
+    display_heading: str | None = None
 
 
 class VerifyEvidenceRequest(BaseModel):
@@ -324,6 +468,8 @@ class VerifyEvidenceRequest(BaseModel):
     user_department: str = ""
     user_department_code: str = ""
     as_of_date: str | None = None
+    question: str = ""
+    clause_key: str | None = None
     include_superseded_for_history: bool = True
     candidates: list[EvidenceCandidate] = Field(default_factory=list)
     summary_candidate_doc_ids: list[str] = Field(default_factory=list)
@@ -335,6 +481,38 @@ class VerifyEvidenceResponse(BaseModel):
     verified_chunks: list[dict[str, Any]]
     dropped: list[dict[str, Any]]
     conflict_groups: list[dict[str, Any]] = Field(default_factory=list)
+    effective_states: dict[str, Any] = Field(default_factory=dict)
+    chain_truncated: bool = False
+
+
+class LexicalSearchRequest(BaseModel):
+    user_role: str
+    user_department: str = ""
+    user_department_code: str = ""
+    query: str = ""
+    norm_codes: list[str] = Field(default_factory=list)
+    clause_keys: list[str] = Field(default_factory=list)
+    exclude_workflow_statuses: list[str] = Field(
+        default_factory=lambda: ["DRAFT", "PENDING_REVIEW", "REVOKED"]
+    )
+    as_of_date: str | None = None
+    limit: int = Field(default=10, ge=1, le=40)
+
+
+class LexicalSearchResponse(BaseModel):
+    allowed_scopes: list[str]
+    results: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ResolveEffectiveRequest(BaseModel):
+    user_role: str
+    user_department: str = ""
+    user_department_code: str = ""
+    document_ids: list[str] = Field(default_factory=list)
+    as_of_date: str | None = None
+    clause_key: str | None = None
+    max_depth: int = Field(default=6, ge=1, le=12)
+    max_sources: int = Field(default=25, ge=1, le=60)
 
 
 class CheckAccessRequest(BaseModel):

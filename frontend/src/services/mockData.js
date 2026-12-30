@@ -270,6 +270,186 @@ export const INITIAL_DOCUMENTS = [
       },
     ],
   },
+  {
+    id: 'doc-sports-demo',
+    documentCode: '',
+    documentType: 'Thông báo',
+    title: 'Kết quả giải thể thao Công đoàn năm học 2026 - 2027 (Dữ liệu mô phỏng kiểm thử UI)',
+    originalFilename: 'ket_qua_giai_the_thao_cong_doan_mock.pdf',
+    category: 'Thông báo',
+    summary:
+      'Bảng tổng hợp kết quả thi đấu giải thể thao Công đoàn gồm các môn Cầu lông và Bóng chuyền (fixture giả lập kiểm thử giao diện tiêu đề lỗi cũ và khoảng ngày trống).',
+    issuingBody: '',
+    issuedDate: null,
+    effectiveFrom: null,
+    effectiveTo: null,
+    validityNote: '',
+    validityMode: 'UNKNOWN',
+    validityStatus: 'UNKNOWN',
+    validityLabel: 'Chưa rõ thời hạn',
+    workflowStatus: 'PUBLISHED',
+    reviewStatus: 'NEEDS_REVIEW',
+    versionNumber: 1,
+    activeIndexVersion: 1,
+    signer: null,
+    recipients: 'Các Công đoàn bộ phận trực thuộc',
+    updatedAt: '31/12/2026',
+    status: 'INDEXED',
+    source: 'Dữ liệu mô phỏng kiểm thử',
+    accessScope: 'ALL',
+    fileSize: '420 KB',
+    ocrUsed: true,
+    citationCount: 0,
+    sections: [
+      {
+        id: 'sec-sport-1',
+        location: 'Trang 1 · Mục 1',
+        heading: 'Môn Cầu lông — Đơn nam và Đôi nam nữ',
+        content:
+          'Cột dữ liệu: STT | Môn | Nội dung | Giải | Đơn vị\n[Dòng 1] 1 | Cầu lông | Đơn nam | Nhất | Đội số 1\n[Dòng 2] 2 | Cầu lông | Đơn nam | Ba | Đội số 4',
+        sourceKind: 'TABLE_ROW',
+        pageNumber: 1,
+      },
+      {
+        id: 'sec-sport-2',
+        location: 'Trang 2 · Mục 1',
+        heading: '2',
+        content:
+          '2 Cầu lông Đơn nam Ba Đội số 4\n3 Bóng chuyền Nam Nhì Đội số 2\n4 Bóng bàn Đơn nữ Nhất Đội số 7',
+        sourceKind: 'OCR_TEXT',
+        pageNumber: 2,
+      },
+      {
+        id: 'sec-sport-3',
+        location: 'Trang 3 · Mục 1',
+        heading: '3',
+        content:
+          'Nội dung tiếp theo trang 3: trao giải toàn đoàn và bế mạc giải thể thao Công đoàn.',
+        sourceKind: 'OCR_TEXT',
+        pageNumber: 3,
+      },
+      {
+        id: 'sec-sport-4',
+        location: 'Trang 4 · Mục 1',
+        heading: '2 Cầu lông Đơn nam Ba Đội số 4',
+        content: 'Dữ liệu phụ lục tổng hợp điểm toàn đoàn sau 4 ngày thi đấu.',
+        sourceKind: 'TABLE_ROW',
+        pageNumber: 4,
+      },
+    ],
+    mockRelations: {
+      outgoing: [],
+      incoming: [],
+      counts: { outgoing: 0, incoming: 0, pendingReview: 0 },
+    },
+  },
+  {
+    id: 'doc-quy-che-100',
+    documentCode: '100/QĐ-TEST',
+    documentType: 'Quyết định',
+    title:
+      'Quy chế mẫu học phí, chuyên cần và thi lại gồm 100 mục (Dữ liệu mô phỏng kiểm thử cuộn độc lập & quan hệ)',
+    originalFilename: '100_QD_TEST_quy_che_100_muc_mock.pdf',
+    category: 'Quyết định',
+    summary:
+      'Văn bản giả lập 100 mục dài kèm quan hệ sửa đổi bởi 200/QĐ-TEST, 300/QĐ-TEST, 310/QĐ-TEST và thay thế tương lai 400/QĐ-TEST.',
+    issuingBody: 'Trường Đại học Mẫu (Test)',
+    issuedDate: '2024-01-01',
+    effectiveFrom: '2024-01-01',
+    effectiveTo: null,
+    validityNote: 'Áp dụng từ 01/01/2024',
+    validityMode: 'START_ONLY',
+    validityStatus: 'ACTIVE',
+    validityLabel: 'Còn hiệu lực',
+    workflowStatus: 'PUBLISHED',
+    reviewStatus: 'APPROVED',
+    versionNumber: 1,
+    activeIndexVersion: 1,
+    signer: 'Nguyễn Văn Mẫu',
+    recipients: 'Toàn thể sinh viên và đơn vị đào tạo (giả lập)',
+    updatedAt: '31/12/2026',
+    status: 'INDEXED',
+    source: 'Dữ liệu mô phỏng kiểm thử',
+    accessScope: 'ALL',
+    fileSize: '2.4 MB',
+    ocrUsed: false,
+    citationCount: 8,
+    sections: Array.from({ length: 100 }, (_, i) => {
+      const n = i + 1;
+      if (n === 2) {
+        return {
+          id: 'sec-100-2',
+          location: 'Trang 1 · Điều 2',
+          heading: 'Điều 2. Mức thu học phí theo tín chỉ đối với chương trình tiêu chuẩn (bản gốc 2024)',
+          content:
+            'Mức học phí áp dụng từ ngày 01/01/2024 là 400.000 đồng/tín chỉ. Lưu ý: khoản này được sửa đổi bởi 200/QĐ-TEST từ 01/01/2025 thành 450.000 đồng/tín chỉ.',
+          sourceKind: 'EXTRACTED_TEXT',
+          pageNumber: 1,
+        };
+      }
+      if (n === 3) {
+        return {
+          id: 'sec-100-3',
+          location: 'Trang 1 · Điều 3',
+          heading: 'Điều 3. Giới hạn nghỉ học tối đa để được dự thi kết thúc học phần',
+          content:
+            'Sinh viên nghỉ tối đa 20% số tiết của học phần. (Đã được sửa đổi bởi 300/QĐ-TEST từ 01/01/2026 thành 15%.)',
+          sourceKind: 'EXTRACTED_TEXT',
+          pageNumber: 1,
+        };
+      }
+      return {
+        id: `sec-100-${n}`,
+        location: `Trang ${Math.ceil(n / 4)} · Điều ${n}`,
+        heading: `Điều ${n}. Quy định chi tiết về tổ chức giảng dạy, đánh giá học phần và xử lý ngoại lệ mục số ${n}`,
+        content: `Nội dung chi tiết của Điều ${n} thuộc văn bản giả lập 100/QĐ-TEST phục vụ kiểm thử đọc modal lớn, tìm kiếm không dấu và cuộn độc lập 2 cột.\n- Khoản 1: Yêu cầu thực hiện đúng thời hạn đã thông báo.\n- Khoản 2: Ngoại lệ phải có xác nhận của đơn vị quản lý.`,
+        sourceKind: 'EXTRACTED_TEXT',
+        pageNumber: Math.ceil(n / 4),
+      };
+    }),
+    mockRelations: {
+      outgoing: [
+        {
+          id: 'rel-mock-out-1',
+          sourceDocumentId: 'doc-quy-che-100',
+          targetRawCode: '01/LUAT-TEST',
+          relationType: 'BASIS',
+          resolutionStatus: 'UNRESOLVED',
+          approvalStatus: 'APPROVED',
+          evidenceExcerpt: 'Căn cứ Luật giả lập số 01/LUAT-TEST.',
+        },
+      ],
+      incoming: [
+        {
+          id: 'rel-mock-in-1',
+          sourceDocumentId: 'doc-1',
+          sourceDocumentCode: '200/QĐ-TEST',
+          sourceTitle: 'Quyết định sửa đổi Điều 2 về học phí',
+          targetDocumentId: 'doc-quy-che-100',
+          targetClausePath: 'Điều 2',
+          relationType: 'AMENDS',
+          effectiveFrom: '2025-01-01',
+          resolutionStatus: 'RESOLVED',
+          approvalStatus: 'APPROVED',
+          evidenceExcerpt: 'Sửa đổi Điều 2 Quyết định số 100/QĐ-TEST thành 450.000 đồng/tín chỉ.',
+        },
+        {
+          id: 'rel-mock-in-2',
+          sourceDocumentId: 'doc-2',
+          sourceDocumentCode: '400/QĐ-TEST',
+          sourceTitle: 'Quyết định thay thế toàn bộ (hiệu lực 01/01/2027)',
+          targetDocumentId: 'doc-quy-che-100',
+          targetScope: 'DOCUMENT',
+          relationType: 'SUPERSEDES',
+          effectiveFrom: '2027-01-01',
+          resolutionStatus: 'RESOLVED',
+          approvalStatus: 'PROPOSED',
+          evidenceExcerpt: 'Thay thế toàn bộ Quyết định số 100/QĐ-TEST kể từ ngày 01/01/2027.',
+        },
+      ],
+      counts: { outgoing: 1, incoming: 2, pendingReview: 1 },
+    },
+  },
 ];
 
 export const INITIAL_CONVERSATIONS = [

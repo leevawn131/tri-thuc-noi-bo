@@ -306,6 +306,115 @@ def _smart_title_case_agency(raw: str) -> str:
     return cleaned
 
 
+_BASIS_LINE_RE = re.compile(
+    r"^\s*(?:Căn\s+cứ|Theo|Thực\s+hiện|Dựa\s+vào|Xét\s+đề\s+nghị|Viện\s+dẫn)\b",
+    flags=re.IGNORECASE,
+)
+_ENFORCEMENT_RE = re.compile(r"^\s*(?:Điều\s+\d+[^.\n]*(?:hiệu\s+lực|thi\s+hành)|Hiệu\s+lực\s+thi\s+hành)", flags=re.IGNORECASE)
+_SIGNATURE_START_RE = re.compile(r"^\s*(?:Nơi\s+nhận\s*:|KT\.|TM\.|HIỆU\s+TRƯỞNG|PHÓ\s+HIỆU\s+TRƯỞNG|GIÁM\s+ĐỐC|TRƯỞNG\s+PHÒNG|CHỦ\s+TỊCH)", flags=re.IGNORECASE)
+_ATTACHED_START_RE = re.compile(r"^\s*(?:PHỤ\s+LỤC\b|(?:QUY\s+CHẾ|QUY\s+ĐỊNH)\s+(?:[^\n]{0,120})?(?:kèm\s+theo|ban\s+hành\s+kèm))", flags=re.IGNORECASE)
+
+_VALID_AGENCY_KEYWORDS = (
+    "BỘ ", "TRƯỜNG", "ĐẠI HỌC", "HỌC VIỆN", "UBND", "ỦY BAN", "SỞ ", "PHÒNG ",
+    "KHOA ", "VIỆN ", "TRUNG TÂM", "CÔNG ĐOÀN", "LIÊN ĐOÀN", "HỘI ĐỒNG", "HỘI ",
+    "ĐOÀN ", "BAN ", "CÔNG TY", "CHÍNH PHỦ", "THỦ TƯỚNG", "ĐẢNG ỦY", "TỔNG CỤC", "CỤC ",
+)
+_TABLE_OR_AWARD_NOISE_RE = re.compile(
+    r"(?:^\s*\d+\s+|^\s*STT\b|\b(?:Nhất|Nhì|Ba|Khuyến\s+khích|HCV|HCB|HCĐ|Đơn\s+nam|Đơn\s+nữ|Đôi\s+nam|Đôi\s+nữ|Đội\s+số\s+\d+|Cầu\s+lông|Bóng\s+chuyền|Bóng\s+bàn|Bóng\s+đá|Kéo\s+co)\b|[|;\t])",
+    flags=re.IGNORECASE,
+)
+
+
+def segment_document_zones(full_text: str) -> dict[str, str]:
+    """Partition Vietnamese administrative text into distinct semantic zones.
+
+    Prevents codes/dates inside 'Căn cứ/Theo/Thực hiện' from leaking into header metadata!
+    """
+    lines = (full_text or "").replace("\r\n", "\n").splitlines()
+    zones: dict[str, list[str]] = {
+        "header_zone": [],
+        "basis_zone": [],
+        "body_zone": [],
+        "enforcement_zone": [],
+        "signature_zone": [],
+        "attached_zone": [],
+    }
+    state = "header_zone"
+    seen_article = False
+    for raw_ln in lines:
+        ln = _clean_line(raw_ln)
+        if not ln:
+            continue
+        if (state in {"header_zone", "basis_zone"} or (state == "body_zone" and not seen_article)) and _BASIS_LINE_RE.match(ln):
+            state = "basis_zone"
+        elif state in {"header_zone", "basis_zone"} and re.match(r"^(?:QUYẾT\s+ĐỊNH|Điều\s+\d+|I\.\s+|1\.\s+)", ln, flags=re.IGNORECASE):
+            # Keep standalone 'QUYẾT ĐỊNH' headline only as zone transition when followed by body/basis
+            if ln.upper() == "QUYẾT ĐỊNH" and state == "header_zone":
+                zones["header_zone"].append(ln)
+                state = "body_zone"
+                continue
+            if re.match(r"^Điều\s+\d+", ln, flags=re.IGNORECASE):
+                seen_article = True
+            state = "body_zone"
+        elif _ATTACHED_START_RE.match(ln) and state in {"body_zone", "enforcement_zone", "signature_zone"}:
+            state = "attached_zone"
+        elif state == "body_zone" and _ENFORCEMENT_RE.match(ln):
+            state = "enforcement_zone"
+        elif state in {"body_zone", "enforcement_zone"} and _SIGNATURE_START_RE.match(ln):
+            state = "signature_zone"
+        elif re.match(r"^Điều\s+\d+", ln, flags=re.IGNORECASE):
+            seen_article = True
+        zones[state].append(ln)
+    return {k: "\n".join(v) for k, v in zones.items()}
+
+
+def extract_referenced_documents(basis_zone: str) -> list[dict[str, Any]]:
+    """Extract cited/basis document codes & dates separately from the document's own metadata."""
+    refs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    code_re = re.compile(
+        r"(?:số\s*)?(\d{1,5}[A-Za-z]?\s*/\s*[A-ZĐÂĂÊÔƠƯ][A-ZĐÂĂÊÔƠƯ0-9._-]*(?:\s*-\s*[A-ZĐÂĂÊÔƠƯ0-9._-]+)*)",
+        flags=re.IGNORECASE,
+    )
+    for ln in (basis_zone or "").splitlines():
+        if not ln.strip():
+            continue
+        for m in code_re.finditer(ln):
+            code = _normalize_doc_code(m.group(1))
+            if not code or not _has_valid_doc_code(code):
+                continue
+            norm_k = _strip_accents(code).upper()
+            if norm_k in seen:
+                continue
+            seen.add(norm_k)
+            tail = ln[m.end() : m.end() + 60]
+            ref_date = _extract_issued_date_from_text(tail) or _extract_issued_date_from_text(ln)
+            refs.append(
+                {
+                    "code": code,
+                    "norm_code": norm_k,
+                    "issued_date": ref_date,
+                    "excerpt": _clean_line(ln)[:240],
+                    "page": 1,
+                    "relation_type": "BASIS",
+                }
+            )
+    return refs
+
+
+def _is_plausible_issuing_body(line: str) -> bool:
+    cleaned = _clean_line(line).strip("-_¯—= ")
+    if not cleaned or len(cleaned) < 4 or len(cleaned) > 120:
+        return False
+    if _TABLE_OR_AWARD_NOISE_RE.search(cleaned):
+        return False
+    upper = cleaned.upper()
+    if any(bad in upper for bad in ("CỘNG HÒA", "ĐỘC LẬP", "KÍNH GỬI", "CĂN CỨ", "SỐ:", "NGÀY ")):
+        return False
+    # Require an explicit organizational / agency keyword (no more arbitrary last header line!)
+    return any(kw in f"{upper} " for kw in _VALID_AGENCY_KEYWORDS)
+
+
 def _extract_issuing_body(header_sources: list[str]) -> str | None:
     skip_patterns = (
         "CỘNG HÒA",
@@ -330,7 +439,7 @@ def _extract_issuing_body(header_sources: list[str]) -> str | None:
             for split_kw in ("CỘNG HÒA", "ĐỘC LẬP"):
                 if split_kw in upper:
                     line = _clean_line(line[: upper.index(split_kw)])
-            if line and len(line) >= 4:
+            if line and _is_plausible_issuing_body(line):
                 candidates.append(line)
         if candidates:
             # Prefer specific unit line (usually 2nd line under parent ministry/company)
@@ -658,24 +767,42 @@ def extract_metadata_by_rules(
     filename: str,
     header_ocr_text: str = "",
 ) -> dict[str, Any]:
-    raw_code = _extract_doc_code_from_text(header_ocr_text) or _extract_doc_code_from_text(full_text)
-    doc_code = _reconcile_code_suffix_with_body(raw_code, full_text)
-    issued_date = _extract_issued_date_from_text(header_ocr_text) or _extract_issued_date_from_text(full_text)
-    issuing_body = _extract_issuing_body([full_text, header_ocr_text])
-    title = _extract_official_title(full_text or header_ocr_text, filename, sections)
+    zones = segment_document_zones(full_text)
+    header_zone = zones["header_zone"]
+    basis_zone = zones["basis_zone"]
+    referenced_documents = extract_referenced_documents(basis_zone)
+
+    # STRICT ISOLATION: Extract own document_code & issued_date ONLY from header_ocr_text / header_zone.
+    # NEVER pick codes/dates from 'Căn cứ/Theo/Thực hiện' lines!
+    header_search_sources = [s for s in (header_ocr_text, header_zone) if s and s.strip()]
+    raw_code = None
+    issued_date = None
+    for src in header_search_sources:
+        if not raw_code:
+            raw_code = _extract_doc_code_from_text(src)
+        if not issued_date:
+            issued_date = _extract_issued_date_from_text(src)
+
+    doc_code = _reconcile_code_suffix_with_body(raw_code, header_zone or full_text)
+    issuing_body = _extract_issuing_body([header_zone, header_ocr_text])
+    title = _extract_official_title(header_zone or header_ocr_text or full_text, filename, sections)
     doc_type = _infer_doc_type(
-        full_text,
+        header_zone or full_text,
         doc_code,
         title,
         filename,
         secondary_head_text=header_ocr_text,
     )
+    # Extract validity dates from body/enforcement/attached zones (exclude basis citations!)
+    validity_text = "\n".join(
+        part for part in (zones["enforcement_zone"], zones["body_zone"], zones["attached_zone"]) if part
+    ) or full_text
     effective_from, effective_to, validity_note, validity_mode, validity_evidence = _extract_validity_dates(
-        full_text,
+        validity_text,
         issued_date=issued_date,
     )
     milestones = _extract_milestones(full_text)
-    signer, recipients = _extract_signer_and_recipients(full_text)
+    signer, recipients = _extract_signer_and_recipients(zones["signature_zone"] or full_text)
     if recipients:
         recipients = re.sub(r"\s*;\s*", "; ", recipients).strip(" ;.,")[:1000] or None
     summary = _build_extractive_summary(title, full_text, sections)
@@ -684,15 +811,28 @@ def extract_metadata_by_rules(
     if doc_code:
         field_provenance["document_code"] = {
             "value": doc_code,
-            "source": "header_annotation_or_ocr" if header_ocr_text else "body_rule",
+            "source": "header_annotation_or_ocr" if header_ocr_text else "header_zone_rule",
             "method": "rule",
+            "page": 1,
+            "confidence": 0.92 if header_ocr_text else 0.88,
             "status": "PROPOSED",
         }
     if issued_date:
         field_provenance["issued_date"] = {
             "value": issued_date,
-            "source": "header_annotation_or_ocr" if header_ocr_text else "body_rule",
+            "source": "header_annotation_or_ocr" if header_ocr_text else "header_zone_rule",
             "method": "rule",
+            "page": 1,
+            "confidence": 0.90 if header_ocr_text else 0.85,
+            "status": "PROPOSED",
+        }
+    if issuing_body:
+        field_provenance["issuing_body"] = {
+            "value": issuing_body,
+            "source": "header_zone_rule",
+            "method": "rule",
+            "page": 1,
+            "confidence": 0.82,
             "status": "PROPOSED",
         }
     for key, val in (("effective_from", effective_from), ("effective_to", effective_to)):
@@ -703,6 +843,7 @@ def extract_metadata_by_rules(
                 "source": "document_text",
                 "evidence_excerpt": ev.get("excerpt"),
                 "method": ev.get("method", "rule"),
+                "confidence": 0.85,
                 "status": "CONFLICT" if validity_mode == "CONFLICT" else "PROPOSED",
             }
     if summary:
@@ -710,6 +851,7 @@ def extract_metadata_by_rules(
             "value": summary,
             "source": "extractive_rule",
             "method": "rule",
+            "confidence": 0.70,
             "status": "PROPOSED",
         }
 
@@ -726,6 +868,7 @@ def extract_metadata_by_rules(
         "validity_mode": validity_mode,
         "signer": signer,
         "recipients": recipients,
+        "referenced_documents": referenced_documents,
         "extracted_milestones": milestones,
         "field_provenance": field_provenance,
         "conflicts": ["Khoảng ngày hiệu lực bị đảo ngược (effective_from > effective_to)."]
@@ -790,22 +933,38 @@ def merge_metadata(
             }
         elif llm_code and rule_code and _strip_accents(llm_code).upper() != _strip_accents(rule_code).upper():
             conflicts.append(f"Xung đột mã văn bản: rule='{rule_code}', llm='{llm_code}'.")
-            provenance.setdefault("document_code", {})["conflict_candidate"] = llm_code
+            provenance["document_code"] = {
+                **(provenance.get("document_code") or {}),
+                "value": rule_code,
+                "conflict_candidate": llm_code,
+                "status": "CONFLICT",
+                "candidates": [
+                    {"value": rule_code, "method": "rule"},
+                    {"value": llm_code, "method": "llm"},
+                ],
+            }
 
         llm_type = _clean_nullable(llm.get("document_type"))
         if llm_type:
             merged["document_type"] = normalize_document_type(llm_type, fallback=merged.get("document_type", "Khác"))
 
-        # Date fields: detect rule vs LLM conflicts instead of silently overwriting rule values!
+        # Date fields: detect rule vs LLM conflicts and preserve BOTH candidates instead of overwriting!
         for date_key in ("issued_date", "effective_from", "effective_to"):
             llm_date = _parse_valid_iso_date(llm.get(date_key))
             rule_date = _parse_valid_iso_date(merged.get(date_key))
             if llm_date and rule_date and llm_date != rule_date:
                 conflicts.append(f"Xung đột {date_key}: rule='{rule_date}', llm='{llm_date}'.")
-                provenance.setdefault(date_key, {})["conflict_candidate"] = llm_date
-                provenance[date_key]["status"] = "CONFLICT"
+                provenance[date_key] = {
+                    **(provenance.get(date_key) or {}),
+                    "value": rule_date,
+                    "conflict_candidate": llm_date,
+                    "status": "CONFLICT",
+                    "candidates": [
+                        {"value": rule_date, "method": "rule"},
+                        {"value": llm_date, "method": "llm"},
+                    ],
+                }
             elif llm_date and not rule_date:
-                # Only adopt LLM effective_from/effective_to when rule found nothing
                 merged[date_key] = llm_date
                 provenance[date_key] = {
                     "value": llm_date,
@@ -815,7 +974,11 @@ def merge_metadata(
                 }
 
     if merged.get("issuing_body"):
-        merged["issuing_body"] = _smart_title_case_agency(merged["issuing_body"])[:255]
+        if _is_plausible_issuing_body(merged["issuing_body"]):
+            merged["issuing_body"] = _smart_title_case_agency(merged["issuing_body"])[:255]
+        else:
+            merged["issuing_body"] = None
+            provenance.pop("issuing_body", None)
     if merged.get("recipients"):
         merged["recipients"] = (
             re.sub(r"\s*;\s*", "; ", str(merged["recipients"])).strip(" ;.,")[:1000] or None

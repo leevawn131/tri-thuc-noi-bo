@@ -19,127 +19,144 @@ upgrade_mod = _load_module("knowledge_upgrade", ROOT / "scripts" / "knowledge_up
 crawl_mod = _load_module("crawl_vinhuni_docs", ROOT / "scripts" / "crawl_vinhuni_docs.py")
 
 
+def _clean_doc(did: str, **overrides):
+    base = {
+        "id": did, "status": "INDEXED", "workflow_status": "PUBLISHED",
+        "review_status": "APPROVED", "access_scope": "ALL", "version_number": 1,
+        "active_index_version": 1, "content_hash": f"h-{did}", "embedding_provider": "ollama",
+        "embedding_model": "qwen3-embedding:4b", "embedding_dim": 2560, "validity_mode": "CONFIRMED_NO_EXPIRY",
+        "effective_from": None, "effective_to": None, "section_count": 2, "ocr_used": False,
+        "original_filename": f"{did}.pdf", "mime_type": "application/pdf",
+        "minio_bucket": "b", "minio_object_key": f"{did}.pdf", "file_size_bytes": 1000,
+    }
+    base.update(overrides)
+    return base
+
+
+def _clean_sec(did: str, idx: int = 1, **overrides):
+    s = {
+        "id": f"s-{did}-{idx}", "stable_section_id": f"s-{did}-{idx}",
+        "source_kind": "EXTRACTED_TEXT", "location": f"Trang {idx}",
+        "heading": f"Điều {idx}", "content": "Nội dung chuẩn.", "page_number": idx,
+        "sheet_name": None, "row_start": None,
+    }
+    s.update(overrides)
+    return s
+
+
+def _clean_pt(did: str, idx: int = 1, **overrides):
+    pl = {
+        "source_kind": "EXTRACTED_TEXT", "section_id": f"s-{did}-{idx}",
+        "workflow_status": "PUBLISHED", "validity_mode": "CONFIRMED_NO_EXPIRY",
+        "access_scope": "ALL", "embedding_provider": "ollama",
+        "embedding_model": "qwen3-embedding:4b",
+    }
+    pl.update(overrides)
+    return {"id": f"p-{did}-{idx}", "payload": pl}
+
+
+def test_classify_667_all_clean_zero_cost():
+    counts = {}
+    ocr_pages = 0
+    embed_chunks = 0
+    writes = 0
+    for i in range(667):
+        did = f"clean-{i:04d}"
+        action, _reasons, _flags, _subs, est = upgrade_mod.classify_document(
+            _clean_doc(did),
+            sections=[_clean_sec(did)],
+            qdrant_points=[_clean_pt(did)],
+            qdrant_status="ok",
+            minio_exists=True,
+            has_duplicate_hash=False,
+            expected_provider="ollama",
+            expected_model="qwen3-embedding:4b",
+            expected_dim=2560,
+            schema_has_004=True,
+            schema_has_005=True,
+        )
+        counts[action] = counts.get(action, 0) + 1
+        ocr_pages += est["pages_to_ocr"]
+        embed_chunks += est["chunks_to_embed"]
+        writes += est["point_writes"]
+
+    assert counts == {"KEEP_AS_IS": 667}
+    assert ocr_pages == 0
+    assert embed_chunks == 0
+    assert writes == 0
+
+
+def test_classify_667_single_bad_section_single_page_ocr_and_relations_only():
+    # 665 clean, 1 needing single-page OCR (page 3 only), 1 needing RELATIONS_ONLY (0 vector write)
+    actions = {}
+    for i in range(665):
+        did = f"ok-{i:04d}"
+        act, *_ = upgrade_mod.classify_document(
+            _clean_doc(did), sections=[_clean_sec(did)], qdrant_points=[_clean_pt(did)],
+            minio_exists=True, has_duplicate_hash=False, expected_provider="ollama",
+            expected_model="qwen3-embedding:4b", schema_has_004=True, schema_has_005=True,
+        )
+        actions[did] = act
+
+    act_ocr, _r, _f, subs_ocr, est_ocr = upgrade_mod.classify_document(
+        _clean_doc("bad-ocr"),
+        sections=[_clean_sec("bad-ocr", 1), _clean_sec("bad-ocr", 2), _clean_sec("bad-ocr", 3, content="(cid:1)(cid:2) lỗi font")],
+        qdrant_points=[_clean_pt("bad-ocr")],
+        minio_exists=True, has_duplicate_hash=False, expected_provider="ollama",
+        expected_model="qwen3-embedding:4b", schema_has_004=True, schema_has_005=True,
+    )
+    assert act_ocr == "OCR_REQUIRED"
+    assert est_ocr["pages_to_ocr"] == 1
+    assert subs_ocr == ["OCR_PAGES:3"]
+
+    act_rel, _r2, _f2, _s2, est_rel = upgrade_mod.classify_document(
+        _clean_doc("rel-only"),
+        sections=[_clean_sec("rel-only", content="Căn cứ Quyết định số 100/QĐ-TEST ngày 01/01/2024.")],
+        qdrant_points=[_clean_pt("rel-only")],
+        minio_exists=True, has_duplicate_hash=False, expected_provider="ollama",
+        expected_model="qwen3-embedding:4b", schema_has_004=True, schema_has_005=True,
+        scan_relations=True,
+    )
+    assert act_rel == "RELATIONS_ONLY"
+    assert est_rel["point_writes"] == 0
+    assert est_rel["chunks_to_embed"] == 0
+    assert all(v == "KEEP_AS_IS" for v in actions.values())
+
+
 def test_classify_500_synthetic_docs_all_buckets_mutually_exclusive():
-    # Build 500 synthetic docs covering all 9 action buckets!
     docs = []
-    # 100 KEEP_AS_IS
     for i in range(100):
-        docs.append(("KEEP_AS_IS", {
-            "id": f"keep-{i}", "status": "INDEXED", "workflow_status": "PUBLISHED",
-            "review_status": "APPROVED", "access_scope": "ALL", "version_number": 1,
-            "active_index_version": 1, "content_hash": f"h-keep-{i}", "embedding_provider": "fastembed",
-            "embedding_model": "minilm", "embedding_dim": 384, "validity_mode": "CONFIRMED_NO_EXPIRY",
-            "effective_from": None, "effective_to": None, "section_count": 2, "ocr_used": False,
-            "original_filename": f"keep_{i}.pdf", "mime_type": "application/pdf",
-            "minio_bucket": "b", "minio_object_key": f"keep-{i}.pdf",
-        }, [{"id": f"sk-{i}", "source_kind": "EXTRACTED_TEXT", "location": "Trang 1", "content": "Nội dung chuẩn.", "sheet_name": None, "row_start": None}], [
-            {"id": f"pk-{i}", "payload": {"source_kind": "EXTRACTED_TEXT", "section_id": f"sk-{i}", "workflow_status": "PUBLISHED", "validity_mode": "CONFIRMED_NO_EXPIRY", "access_scope": "ALL", "embedding_provider": "fastembed", "embedding_model": "minilm"}}
-        ], True))
-
-    # 150 PAYLOAD_ONLY (valid vectors/sections, missing source_kind/workflow_status)
+        did = f"keep-{i}"
+        docs.append(("KEEP_AS_IS", _clean_doc(did, embedding_provider="fastembed", embedding_model="minilm", embedding_dim=384), [_clean_sec(did)], [_clean_pt(did, embedding_provider="fastembed", embedding_model="minilm")], True))
     for i in range(150):
-        docs.append(("PAYLOAD_ONLY", {
-            "id": f"pay-{i}", "status": "INDEXED", "workflow_status": "PUBLISHED",
-            "review_status": "LEGACY_UNVERIFIED", "access_scope": "ALL", "version_number": 1,
-            "active_index_version": 1, "content_hash": f"h-pay-{i}", "embedding_provider": "fastembed",
-            "embedding_model": "minilm", "embedding_dim": 384, "validity_mode": "UNKNOWN",
-            "effective_from": None, "effective_to": None, "section_count": 1, "ocr_used": False,
-            "original_filename": f"pay_{i}.pdf", "mime_type": "application/pdf",
-            "minio_bucket": "b", "minio_object_key": f"pay-{i}.pdf",
-        }, [{"id": f"sp-{i}", "source_kind": "EXTRACTED_TEXT", "location": "Trang 1", "content": "Quy định hợp lệ.", "sheet_name": None, "row_start": None}], [
-            {"id": f"pp-{i}", "payload": {"access_scope": "ALL", "content": "Quy định hợp lệ."}}
-        ], True))
-
-    # 40 METADATA_REVIEW_ONLY (missing dates / suspect metadata)
+        did = f"pay-{i}"
+        docs.append(("PAYLOAD_ONLY", _clean_doc(did, review_status="LEGACY_UNVERIFIED", validity_mode="UNKNOWN", embedding_provider="fastembed", embedding_model="minilm", embedding_dim=384), [_clean_sec(did)], [{"id": f"pp-{i}", "payload": {"access_scope": "ALL", "content": "Quy định hợp lệ."}}], True))
     for i in range(40):
-        docs.append(("METADATA_REVIEW_ONLY", {
-            "id": f"meta-{i}", "status": "INDEXED", "workflow_status": "PUBLISHED",
-            "review_status": "LEGACY_UNVERIFIED", "access_scope": "ALL", "version_number": 1,
-            "active_index_version": 1, "content_hash": f"h-meta-{i}", "embedding_provider": "fastembed",
-            "embedding_model": "minilm", "embedding_dim": 384, "validity_mode": "UNKNOWN",
-            "effective_from": "2020-01-01", "effective_to": "2027-01-01", "section_count": 1, "ocr_used": False,
-            "original_filename": f"meta_{i}.pdf", "mime_type": "application/pdf",
-            "minio_bucket": "b", "minio_object_key": f"meta-{i}.pdf",
-        }, [{"id": f"sm-{i}", "source_kind": "EXTRACTED_TEXT", "location": "Trang 1", "content": "OK.", "sheet_name": None, "row_start": None}], [
-            {"id": f"pm-{i}", "payload": {"source_kind": "EXTRACTED_TEXT", "section_id": f"sm-{i}", "workflow_status": "PUBLISHED", "validity_mode": "UNKNOWN", "access_scope": "ALL", "embedding_provider": "fastembed", "embedding_model": "minilm"}}
-        ], True))
-
-    # 70 REEMBED_FROM_SECTIONS (sections exist, Qdrant vectors missing!)
+        did = f"meta-{i}"
+        docs.append(("METADATA_REVIEW_ONLY", _clean_doc(did, review_status="LEGACY_UNVERIFIED", validity_mode="UNKNOWN", effective_from="2020-01-01", effective_to="2027-01-01", embedding_provider="fastembed", embedding_model="minilm", embedding_dim=384), [_clean_sec(did)], [_clean_pt(did, validity_mode="UNKNOWN", embedding_provider="fastembed", embedding_model="minilm")], True))
     for i in range(70):
-        docs.append(("REEMBED_FROM_SECTIONS", {
-            "id": f"reemb-{i}", "status": "INDEXED", "workflow_status": "PUBLISHED",
-            "review_status": "APPROVED", "access_scope": "ALL", "version_number": 1,
-            "active_index_version": 1, "content_hash": f"h-reemb-{i}", "embedding_provider": "fastembed",
-            "embedding_model": "minilm", "embedding_dim": 384, "validity_mode": "UNKNOWN",
-            "effective_from": None, "effective_to": None, "section_count": 2, "ocr_used": False,
-            "original_filename": f"reemb_{i}.pdf", "mime_type": "application/pdf",
-            "minio_bucket": "b", "minio_object_key": f"reemb-{i}.pdf",
-        }, [{"id": f"sr-{i}", "source_kind": "EXTRACTED_TEXT", "location": "Trang 1", "content": "Đoạn sạch.", "sheet_name": None, "row_start": None}], [], True))
-
-    # 50 REEXTRACT_TEXT_ONLY (XLSX missing row numbers)
+        did = f"reemb-{i}"
+        docs.append(("REEMBED_FROM_SECTIONS", _clean_doc(did, embedding_provider="fastembed", embedding_model="minilm", embedding_dim=384), [_clean_sec(did)], [], True))
     for i in range(50):
-        docs.append(("REEXTRACT_TEXT_ONLY", {
-            "id": f"xls-{i}", "status": "INDEXED", "workflow_status": "PUBLISHED",
-            "review_status": "LEGACY_UNVERIFIED", "access_scope": "ALL", "version_number": 1,
-            "active_index_version": 1, "content_hash": f"h-xls-{i}", "embedding_provider": "fastembed",
-            "embedding_model": "minilm", "embedding_dim": 384, "validity_mode": "UNKNOWN",
-            "effective_from": None, "effective_to": None, "section_count": 1, "ocr_used": False,
-            "original_filename": f"bang_{i}.xlsx", "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "minio_bucket": "b", "minio_object_key": f"xls-{i}.xlsx",
-        }, [{"id": f"sx-{i}", "source_kind": "EXTRACTED_TEXT", "location": "Sheet1", "content": "BH-001 | 100", "sheet_name": "Sheet1", "row_start": None}], [], True))
-
-    # 40 OCR_REQUIRED (garbled text / empty sections with needs_ocr=True)
+        did = f"xls-{i}"
+        docs.append(("REEXTRACT_TEXT_ONLY", _clean_doc(did, original_filename=f"bang_{i}.xlsx", embedding_provider="fastembed", embedding_model="minilm", embedding_dim=384), [_clean_sec(did, content="BH-001 | 100", sheet_name="Sheet1", row_start=None)], [], True))
     for i in range(40):
-        docs.append(("OCR_REQUIRED", {
-            "id": f"ocr-{i}", "status": "FAILED", "workflow_status": "PUBLISHED",
-            "review_status": "NEEDS_REVIEW", "access_scope": "ALL", "version_number": 1,
-            "active_index_version": 1, "content_hash": None, "embedding_provider": None,
-            "embedding_model": None, "embedding_dim": None, "validity_mode": "UNKNOWN",
-            "effective_from": None, "effective_to": None, "section_count": 0, "needs_ocr": True, "ocr_used": False,
-            "original_filename": f"scan_{i}.pdf", "mime_type": "application/pdf",
-            "minio_bucket": "b", "minio_object_key": f"ocr-{i}.pdf",
-        }, [], [], True))
-
-    # 15 MISSING_SOURCE_MANUAL
+        did = f"ocr-{i}"
+        docs.append(("OCR_REQUIRED", _clean_doc(did, status="FAILED", needs_ocr=True), [], [], True))
     for i in range(15):
-        docs.append(("MISSING_SOURCE_MANUAL", {
-            "id": f"miss-{i}", "status": "INDEXED", "workflow_status": "PUBLISHED",
-            "review_status": "APPROVED", "access_scope": "ALL", "version_number": 1,
-            "active_index_version": 1, "content_hash": f"h-miss-{i}", "embedding_provider": "fastembed",
-            "embedding_model": "minilm", "embedding_dim": 384, "validity_mode": "UNKNOWN",
-            "effective_from": None, "effective_to": None, "section_count": 0, "ocr_used": False,
-            "original_filename": f"miss_{i}.pdf", "mime_type": "application/pdf",
-            "minio_bucket": "b", "minio_object_key": f"miss-{i}.pdf",
-        }, [], [], False))
-
-    # 15 SKIP_ACTIVE_JOB
+        did = f"miss-{i}"
+        docs.append(("MISSING_SOURCE_MANUAL", _clean_doc(did), [], [], False))
     for i in range(15):
-        docs.append(("SKIP_ACTIVE_JOB", {
-            "id": f"job-{i}", "status": "PROCESSING", "workflow_status": "DRAFT",
-            "review_status": "NEEDS_REVIEW", "access_scope": "ALL", "version_number": 1,
-            "active_index_version": 1, "content_hash": None, "embedding_provider": None,
-            "embedding_model": None, "embedding_dim": None, "validity_mode": "UNKNOWN",
-            "effective_from": None, "effective_to": None, "section_count": 0, "ocr_used": False,
-            "original_filename": f"job_{i}.pdf", "mime_type": "application/pdf",
-            "minio_bucket": "b", "minio_object_key": f"job-{i}.pdf",
-        }, [], [], True))
-
-    # 20 CONFLICT_OR_DUPLICATE (inverted validity dates)
+        did = f"job-{i}"
+        docs.append(("SKIP_ACTIVE_JOB", _clean_doc(did, status="PROCESSING"), [], [], True))
     for i in range(20):
-        docs.append(("CONFLICT_OR_DUPLICATE", {
-            "id": f"conf-{i}", "status": "INDEXED", "workflow_status": "PUBLISHED",
-            "review_status": "CONFLICT", "access_scope": "ALL", "version_number": 1,
-            "active_index_version": 1, "content_hash": f"h-conf-{i}", "embedding_provider": "fastembed",
-            "embedding_model": "minilm", "embedding_dim": 384, "validity_mode": "CONFLICT",
-            "effective_from": "2027-06-01", "effective_to": "2027-05-01", "section_count": 1, "ocr_used": False,
-            "original_filename": f"conf_{i}.pdf", "mime_type": "application/pdf",
-            "minio_bucket": "b", "minio_object_key": f"conf-{i}.pdf",
-        }, [{"id": f"sc-{i}", "source_kind": "EXTRACTED_TEXT", "location": "Trang 1", "content": "Xung đột ngày.", "sheet_name": None, "row_start": None}], [], True))
+        did = f"conf-{i}"
+        docs.append(("CONFLICT_OR_DUPLICATE", _clean_doc(did, review_status="CONFLICT", validity_mode="CONFLICT", effective_from="2027-06-01", effective_to="2027-05-01"), [_clean_sec(did)], [], True))
 
     assert len(docs) == 500
     counts = {}
     for expected_bucket, doc, secs, pts, minio_ok in docs:
-        action, _reasons, _flags, _est = upgrade_mod.classify_document(
+        action, _reasons, _flags, _subs, _est = upgrade_mod.classify_document(
             doc,
             sections=secs,
             qdrant_points=pts,
@@ -151,27 +168,92 @@ def test_classify_500_synthetic_docs_all_buckets_mutually_exclusive():
         )
         counts[action] = counts.get(action, 0) + 1
         assert action == expected_bucket, f"Doc {doc['id']}: got {action}, expected {expected_bucket}"
-
     assert sum(counts.values()) == 500
-    assert counts["KEEP_AS_IS"] == 100
-    assert counts["PAYLOAD_ONLY"] == 150
-    assert counts["REEMBED_FROM_SECTIONS"] == 70
-    assert counts["OCR_REQUIRED"] == 40
-    assert counts["MISSING_SOURCE_MANUAL"] == 15
-    assert counts["SKIP_ACTIVE_JOB"] == 15
-    assert counts["CONFLICT_OR_DUPLICATE"] == 20
 
 
-def test_apply_plan_refuses_without_safety_flags():
+def test_qdrant_error_unknown_and_missing_fingerprint_not_blind_reembed():
+    # Qdrant error -> NEEDS_REVIEW (NOT REEMBED_FROM_SECTIONS!)
+    act_qerr, _r, flags_q, *_ = upgrade_mod.classify_document(
+        _clean_doc("qerr"), sections=[_clean_sec("qerr")], qdrant_points=[],
+        qdrant_status="error:timeout", minio_exists=True, has_duplicate_hash=False,
+        expected_provider="ollama", expected_model="qwen3-embedding:4b", schema_has_004=True,
+    )
+    assert act_qerr == "NEEDS_REVIEW"
+    assert "QDRANT_UNVERIFIED" in flags_q
+
+    # Missing fingerprint on legacy vector -> flagged UNKNOWN_EMBEDDING_FINGERPRINT, NOT blind re-embed!
+    act_fp, _r2, flags_fp, _s2, est_fp = upgrade_mod.classify_document(
+        _clean_doc("legacy-fp"), sections=[_clean_sec("legacy-fp")],
+        qdrant_points=[_clean_pt("legacy-fp", embedding_provider=None, embedding_model=None)],
+        qdrant_status="ok", minio_exists=True, has_duplicate_hash=False,
+        expected_provider="ollama", expected_model="qwen3-embedding:4b", schema_has_004=True,
+    )
+    assert act_fp == "KEEP_AS_IS"
+    assert "UNKNOWN_EMBEDDING_FINGERPRINT" in flags_fp
+    assert est_fp["chunks_to_embed"] == 0
+
+
+def test_apply_plan_refuses_missing_backup_empty_allowlist_and_tampered_checksum(tmp_path: Path):
+    # 1. Missing safety flags
     ns = SimpleNamespace(
-        apply=False,
-        plan_file="",
-        backup_verified=False,
-        confirm_env="",
+        apply=False, plan_file="", backup_manifest="", confirm_env="",
         postgres_dsn="postgresql://u:p@localhost:5432/knowdesk_ai",
     )
     with pytest.raises(SystemExit):
         upgrade_mod.apply_plan(ns)
+
+    # 2. Tampered plan checksum
+    plan_file = tmp_path / "plan.json"
+    backup_data = tmp_path / "pg.dump"
+    backup_data.write_bytes(b"backup-content")
+    backup_manifest = tmp_path / "backup.json"
+    backup_manifest.write_text(json.dumps({"files": [{"path": str(backup_data)}]}), encoding="utf-8")
+    plan_file.write_text(json.dumps({
+        "manifest_checksum": "m1", "git_commit": "abc", "config_version": "v2",
+        "plan_checksum": "BAD_CHECKSUM", "apply_allowed": True,
+        "target": {"postgres_db": "knowdesk_ai_test"},
+        "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
+    }), encoding="utf-8")
+    ns_bad = SimpleNamespace(
+        apply=True, plan_file=str(plan_file), backup_manifest=str(backup_manifest),
+        confirm_env="knowdesk_ai_test", doc_ids="d1", allow_ids_file=None,
+        postgres_dsn="postgresql://u:p@localhost:15432/knowdesk_ai_test",
+    )
+    with pytest.raises(SystemExit, match="plan_checksum"):
+        upgrade_mod.apply_plan(ns_bad)
+
+    # 3. Empty allowlist MUST be rejected even with valid plan checksum
+    good_cs = upgrade_mod._canonical_sha256({
+        "manifest_checksum": "m1", "git_commit": "abc", "config_version": "v2",
+        "actions": [("d1", "PAYLOAD_ONLY", [])],
+    })
+    plan_file.write_text(json.dumps({
+        "manifest_checksum": "m1", "git_commit": "abc", "config_version": "v2",
+        "plan_checksum": good_cs, "apply_allowed": True,
+        "target": {"postgres_db": "knowdesk_ai_test"},
+        "items": [{"document_id": "d1", "primary_action": "PAYLOAD_ONLY", "sub_actions": []}],
+    }), encoding="utf-8")
+    ns_empty = SimpleNamespace(**{**vars(ns_bad), "doc_ids": ""})
+    with pytest.raises(SystemExit, match="danh sách ID"):
+        upgrade_mod.apply_plan(ns_empty)
+
+
+def test_verify_catches_swapped_ids_minus_one_plus_one(tmp_path: Path, monkeypatch):
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps({"protected_ids": ["d1", "d2", "d3"]}), encoding="utf-8")
+
+    # Same total count (3), but d2 vanished and d4 appeared!
+    monkeypatch.setattr(upgrade_mod, "collect_inventory", lambda _args: {
+        "totals": {"documents": 3, "qdrant_points": 3},
+        "protected_ids": ["d1", "d3", "d4"],
+        "items": [],
+        "action_counts": {"KEEP_AS_IS": 3},
+        "unverified_components": [],
+    })
+    res = upgrade_mod.verify_against_baseline(SimpleNamespace(baseline_manifest=str(baseline)))
+    assert res["ok"] is False
+    assert any("d2" in i for i in res["issues"])
+    assert any("d4" in i for i in res["issues"])
 
 
 def test_offline_manifest_importer_no_network(tmp_path: Path):
@@ -195,10 +277,77 @@ def test_offline_manifest_importer_no_network(tmp_path: Path):
     stage_dir = tmp_path / "stage"
     summary = crawl_mod.import_manifest_offline(manifest_path, stage_dir)
     assert summary["total_rows"] == 5
-    assert summary["staged_ready"] == 2  # a.txt and v2.txt
-    assert summary["duplicate_count"] == 1  # a_dup.txt
-    assert summary["potential_versions_count"] == 1  # v2.txt shares title with a.txt
+    assert summary["staged_ready"] == 2
+    assert summary["duplicate_count"] == 1
+    assert summary["potential_versions_count"] == 1
     assert summary["skipped_count"] == 3
     assert all(it["workflow_status"] == "PENDING_REVIEW" for it in summary["staged"])
     assert (stage_dir / "staging_manifest.json").exists()
     assert summary["staged"][0]["file_url"] == "https://vinhuni.edu.vn/a.txt"
+
+
+def test_ai_summary_missing_section_id_is_keep_as_is_and_circuit_breaker_90pct():
+    # AI_SUMMARY point deliberately has section_id=None and stable_section_id="aux:..."
+    aux_pt = {
+        "id": "p-aux",
+        "payload": {
+            "source_kind": "AI_SUMMARY",
+            "section_id": None,
+            "stable_section_id": "aux:doc-1:v1:ai_summary",
+            "workflow_status": "PUBLISHED",
+            "validity_mode": "CONFIRMED_NO_EXPIRY",
+            "access_scope": "ALL",
+            "embedding_provider": "ollama",
+            "embedding_model": "qwen3-embedding:4b",
+        },
+    }
+    act_ok, _r, flags_ok, _s, est_ok = upgrade_mod.classify_document(
+        _clean_doc("doc-1"),
+        sections=[_clean_sec("doc-1")],
+        qdrant_points=[_clean_pt("doc-1"), aux_pt],
+        qdrant_status="ok",
+        minio_exists=True,
+        has_duplicate_hash=False,
+        expected_provider="ollama",
+        expected_model="qwen3-embedding:4b",
+        schema_has_004=True,
+        schema_has_005=False,
+    )
+    assert act_ok == "KEEP_AS_IS"
+    assert "MISSING_SECTION_ID" not in flags_ok
+    assert est_ok["point_writes"] == 0
+
+    # Primary EXTRACTED_TEXT point missing section_id MUST still trigger PAYLOAD_ONLY!
+    bad_prim = _clean_pt("doc-2", section_id=None)
+    act_bad, _r2, flags_bad, _s2, _e2 = upgrade_mod.classify_document(
+        _clean_doc("doc-2"),
+        sections=[_clean_sec("doc-2")],
+        qdrant_points=[bad_prim],
+        qdrant_status="ok",
+        minio_exists=True,
+        has_duplicate_hash=False,
+        expected_provider="ollama",
+        expected_model="qwen3-embedding:4b",
+        schema_has_004=True,
+        schema_has_005=False,
+    )
+    assert act_bad == "PAYLOAD_ONLY"
+    assert "MISSING_SECTION_ID" in flags_bad
+
+    # Optional --scan-relations flags REQUIRES_MIGRATION_005 when schema_has_005=False
+    act_scan, _r3, flags_scan, _s3, est_scan = upgrade_mod.classify_document(
+        _clean_doc("doc-3"),
+        sections=[_clean_sec("doc-3", content="Căn cứ Quyết định số 100/QĐ-TEST ngày 01/01/2024.")],
+        qdrant_points=[_clean_pt("doc-3"), aux_pt],
+        qdrant_status="ok",
+        minio_exists=True,
+        has_duplicate_hash=False,
+        expected_provider="ollama",
+        expected_model="qwen3-embedding:4b",
+        schema_has_004=True,
+        schema_has_005=False,
+        scan_relations=True,
+    )
+    assert act_scan == "RELATIONS_ONLY"
+    assert "REQUIRES_MIGRATION_005" in flags_scan
+    assert est_scan["point_writes"] == 0

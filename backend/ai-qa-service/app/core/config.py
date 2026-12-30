@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     retrieval_top_k: int = 5
     retrieval_score_threshold: float = 0.30
 
+    enable_hybrid_lexical_rag: bool = True
+    enable_clause_effective_resolver: bool = True
+    enable_document_relations: bool = True
+
     jwt_secret: str = "knowdesk-dev-jwt-secret-change-in-production-2026"
     jwt_algorithm: str = "HS256"
     internal_service_token: str = "knowdesk-internal-service-token-change-me"

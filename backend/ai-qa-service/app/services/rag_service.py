@@ -1,5 +1,6 @@
 from datetime import date, datetime
 import re
+import time
 from typing import Any
 import unicodedata
 from zoneinfo import ZoneInfo
@@ -7,6 +8,7 @@ from fastapi import HTTPException, status
 import httpx
 
 from app.core.config import get_settings
+from app.services.query_analyzer import analyze_query, rrf_fuse_candidates
 
 BUSINESS_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 PRIMARY_SOURCE_KINDS = ("EXTRACTED_TEXT", "OCR_TEXT", "HUMAN_APPROVED", "TABLE_ROW")
@@ -18,28 +20,9 @@ def business_today() -> date:
 
 
 def parse_as_of_date(explicit_as_of: str | None, question: str) -> tuple[date, bool]:
-    """Return (as_of_date, is_historical_explicit)."""
-    today = business_today()
-    if explicit_as_of:
-        raw = str(explicit_as_of).strip()
-        try:
-            d = date.fromisoformat(raw[:10])
-            return d, d != today
-        except ValueError:
-            pass
-    # Detect explicit Vietnamese historical query dates ("vào ngày 15/12/2026", "ngày 01/01/2027", "tính đến 31/12/2026")
-    m = re.search(
-        r"(?:vào\s+ngày|tính\s+đến(?:\s+ngày)?|tại\s+ngày|áp\s+dụng\s+ngày|thời\s+điểm\s+ngày|ngày)\s+(\d{1,2})[/-](\d{1,2})[/-](\d{4})",
-        question or "",
-        flags=re.IGNORECASE,
-    )
-    if m:
-        try:
-            d = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
-            return d, True
-        except ValueError:
-            pass
-    return today, False
+    """Return (as_of_date, is_historical_explicit) using semantic intent analyzer."""
+    analysis = analyze_query(question, explicit_as_of)
+    return analysis["as_of_date"], bool(analysis["is_historical"])
 
 
 def normalize_ollama_tag(tag: str) -> str:
@@ -231,13 +214,18 @@ def _build_citation_from_chunk(ch: dict[str, Any], *, refined_row: int | None = 
         row_end = refined_row
     return {
         "docId": ch["document_id"],
+        "documentCode": ch.get("document_code"),
         "docTitle": ch["doc_title"],
+        "clausePath": ch.get("display_heading") or ch.get("heading"),
         "location": location,
         "preview": f"“{preview_slice}{'...' if len(excerpt) > 110 else ''}”",
         "excerpt": excerpt,
         "chunkId": ch.get("chunk_id"),
         "sectionId": ch.get("section_id"),
+        "stableSectionId": ch.get("section_id"),
+        "contentHash": ch.get("content_hash"),
         "documentVersion": int(ch.get("document_version") or 1),
+        "activeDocumentVersion": int(ch.get("document_version") or 1),
         "sourceKind": ch.get("source_kind") or "LEGACY_UNKNOWN",
         "sheetName": sheet_name,
         "rowStart": row_start,
@@ -269,7 +257,7 @@ def _refine_xlsx_row_match(question: str, chunk: dict[str, Any]) -> tuple[int | 
 
 
 _QUANT_PATTERN = re.compile(
-    r"(\d+(?:[.,]\d+)?)\s*(ngày\s+làm\s+việc|ngày|tháng|năm|giờ|phút|đồng|vnđ|vnd|%|tín\s+chỉ)",
+    r"(\d+(?:[.,]\d+)?)\s*(ngày\s+làm\s+việc|ngày\s+thường|ngày|tháng|năm|giờ|phút|đồng|vnđ|vnd|%|tín\s+chỉ|lần)",
     flags=re.IGNORECASE,
 )
 _DATE_PATTERN = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b")
@@ -291,23 +279,36 @@ def _extract_claim_facts(text: str) -> dict[str, set[str]]:
 
 
 def _claim_supported_by_source(claim_text: str, source_content: str) -> tuple[bool, list[str]]:
-    """Verify every quantitative claim, date, and document code in claim appears in exact cited source."""
+    """Strictly verify numbers, EXACT units ('ngày làm việc' != 'ngày thường'!), dates, codes, and negation."""
     c_facts = _extract_claim_facts(claim_text)
     s_facts = _extract_claim_facts(source_content)
     s_norm = _strip_accents_upper(source_content)
+    c_norm = _strip_accents_upper(claim_text)
     issues: list[str] = []
 
     for q in c_facts["quants"]:
         if q in s_facts["quants"]:
             continue
-        # Handle "7 ngày" vs "7 ngày làm việc" strictly: "7 ngày" must match number+unit, never different number!
         q_num, q_unit = q.split(" ", 1)
-        if not any(sq == q or (sq.startswith(f"{q_num} ") and q_unit in sq) for sq in s_facts["quants"]):
+        # Strict unit preservation: NEVER match '5 ngày thường' against '5 ngày làm việc',
+        # nor strip 'làm việc' when the source explicitly specifies 'ngày làm việc'!
+        if q_unit in {"ngày làm việc", "ngày thường"}:
+            issues.append(f"Số liệu và đơn vị '{q}' không khớp chính xác với nguồn trích dẫn.")
+            continue
+        if q_unit == "ngày" and any(
+            sq == f"{q_num} ngày làm việc" or sq == f"{q_num} ngày thường" for sq in s_facts["quants"]
+        ):
+            issues.append(f"Thiếu đơn vị chi tiết cho '{q}' (nguồn ghi rõ ngày làm việc/ngày thường).")
+            continue
+        if not any(sq == q for sq in s_facts["quants"]):
             issues.append(f"Số liệu '{q}' không khớp với đúng đoạn nguồn trích dẫn.")
+
+    # Negation polarity guard for key permission statements
+    if re.search(r"\bKHONG DUOC\b", c_norm) and not re.search(r"\b(KHONG DUOC|KHONG CHO PHEP|CAM|NGHIEM CAM)\b", s_norm):
+        issues.append("Điều kiện phủ định ('không được') không khớp với nguồn trích dẫn.")
 
     for d in c_facts["dates"]:
         if d not in s_facts["dates"]:
-            # Also accept YYYY-MM-DD in source
             dd, mm, yyyy = d.split("/")
             if f"{yyyy}-{mm}-{dd}" not in (source_content or ""):
                 issues.append(f"Ngày '{d}' không có trong đúng đoạn nguồn trích dẫn.")
@@ -624,8 +625,37 @@ class RagOrchestrator:
     ) -> dict[str, Any]:
         settings = get_settings()
         headers = {"X-Internal-Token": settings.internal_service_token}
-        as_of_date, is_historical = parse_as_of_date(as_of, question)
-        as_of_iso = as_of_date.isoformat()
+        t0 = time.monotonic()
+        timings_ms: dict[str, int] = {}
+        query_info = analyze_query(question, as_of)
+        as_of_date = query_info["as_of_date"]
+        is_historical = bool(query_info["is_historical"])
+        as_of_iso = query_info["as_of_iso"]
+
+        # Return explicit clarification if user manually selected a date that conflicts with date in question!
+        if query_info["date_conflict"]:
+            assistant_payload = build_clarification_payload(
+                as_of_date=as_of_iso,
+                prompt_question=(
+                    f"Bạn đang chọn mốc ngày '{query_info['explicit_ui_date']}' nhưng trong câu hỏi lại nêu ngày "
+                    f"'{query_info['explicit_query_date']}'. Bạn muốn tra cứu quy định có hiệu lực tại ngày nào?"
+                ),
+                hide_citations_ui=False,
+            )
+            assistant_payload["verificationMeta"]["reason"] = "DATE_SELECTION_CONFLICT"
+            async with httpx.AsyncClient(timeout=10.0) as conv_client:
+                conv_resp = await conv_client.post(
+                    f"{settings.conversation_service_url.rstrip('/')}/internal/conversations/turn",
+                    headers=headers,
+                    json={
+                        "user_id": user.id,
+                        "conversation_id": conversation_id,
+                        "question": question,
+                        "assistant": assistant_payload,
+                    },
+                )
+                conv_resp.raise_for_status()
+                return conv_resp.json()
 
         # 1. Fetch AI behavior, RAG config, branding from identity-service
         ai_behavior = {"strictness": "strict", "tone": "friendly", "alwaysShowCitations": True}
@@ -697,9 +727,38 @@ class RagOrchestrator:
                     detail=f"Lỗi kỹ thuật (Embedding Service): {exc}",
                 )
 
-            # 3. Two-lane retrieval: primary evidence first; auxiliary summaries cannot crowd out top K!
+            # 3. Three-lane hybrid retrieval: lexical SQL + primary vector + aux summary discovery
             user_dept_code = getattr(user, "department_code", "")
+            exclude_wf = (
+                ["DRAFT", "PENDING_REVIEW", "REVOKED"]
+                if is_historical
+                else ["DRAFT", "PENDING_REVIEW", "REVOKED", "SUPERSEDED"]
+            )
+            t_ret = time.monotonic()
+            lexical_raw: list[dict[str, Any]] = []
             try:
+                if settings.enable_hybrid_lexical_rag:
+                    try:
+                        lex_resp = await client.post(
+                            f"{settings.document_service_url.rstrip('/')}/internal/documents/search-lexical",
+                            headers=headers,
+                            json={
+                                "user_role": user.role,
+                                "user_department": user.department,
+                                "user_department_code": user_dept_code,
+                                "query": question,
+                                "norm_codes": query_info["codes"],
+                                "clause_keys": query_info["clause_keys"],
+                                "exclude_workflow_statuses": exclude_wf,
+                                "as_of_date": as_of_iso,
+                                "limit": max(rag_cfg["top_k"], 8),
+                            },
+                        )
+                        if lex_resp.status_code == 200:
+                            lexical_raw = lex_resp.json().get("results") or []
+                    except Exception:
+                        lexical_raw = []
+
                 primary_resp = await client.post(
                     f"{settings.retrieval_service_url.rstrip('/')}/internal/search",
                     headers=headers,
@@ -712,9 +771,7 @@ class RagOrchestrator:
                         "score_threshold": rag_cfg["score_threshold"],
                         "source_kinds": list(PRIMARY_SOURCE_KINDS),
                         "include_legacy": True,
-                        "exclude_workflow_statuses": ["DRAFT", "PENDING_REVIEW", "REVOKED"]
-                        if is_historical
-                        else ["DRAFT", "PENDING_REVIEW", "REVOKED", "SUPERSEDED"],
+                        "exclude_workflow_statuses": exclude_wf,
                         "as_of_date": as_of_iso,
                     },
                 )
@@ -734,9 +791,7 @@ class RagOrchestrator:
                         "score_threshold": rag_cfg["score_threshold"],
                         "source_kinds": ["AI_SUMMARY", "METADATA"],
                         "include_legacy": False,
-                        "exclude_workflow_statuses": ["DRAFT", "PENDING_REVIEW", "REVOKED"]
-                        if is_historical
-                        else ["DRAFT", "PENDING_REVIEW", "REVOKED", "SUPERSEDED"],
+                        "exclude_workflow_statuses": exclude_wf,
                         "as_of_date": as_of_iso,
                     },
                 )
@@ -752,8 +807,16 @@ class RagOrchestrator:
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail=f"Lỗi kỹ thuật (Retrieval Service): {exc}",
                 )
+            timings_ms["retrievalMs"] = int((time.monotonic() - t_ret) * 1000)
 
-            # 4. Authoritative batch verification with document-service BEFORE LLM generation!
+            fused_candidates = (
+                rrf_fuse_candidates(lexical_raw, primary_raw)
+                if lexical_raw
+                else primary_raw
+            )
+
+            # 4. Authoritative batch verification + smart summary expansion + clause effective resolver
+            t_ver = time.monotonic()
             try:
                 verify_resp = await client.post(
                     f"{settings.document_service_url.rstrip('/')}/internal/documents/verify-evidence",
@@ -763,8 +826,10 @@ class RagOrchestrator:
                         "user_department": user.department,
                         "user_department_code": user_dept_code,
                         "as_of_date": as_of_iso,
+                        "question": question,
+                        "clause_key": query_info["clause_keys"][0] if query_info["clause_keys"] else None,
                         "include_superseded_for_history": is_historical,
-                        "candidates": primary_raw,
+                        "candidates": fused_candidates,
                         "summary_candidate_doc_ids": summary_doc_ids,
                     },
                 )
@@ -772,23 +837,39 @@ class RagOrchestrator:
                 v_body = verify_resp.json()
                 verified_chunks = sorted(
                     v_body.get("verified_chunks") or [],
-                    key=lambda c: float(c.get("score") or 0.0),
-                    reverse=True,
+                    key=lambda c: (
+                        -(1 if c.get("exact_match") else 0),
+                        -float(c.get("score") or 0.0),
+                    ),
                 )
                 conflict_groups = v_body.get("conflict_groups") or []
+                dropped_list = v_body.get("dropped") or []
+                chain_truncated = bool(v_body.get("chain_truncated", False))
             except Exception as exc:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail=f"Lỗi kỹ thuật khi xác minh bằng chứng nguồn (Document Service): {exc}",
                 )
+            timings_ms["verifyMs"] = int((time.monotonic() - t_ver) * 1000)
 
-        # Rank/filter verified primary chunks (never let summary chunks displace primary!)
+        # Rank/filter verified primary chunks (respect subquery count & num_ctx token budget!)
+        token_budget_chunks = max(
+            rag_cfg["max_context_chunks"],
+            min(6, len(query_info["subqueries"]) * 2),
+        )
         selected_chunks = filter_relevant_chunks(
             verified_chunks,
             min_threshold=rag_cfg["score_threshold"],
             relative_ratio=rag_cfg["relative_ratio"],
-            max_chunks=rag_cfg["max_context_chunks"],
+            max_chunks=token_budget_chunks,
         )
+        # Preserve any exact code/clause match even if raw vector score was low
+        exact_hits = [c for c in verified_chunks if c.get("exact_match")]
+        for eh in exact_hits[:2]:
+            if eh not in selected_chunks:
+                selected_chunks.insert(0, eh)
+        selected_chunks = selected_chunks[: max(rag_cfg["max_context_chunks"], len(query_info["subqueries"]))]
+        model_calls = 0
 
         # 5. Branch on verified evidence status
         if conflict_groups:
@@ -851,6 +932,7 @@ class RagOrchestrator:
 
                     async with httpx.AsyncClient(timeout=settings.ollama_timeout_seconds) as ollama_client:
                         try:
+                            model_calls += 1
                             llm_resp = await ollama_client.post(
                                 f"{settings.ollama_base_url.rstrip('/')}/api/chat",
                                 json=ollama_body,
@@ -883,6 +965,35 @@ class RagOrchestrator:
                     )
                     if assistant_payload["answerStatus"] == "VERIFIED" or is_refusal_response(raw_answer):
                         break
+
+        # Attach privacy-safe operational diagnostics (NO document text or user secrets!)
+        timings_ms["totalMs"] = int((time.monotonic() - t0) * 1000)
+        drop_reason_counts: dict[str, int] = {}
+        for dr in dropped_list:
+            rk = str(dr.get("reason") or "OTHER")
+            drop_reason_counts[rk] = drop_reason_counts.get(rk, 0) + 1
+        meta_obj = assistant_payload.setdefault("verificationMeta", {})
+        meta_obj["intent"] = query_info["intent"]
+        if chain_truncated:
+            meta_obj["chainTruncated"] = True
+            assistant_payload.setdefault("bullets", []).append(
+                "Lưu ý: chuỗi văn bản sửa đổi vượt giới hạn tra cứu nên chưa thể xác nhận toàn bộ các thay đổi liên tiếp."
+            )
+        if getattr(user, "role", "") in {"ADMIN", "KNOWLEDGE_MANAGER"}:
+            meta_obj["diagnostics"] = {
+                "timingsMs": timings_ms,
+                "laneCounts": {
+                    "lexical": len(lexical_raw),
+                    "vectorPrimary": len(primary_raw),
+                    "summaryCandidates": len(summary_doc_ids),
+                    "fused": len(fused_candidates),
+                    "verified": len(verified_chunks),
+                    "contextSent": len(selected_chunks),
+                },
+                "dropReasons": drop_reason_counts,
+                "subqueryCount": len(query_info["subqueries"]),
+                "modelCalls": model_calls,
+            }
 
         # 6. Increment citation_count ONLY for verified grounded answers
         if assistant_payload["grounded"] and assistant_payload["citations"]:

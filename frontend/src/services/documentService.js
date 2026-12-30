@@ -17,7 +17,7 @@ export const documentService = {
     return apiClient.get(`/documents/${docId}`);
   },
 
-  async getDocumentExcerpt(docId, { sectionId, location } = {}) {
+  async getDocumentExcerpt(docId, { sectionId, location, contentHash, expectedVersion } = {}) {
     if (IS_MOCK_MODE) {
       await simulateLatency(120);
       return null;
@@ -25,7 +25,47 @@ export const documentService = {
     const params = {};
     if (sectionId) params.section_id = sectionId;
     if (location) params.location = location;
+    if (contentHash) params.content_hash = contentHash;
+    if (expectedVersion != null) params.expected_version = expectedVersion;
     return apiClient.get(`/documents/${docId}/excerpt`, { params });
+  },
+
+  async getDocumentStructure(docId) {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(100);
+      return [];
+    }
+    return apiClient.get(`/documents/${docId}/structure`);
+  },
+
+  async getDocumentRelations(docId) {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(120);
+      return { outgoing: [], incoming: [], counts: { outgoing: 0, incoming: 0, pendingReview: 0 } };
+    }
+    return apiClient.get(`/documents/${docId}/relations`);
+  },
+
+  async createDocumentRelation(docId, payload) {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(180);
+      return {
+        id: `rel-${Date.now()}`,
+        sourceDocumentId: docId,
+        ...payload,
+        resolutionStatus: payload.targetDocumentId ? 'RESOLVED' : 'UNRESOLVED',
+        approvalStatus: payload.approveImmediately ? 'APPROVED' : 'PROPOSED',
+      };
+    }
+    return apiClient.post(`/documents/${docId}/relations`, payload);
+  },
+
+  async updateDocumentRelation(docId, relId, payload) {
+    if (IS_MOCK_MODE) {
+      await simulateLatency(160);
+      return { id: relId, ...payload };
+    }
+    return apiClient.patch(`/documents/${docId}/relations/${relId}`, payload);
   },
 
   async getDocumentRevisions(docId) {
@@ -122,16 +162,23 @@ export const documentService = {
     return apiClient.put(`/documents/${docId}`, payload);
   },
 
-  async reprocessDocument(docId, { mode = 'full', forceOcr = false, overrideManual = false } = {}) {
+  async reprocessDocument(
+    docId,
+    { mode = 'full', forceOcr = false, overrideManual = false, targetPages = null } = {}
+  ) {
     if (IS_MOCK_MODE) {
       await simulateLatency(200);
       return { id: docId, status: 'PENDING', ocrUsed: Boolean(forceOcr), needsOcr: Boolean(forceOcr) };
     }
-    return apiClient.post(`/documents/${docId}/reprocess`, {
+    const body = {
       mode,
       forceOcr: Boolean(forceOcr),
       overrideManual: Boolean(overrideManual),
-    });
+    };
+    if (Array.isArray(targetPages) && targetPages.length > 0) {
+      body.targetPages = targetPages;
+    }
+    return apiClient.post(`/documents/${docId}/reprocess`, body);
   },
 
   async deleteDocument(docId) {

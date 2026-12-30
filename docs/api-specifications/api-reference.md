@@ -64,3 +64,40 @@ Tất cả request từ Frontend đi qua **API Gateway** tại `http://localhost
 ## 6. Endpoint nội bộ OCR Service (`ocr-service`)
 
 - `POST /internal/ocr/extract` (yêu cầu header `X-Internal-Token`): nhận `multipart/form-data` gồm `file` (PDF/ảnh) và form field tùy chọn `pages` (chuỗi số trang 1-based cách nhau bởi dấu phẩy, ví dụ `"2,4,5"`). Khi có `pages`, service chỉ chuyển đổi ảnh và chạy Tesseract đúng các trang đó rồi trả về mảng `pages` kèm đúng `page_number`.
+
+## 7. API Nâng cấp (Cấu trúc, Quan hệ, Delta Save, Hybrid RAG & Staged Cutover)
+
+Tất cả endpoint công khai tiếp tục đi qua API Gateway (`/api/...`) và duy trì cookie phiên, CSRF, RBAC hiện có. Endpoint nội bộ `/internal/...` yêu cầu header `X-Internal-Token`.
+
+### 7.1. Document Service — Cấu trúc, Quan hệ, Delta Save & Tìm kiếm Từ khóa
+
+| Method | Endpoint | Quyền | Mô tả |
+|---|---|---|---|
+| `PUT` | `/api/documents/{doc_id}` | `ADMIN`, `KNOWLEDGE_MANAGER` | Hỗ trợ lưu delta: `expectedVersion` (trả `409 Conflict` nếu lệch phiên bản DB), `sectionOps` (`{ upsert, deleteIds, displayHeadings }`). Sửa `displayHeadings` chỉ cập nhật nhãn hiển thị UI (`0` tăng version, `0` embedding). Với client cũ gửi đủ mảng `sections`, backend so sánh theo ID ổn định và bảo toàn `TABLE_ROW`/`OCR_TEXT` của các mục không đổi. Lưu no-op trả về không tăng `version_number` và không phát job. Không tự chuyển `review_status` thành `APPROVED`. |
+| `POST` | `/api/documents/{doc_id}/reprocess` | `ADMIN`, `KNOWLEDGE_MANAGER` | Với `mode="ocr_pages"`, bắt buộc truyền `targetPages` (danh sách số trang PDF 1-based) để chỉ OCR đúng các trang chỉ định và giữ nguyên các trang/mục còn lại. |
+| `GET` | `/api/documents/{doc_id}/excerpt` | Authenticated + Scope | Hỗ trợ thêm query `content_hash` và `expected_version`. Trả kèm `versionMismatch` nếu nội dung/phiên bản hiện tại đã thay đổi so với trích dẫn lịch sử. |
+| `GET` | `/api/documents/{doc_id}/structure` | Authenticated + Scope | Trả cây cấu trúc logic (`document_structure_nodes`: Phần → Chương → Mục → Điều → Khoản → Điểm, Phụ lục, Quy chế kèm theo, Bảng) ánh xạ tới `stable_section_id`, trang bắt đầu/kết thúc, khoảng ký tự và `display_heading`. |
+| `GET` | `/api/documents/{doc_id}/relations` | Authenticated + Scope | Trả hai chiều quan hệ `outgoing` ("Văn bản này viện dẫn/sửa đổi") và `incoming` ("Văn bản tác động đến văn bản này"). Kiểm tra quyền cả hai đầu; ẩn đề xuất chưa duyệt (`PROPOSED`) khỏi `EMPLOYEE`. |
+| `POST` | `/api/documents/{doc_id}/relations` | `ADMIN`, `KNOWLEDGE_MANAGER` | Thêm quan hệ thủ công kèm loại (`BASIS`, `CITES`, `AMENDS`, `SUPPLEMENTS`, `REPEALS`, `SUPERSEDES`, `REPLACES_PHRASE`, `CORRIGENDUM`, `EXTENDS`, `SUSPENDS`, `RESTORES`, `ATTACHED_REGULATION`, `HAS_APPENDIX`), mã/điều khoản đích và bằng chứng. Từ chối tự trỏ sai hoặc vòng lặp thay thế. |
+| `PATCH` | `/api/documents/{doc_id}/relations/{rel_id}` | `ADMIN`, `KNOWLEDGE_MANAGER` | Phê duyệt (`APPROVED`), từ chối (`REJECTED`), chỉnh đích phân giải (`targetDocumentId`, `targetClauseKey`), ghi lý do thay đổi. Tự lưu vết người/thời điểm duyệt. |
+| `POST` | `/internal/documents/search-lexical` | Internal Token | Tìm kiếm trực tiếp PostgreSQL theo mã văn bản chuẩn hóa, Điều/Khoản/Điểm, tiêu đề và từ khóa tiếng Việt trong phạm vi quyền được lọc. |
+| `POST` | `/internal/documents/resolve-effective` | Internal Token | Xác định hiệu lực cấp điều khoản/văn bản tại `as_of` bằng BFS có giới hạn (`max_depth=6`, `max_sources=25`). Không tiết lộ ID/tên/snippet tài liệu ngoài quyền (trả trạng thái trung tính khi có thay thế bị ẩn quyền). |
+| `POST` | `/internal/documents/{doc_id}/verify-evidence` | Internal Token | Mở rộng nhận thêm `question` và `clause_key`, cho phép point giữ `index_version == cur_index_version` dù `document_version` tăng do sửa metadata không đổi nội dung, dùng `select_relevant_primary_sections` thay cho `secs[:2]`. |
+
+### 7.2. Retrieval Service — Staged Index Cutover
+
+- `POST /internal/index`: hỗ trợ cờ `stage_only: bool` và `retain_previous_versions: bool`. Khi bật, vector phiên bản mới được ghi ở trạng thái chưa phục vụ (`is_active=false`) và không xóa point cũ trong lúc chuẩn bị.
+- `POST /internal/activate-version`: xác minh đủ point/payload của `index_version` đích rồi mới chuyển cờ kích hoạt và xử lý tương thích cho point legacy thiếu `index_version` (xem như v1). Không bao giờ kích hoạt bừa tất cả point theo `document_id`.
+
+### 7.3. AI/QA Service & Chat UI
+
+- `POST /api/qa/ask`: giữ tương thích `as_of`. Khi người dùng để chế độ **"Tự động"** ở giao diện Chat, frontend gửi `as_of: null` để backend phân biệt ngày định danh văn bản với ngày tra cứu hiệu lực. Nếu `as_of` thủ công xung đột với ngày rõ trong câu hỏi, trả `answerStatus="NEED_CLARIFICATION"`.
+- Với `ADMIN`/`KNOWLEDGE_MANAGER`, `verificationMeta.diagnostics` trả thông số đo lường không nhạy cảm (độ trễ từng bước, số ứng viên mỗi làn, nguyên nhân loại bỏ, cờ `chainTruncated`).
+
+### 7.4. Mã lỗi & phân trang chính
+
+- `400/422`: dữ liệu không hợp lệ (ngày không tồn tại, `mode` lạ, thiếu `targetPages` cho `ocr_pages`, vòng lặp thay thế).
+- `403`: không đủ quyền vai trò hoặc ngoài phạm vi `accessScope`.
+- `404`: tài liệu, quan hệ hoặc đoạn trích không tồn tại trong phạm vi được phép xem.
+- `409 Conflict`: `expectedVersion` lệch phiên bản hiện tại (tránh ghi đè từ tab khác).
+- Các danh sách văn bản, quan hệ và mục hỗ trợ lọc tại client/server kèm trạng thái tải, rỗng và lỗi rõ ràng; khi lỗi kỹ thuật xảy ra phải tách bạch `TECHNICAL_ERROR` khỏi `INSUFFICIENT_EVIDENCE`.

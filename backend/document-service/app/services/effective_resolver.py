@@ -1,0 +1,404 @@
+from collections import deque
+from datetime import date
+import re
+from typing import Any
+
+from app.schemas.document import format_iso_date, parse_iso_date
+from app.services.relation_service import (
+    EFFECTIVE_IMPACT_TYPES,
+    normalize_clause_key,
+    normalize_doc_code_key,
+    strip_accents,
+)
+
+PRIMARY_SOURCE_KINDS = frozenset({"EXTRACTED_TEXT", "OCR_TEXT", "HUMAN_APPROVED", "TABLE_ROW"})
+_CLAUSE_QUERY_RE = re.compile(
+    r"(?:điểm\s+([a-zđ])\s+)?(?:khoản\s+(\d+)\s+)?(?:điều\s+(\d+[a-z]?))",
+    flags=re.IGNORECASE,
+)
+
+
+def _to_date(val: Any) -> date | None:
+    if val is None or val == "":
+        return None
+    try:
+        return parse_iso_date(val)
+    except ValueError:
+        return None
+
+
+def _rel_is_effective_at(rel: dict[str, Any], source_doc: dict[str, Any] | None, as_of: date) -> bool:
+    """Only APPROVED relations from non-draft/non-revoked docs whose effective window covers as_of."""
+    if rel.get("approval_status") != "APPROVED":
+        return False
+    if rel.get("relation_type") not in EFFECTIVE_IMPACT_TYPES:
+        return False
+    if not source_doc:
+        return False
+    wf = source_doc.get("workflow_status") or "PUBLISHED"
+    if wf in {"DRAFT", "PENDING_REVIEW", "REVOKED"}:
+        return False
+
+    eff_from = _to_date(rel.get("effective_from")) or _to_date(source_doc.get("effective_from"))
+    eff_to = _to_date(rel.get("effective_to")) or _to_date(source_doc.get("effective_to"))
+    if eff_from is not None and eff_from > as_of:
+        return False
+    if eff_to is not None and eff_to < as_of:
+        return False
+    return True
+
+
+def _clause_matches(target_key: str | None, queried_key: str | None) -> bool:
+    if not target_key or not queried_key:
+        return False
+    return target_key == queried_key or queried_key.startswith(f"{target_key}.") or target_key.startswith(f"{queried_key}.")
+
+
+def resolve_effective_state(
+    *,
+    root_doc_ids: list[str],
+    docs_by_id: dict[str, dict[str, Any]],
+    relations: list[dict[str, Any]],
+    as_of_date: date,
+    allowed_scopes: set[str],
+    clause_key: str | None = None,
+    max_depth: int = 6,
+    max_sources: int = 25,
+) -> dict[str, Any]:
+    """Resolve effective document/clause status at as_of_date in both directions.
+
+    Guarantees:
+    - BASIS/CITES NEVER invalidate or alter target documents or clauses.
+    - Unapproved (PROPOSED/REJECTED/NEEDS_RECHECK) relations NEVER alter legal conclusions.
+    - Whole-doc SUPERSEDES only applies when effective_from <= as_of_date; future supersedes are reported separately.
+    - Clause-level AMENDS/REPEALS/SUPPLEMENTS/REPLACES_PHRASE affect ONLY the targeted clause/point.
+    - If an approved active change originates from a restricted document outside allowed_scopes,
+      ZERO metadata/ID/code of that restricted doc is leaked; instead affected doc/clause is marked
+      withheld_restricted=True so the caller refuses to answer with stale superseded text!
+    - Detects real overlapping conflicts on identical (target_doc, clause_key, audience_scope).
+    - Bounded BFS prevents infinite cycles (A -> B -> A) and flags chain_truncated if limits hit.
+    """
+    incoming_by_target: dict[str, list[dict[str, Any]]] = {}
+    outgoing_by_source: dict[str, list[dict[str, Any]]] = {}
+    for rel in relations:
+        tgt = rel.get("target_document_id")
+        src = rel.get("source_document_id")
+        if tgt:
+            incoming_by_target.setdefault(tgt, []).append(rel)
+        if src:
+            outgoing_by_source.setdefault(src, []).append(rel)
+
+    visited_docs: set[str] = set()
+    queue: deque[tuple[str, int]] = deque((did, 0) for did in root_doc_ids if did in docs_by_id)
+    chain_truncated = False
+
+    doc_states: dict[str, dict[str, Any]] = {}
+    conflict_groups: list[dict[str, Any]] = []
+    seen_conflict_keys: set[str] = set()
+
+    while queue:
+        cur_id, depth = queue.popleft()
+        if cur_id in visited_docs:
+            continue
+        if len(visited_docs) >= max_sources or depth > max_depth:
+            chain_truncated = True
+            continue
+        visited_docs.add(cur_id)
+        doc = docs_by_id.get(cur_id)
+        if not doc:
+            continue
+
+        in_rels = incoming_by_target.get(cur_id, [])
+        doc_authorized = doc.get("access_scope") in allowed_scopes
+        if not doc_authorized:
+            continue
+
+        active_supersedes: list[dict[str, Any]] = []
+        future_supersedes: list[dict[str, Any]] = []
+        active_clause_changes: list[dict[str, Any]] = []
+        future_clause_changes: list[dict[str, Any]] = []
+        withheld_restricted_doc = False
+        withheld_restricted_clauses: list[str] = []
+
+        for rel in in_rels:
+            r_type = rel.get("relation_type")
+            if r_type not in EFFECTIVE_IMPACT_TYPES:
+                continue
+            if rel.get("approval_status") != "APPROVED":
+                continue
+
+            src_id = rel.get("source_document_id")
+            src_doc = docs_by_id.get(src_id)
+            if not src_doc:
+                continue
+            wf = src_doc.get("workflow_status") or "PUBLISHED"
+            if wf in {"DRAFT", "PENDING_REVIEW", "REVOKED"}:
+                continue
+
+            src_eff_from = _to_date(rel.get("effective_from")) or _to_date(src_doc.get("effective_from"))
+            src_eff_to = _to_date(rel.get("effective_to")) or _to_date(src_doc.get("effective_to"))
+            src_allowed = src_doc.get("access_scope") in allowed_scopes
+
+            is_future = src_eff_from is not None and src_eff_from > as_of_date
+            is_expired = src_eff_to is not None and src_eff_to < as_of_date
+            if is_expired:
+                continue
+
+            # Enqueue authorized amending/superseding docs to walk chains (A -> B -> C)
+            if src_allowed and src_id not in visited_docs:
+                queue.append((src_id, depth + 1))
+
+            if r_type == "SUPERSEDES" and rel.get("target_scope") == "DOCUMENT":
+                if is_future:
+                    if src_allowed:
+                        future_supersedes.append(
+                            {
+                                "relation_id": rel.get("id"),
+                                "by_document_id": src_id,
+                                "by_document_code": src_doc.get("document_code"),
+                                "by_title": src_doc.get("title"),
+                                "effective_from": format_iso_date(src_eff_from),
+                                "issued_date": format_iso_date(src_doc.get("issued_date")),
+                                "evidence_excerpt": rel.get("evidence_excerpt"),
+                            }
+                        )
+                else:
+                    if not src_allowed:
+                        # Zero leak: do NOT include src_id, code, title, or excerpt!
+                        withheld_restricted_doc = True
+                    else:
+                        active_supersedes.append(
+                            {
+                                "relation_id": rel.get("id"),
+                                "by_document_id": src_id,
+                                "by_document_code": src_doc.get("document_code"),
+                                "by_title": src_doc.get("title"),
+                                "effective_from": format_iso_date(src_eff_from),
+                                "evidence_excerpt": rel.get("evidence_excerpt"),
+                            }
+                        )
+            else:
+                tgt_ck = rel.get("target_norm_clause_key") or normalize_clause_key(rel.get("target_clause_path"))
+                if is_future:
+                    if src_allowed:
+                        future_clause_changes.append(
+                            {
+                                "relation_id": rel.get("id"),
+                                "relation_type": r_type,
+                                "target_clause_key": tgt_ck or None,
+                                "target_clause_path": rel.get("target_clause_path"),
+                                "by_document_id": src_id,
+                                "by_document_code": src_doc.get("document_code"),
+                                "by_title": src_doc.get("title"),
+                                "effective_from": format_iso_date(src_eff_from),
+                                "replacement_text": rel.get("replacement_text"),
+                                "replaced_phrase": rel.get("replaced_phrase"),
+                                "condition_note": rel.get("condition_note"),
+                                "audience_scope": rel.get("audience_scope"),
+                                "evidence_excerpt": rel.get("evidence_excerpt"),
+                            }
+                        )
+                else:
+                    if not src_allowed:
+                        withheld_restricted_clauses.append(tgt_ck or "*")
+                    else:
+                        active_clause_changes.append(
+                            {
+                                "relation_id": rel.get("id"),
+                                "relation_type": r_type,
+                                "target_clause_key": tgt_ck or None,
+                                "target_clause_path": rel.get("target_clause_path"),
+                                "by_document_id": src_id,
+                                "by_document_code": src_doc.get("document_code"),
+                                "by_title": src_doc.get("title"),
+                                "effective_from": format_iso_date(src_eff_from),
+                                "effective_to": format_iso_date(src_eff_to),
+                                "replacement_text": rel.get("replacement_text"),
+                                "replaced_phrase": rel.get("replaced_phrase"),
+                                "condition_note": rel.get("condition_note"),
+                                "audience_scope": rel.get("audience_scope"),
+                                "evidence_excerpt": rel.get("evidence_excerpt"),
+                            }
+                        )
+
+        # Conflict check among competing active amendments on exact same (clause_key, audience_scope)
+        by_slot: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for ch in active_clause_changes:
+            if ch["relation_type"] in {"AMENDS", "REPEALS", "REPLACES_PHRASE", "SUPPLEMENTS"}:
+                slot = (ch["target_clause_key"] or "*", strip_accents(ch.get("audience_scope") or "").lower().strip())
+                by_slot.setdefault(slot, []).append(ch)
+        for (slot_clause, slot_aud), items in by_slot.items():
+            distinct_docs = {it["by_document_id"] for it in items}
+            if len(distinct_docs) < 2:
+                continue
+            # Check if one explicitly supersedes another among these amending docs
+            doc_pair_superseded = False
+            for r in relations:
+                if (
+                    r.get("relation_type") == "SUPERSEDES"
+                    and r.get("approval_status") == "APPROVED"
+                    and r.get("source_document_id") in distinct_docs
+                    and r.get("target_document_id") in distinct_docs
+                    and _rel_is_effective_at(r, docs_by_id.get(r.get("source_document_id")), as_of_date)
+                ):
+                    doc_pair_superseded = True
+                    break
+            if not doc_pair_superseded:
+                ck = f"clause_conflict:{cur_id}:{slot_clause}:{slot_aud}"
+                if ck not in seen_conflict_keys:
+                    seen_conflict_keys.add(ck)
+                    conflict_groups.append(
+                        {
+                            "key": ck,
+                            "document_ids": sorted(distinct_docs),
+                            "titles": [it["by_title"] for it in items if it.get("by_title")],
+                            "clause_key": slot_clause,
+                            "reason": "Hai văn bản sửa đổi cùng tác động một điều khoản và chồng lấn thời gian hiệu lực.",
+                        }
+                    )
+
+        # Also check conflict among competing whole-doc supersedes
+        sup_doc_ids = {s["by_document_id"] for s in active_supersedes}
+        if len(sup_doc_ids) >= 2:
+            sup_resolved = any(
+                r.get("relation_type") == "SUPERSEDES"
+                and r.get("approval_status") == "APPROVED"
+                and r.get("source_document_id") in sup_doc_ids
+                and r.get("target_document_id") in sup_doc_ids
+                and _rel_is_effective_at(r, docs_by_id.get(r.get("source_document_id")), as_of_date)
+                for r in relations
+            )
+            if not sup_resolved:
+                ck = f"supersede_conflict:{cur_id}"
+                if ck not in seen_conflict_keys:
+                    seen_conflict_keys.add(ck)
+                    conflict_groups.append(
+                        {
+                            "key": ck,
+                            "document_ids": sorted(sup_doc_ids),
+                            "titles": [s["by_title"] for s in active_supersedes if s.get("by_title")],
+                            "clause_key": "*",
+                            "reason": "Nhiều văn bản cùng thay thế toàn văn một tài liệu tại cùng thời điểm.",
+                        }
+                    )
+
+        # Determine effective status summary
+        if withheld_restricted_doc:
+            eff_status = "WITHHELD_RESTRICTED_SUPERSEDE"
+        elif active_supersedes:
+            eff_status = "SUPERSEDED_AS_OF"
+        else:
+            eff_status = "ACTIVE_WITH_AMENDMENTS" if active_clause_changes else "ACTIVE"
+
+        # If caller queried a specific clause_key, check restricted override for that clause too
+        clause_withheld = bool(
+            withheld_restricted_doc
+            or (
+                clause_key
+                and any(_clause_matches(wk, clause_key) or wk == "*" for wk in withheld_restricted_clauses)
+            )
+        )
+
+        # Sort chronological oldest -> newest
+        active_clause_changes.sort(key=lambda x: x.get("effective_from") or "")
+        future_clause_changes.sort(key=lambda x: x.get("effective_from") or "")
+
+        doc_states[cur_id] = {
+            "document_id": cur_id,
+            "document_code": doc.get("document_code"),
+            "title": doc.get("title"),
+            "effective_status": eff_status,
+            "withheld_restricted": withheld_restricted_doc,
+            "clause_withheld_restricted": clause_withheld,
+            "withheld_clause_keys": sorted(set(withheld_restricted_clauses)),
+            "superseded_by": active_supersedes,
+            "future_supersedes": future_supersedes,
+            "active_clause_changes": active_clause_changes,
+            "future_clause_changes": future_clause_changes,
+        }
+
+    return {
+        "as_of_date": as_of_date.isoformat(),
+        "chain_truncated": chain_truncated,
+        "doc_states": doc_states,
+        "conflict_groups": conflict_groups,
+    }
+
+
+def select_relevant_primary_sections(
+    question: str,
+    sections: list[dict[str, Any]],
+    *,
+    limit: int = 4,
+) -> list[dict[str, Any]]:
+    """Replace fixed secs[:2] summary expansion with question-aware scoring across ALL primary sections.
+
+    Ensures an answer in Article 15 or a trailing appendix/exception is always discovered!
+    """
+    primary = [s for s in sections if (s.get("source_kind") or "EXTRACTED_TEXT") in PRIMARY_SOURCE_KINDS]
+    if not primary:
+        return []
+    if not (question or "").strip():
+        return primary[:limit]
+
+    q_ascii = strip_accents(question).lower()
+    q_tokens = {w for w in re.split(r"[^a-z0-9]+", q_ascii) if len(w) >= 2}
+    q_clause_keys = set()
+    for m in _CLAUSE_QUERY_RE.finditer(question):
+        parts = []
+        if m.group(3):
+            parts.append(f"dieu_{m.group(3).lower()}")
+        if m.group(2):
+            parts.append(f"khoan_{m.group(2)}")
+        if m.group(1):
+            parts.append(f"diem_{strip_accents(m.group(1)).lower()}")
+        if parts:
+            q_clause_keys.add(".".join(parts))
+
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, sec in enumerate(primary):
+        heading = strip_accents(sec.get("heading") or "").lower()
+        body = strip_accents(sec.get("content") or "").lower()
+        h_key = normalize_clause_key(sec.get("heading") or "")
+        score = 0.0
+        for qk in q_clause_keys:
+            if h_key and _clause_matches(h_key, qk):
+                score += 20.0
+            elif qk.replace("_", " ") in body:
+                score += 10.0
+        for tok in q_tokens:
+            if tok in heading:
+                score += 3.0
+            elif tok in body:
+                score += 1.0
+        if "ngoai le" in body or "tru truong hop" in body or "phu luc" in heading:
+            score += 0.5
+        scored.append((score, idx, sec))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    chosen_indices: list[int] = []
+    for sc, idx, _ in scored:
+        if sc <= 0 and chosen_indices:
+            break
+        chosen_indices.append(idx)
+        # Keep adjacent exception / appendix continuation chunk right after a top hit
+        if sc > 0 and idx + 1 < len(primary) and len(chosen_indices) < limit:
+            nxt_text = strip_accents(
+                f"{primary[idx + 1].get('heading', '')} {primary[idx + 1].get('content', '')}"
+            ).lower()
+            if any(kw in nxt_text for kw in ("ngoai le", "tru truong hop", "luu y", "tiep theo", "phu luc")):
+                if (idx + 1) not in chosen_indices:
+                    chosen_indices.append(idx + 1)
+        if len(chosen_indices) >= limit:
+            break
+
+    return [primary[i] for i in chosen_indices]
+
+
+def topic_conflict_key(doc: dict[str, Any]) -> str | None:
+    """Include issuing_body alongside normalized code so different agencies sharing a short code do not false-conflict."""
+    norm_code = normalize_doc_code_key(doc.get("document_code"))
+    if not norm_code:
+        return None
+    norm_body = strip_accents(doc.get("issuing_body") or "").upper().strip()
+    return f"code:{norm_code}|body:{norm_body}" if norm_body else f"code:{norm_code}"

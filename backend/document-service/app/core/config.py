@@ -36,6 +36,11 @@ class Settings(BaseSettings):
 
     max_file_size_bytes: int = 50 * 1024 * 1024  # 50 MB
 
+    enable_logical_structure: bool = True
+    enable_document_relations: bool = True
+    enable_clause_effective_resolver: bool = True
+    auto_retrofit_legacy_store: bool = False
+
     @property
     def database_dsn(self) -> str:
         return (

@@ -93,6 +93,8 @@ export function MainLayout() {
 
   const hasBottomNav = navItems.length > 1;
   const isChatRoute = location.pathname === '/chat' || location.pathname === '/';
+  const isDocumentDetailRoute = /^\/documents\/[^/]+$/.test(location.pathname);
+  const usesSplitPaneViewport = isChatRoute || isDocumentDetailRoute;
 
   async function handleLogout() {
     setDesktopMenuOpen(false);
@@ -210,7 +212,9 @@ export function MainLayout() {
       className={`${
         isChatRoute
           ? 'h-[100dvh] overflow-hidden'
-          : 'min-h-[100dvh] lg:h-[100dvh] lg:overflow-hidden'
+          : isDocumentDetailRoute
+            ? 'min-h-[100dvh] lg:h-[100dvh] lg:overflow-hidden'
+            : 'min-h-[100dvh] lg:h-[100dvh] lg:overflow-hidden'
       } flex flex-col lg:flex-row bg-[#F7F8FC] dark:bg-[#0A0A0A] text-slate-900 dark:text-neutral-100 app-ambient-canvas`}
     >
       {/* Desktop Left Sidebar */}
@@ -607,8 +611,12 @@ export function MainLayout() {
       {/* Main Content Area */}
       <div
         className={`flex-1 min-w-0 min-h-0 flex flex-col ${
-          isChatRoute ? 'overflow-hidden' : 'lg:h-[100dvh] lg:overflow-y-auto'
-        } ${hasBottomNav && !isChatRoute ? 'pb-16 md:pb-0' : ''}`}
+          isChatRoute
+            ? 'overflow-hidden'
+            : isDocumentDetailRoute
+              ? 'lg:h-[100dvh] lg:overflow-hidden'
+              : 'lg:h-[100dvh] lg:overflow-y-auto'
+        } ${hasBottomNav && !usesSplitPaneViewport ? 'pb-16 md:pb-0' : ''}`}
       >
         <Outlet context={{ hasBottomNav }} />
       </div>

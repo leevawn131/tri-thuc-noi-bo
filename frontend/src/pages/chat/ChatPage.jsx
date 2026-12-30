@@ -6,6 +6,7 @@ import { resolveOrgProfile } from '../../utils/orgProfiles.js';
 import { getBusinessTodayIso } from '../../utils/documentMetadata.js';
 import Button from '../../components/Button.jsx';
 import StatusBadge from '../../components/StatusBadge.jsx';
+import VnDateInput from '../../components/VnDateInput.jsx';
 import { LoadingState, StatusBanner } from '../../components/StateFeedback.jsx';
 import { IS_MOCK_MODE } from '../../services/apiClient.js';
 import { getFileVisual } from '../../utils/fileVisuals.js';
@@ -53,7 +54,9 @@ export function ChatPage() {
 
   const location = useLocation();
   const [question, setQuestion] = useState('');
+  const [asOfMode, setAsOfMode] = useState('auto'); // 'auto' (default: send null!) | 'manual'
   const [asOfDate, setAsOfDate] = useState(() => getBusinessTodayIso());
+  const [asOfValid, setAsOfValid] = useState(true);
   const [isAsking, setIsAsking] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [activeCitation, setActiveCitation] = useState(null);
@@ -93,13 +96,18 @@ export function ChatPage() {
   async function submitQuestion() {
     const trimmed = question.trim();
     if (!trimmed || isAsking) return;
+    if (asOfMode === 'manual' && asOfDate && !asOfValid) {
+      setErrorMsg('Mốc ngày tra cứu chưa hợp lệ (định dạng dd/mm/yyyy).');
+      return;
+    }
 
     setErrorMsg('');
     setQuestion('');
     setIsAsking(true);
 
     try {
-      await askQuestion({ question: trimmed, asOf: asOfDate || null, user });
+      const effectiveAsOf = asOfMode === 'manual' && asOfDate ? asOfDate : null;
+      await askQuestion({ question: trimmed, asOf: effectiveAsOf, user });
       window.setTimeout(() => {
         bottomAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
       }, 60);
@@ -509,20 +517,47 @@ export function ChatPage() {
                 </button>
               ))}
             </div>
-            <label
-              htmlFor="chat-as-of-date"
-              className="inline-flex items-center gap-1.5 text-[11px] font-label text-slate-500 dark:text-neutral-400 shrink-0"
-              title="Tra cứu quy định đang có hiệu lực tại ngày này"
-            >
-              <span>Mốc ngày:</span>
-              <input
-                id="chat-as-of-date"
-                type="date"
-                value={asOfDate}
-                onChange={(e) => setAsOfDate(e.target.value)}
-                className="rounded-lg bg-white dark:bg-[#121212] border border-slate-200 dark:border-neutral-800 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-neutral-200"
-              />
-            </label>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div
+                className="inline-flex items-center rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-[#121212] p-0.5 text-[11px] font-label"
+                role="group"
+                aria-label="Chế độ mốc ngày tra cứu"
+              >
+                <button
+                  type="button"
+                  onClick={() => setAsOfMode('auto')}
+                  className={`px-2 py-0.5 rounded-md transition-colors ${
+                    asOfMode === 'auto'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-600 dark:text-neutral-300 hover:bg-slate-100 dark:hover:bg-neutral-800'
+                  }`}
+                >
+                  Mốc ngày: Tự động
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAsOfMode('manual')}
+                  className={`px-2 py-0.5 rounded-md transition-colors ${
+                    asOfMode === 'manual'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-600 dark:text-neutral-300 hover:bg-slate-100 dark:hover:bg-neutral-800'
+                  }`}
+                >
+                  Chọn ngày
+                </button>
+              </div>
+              {asOfMode === 'manual' && (
+                <div className="w-[148px]">
+                  <VnDateInput
+                    id="chat-as-of-date"
+                    ariaLabel="Chọn mốc ngày hiệu lực dd/mm/yyyy"
+                    value={asOfDate}
+                    onChange={setAsOfDate}
+                    onValidityChange={(valid) => setAsOfValid(valid)}
+                  />
+                </div>
+              )}
+            </div>
           </div>
 
           <form onSubmit={handleSubmit}>
