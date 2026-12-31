@@ -492,6 +492,16 @@ def build_rag_prompts(
         "- <ý chi tiết 2 kèm [S2]>\n"
         "7. Nếu <tai_lieu> không đủ căn cứ, trả lời đúng: KHONG_TIM_THAY"
     )
+    if any(
+        (ch.get("evidence_role") or "") == "FUTURE_PENDING"
+        or (ch.get("evidence_role") or "").startswith("HISTORICAL")
+        for ch in chunks
+    ):
+        system_prompt += (
+            "\n8. Nguồn chưa đến ngày có hiệu lực hoặc đã hết hiệu lực tại mốc tra cứu CHỈ được dùng để nêu "
+            "ngày ban hành, mốc hiệu lực hoặc trạng thái hiệu lực của chính văn bản đó; tuyệt đối KHÔNG dùng "
+            "để kết luận mức phí hay quy định đang áp dụng hiện hành."
+        )
 
     context_blocks = []
     for idx, ch in enumerate(chunks, start=1):
@@ -558,9 +568,25 @@ _VALIDITY_PREDICATE = re.compile(
 )
 _DATE_ROLE = re.compile(
     r"\b(KY|BAN HANH|(?:CO )?HIEU LUC (?:KE )?TU|(?:AP DUNG|THI HANH) (?:KE )?TU"
-    r"|NGAY (?:BAT DAU )?(?:AP DUNG|(?:CO )?HIEU LUC)|HIEU LUC DEN|HET HAN)"
+    r"|NGAY (?:BAT DAU )?(?:AP DUNG|(?:CO )?HIEU LUC)"
+    r"|HIEU LUC DEN|HET HAN(?: HIEU LUC| AP DUNG| THI HANH)?|HET HIEU LUC|NGAY CUOI AP DUNG|NGAY HET (?:HAN|HIEU LUC))"
     r"(?: VAO| LA)?[: ]+(?:NGAY )?(\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{2}-\d{2})\b"
 )
+_CURRENT_ASSERTION_RE = re.compile(
+    r"\b(?:HIEN NAY|HIEN TAI|HIEN HANH|BAY GIO|DANG AP DUNG|DANG CO HIEU LUC|HIEN DANG)\b"
+)
+_INACTIVE_OR_INSUFFICIENT_RE = re.compile(
+    r"\b(?:CHUA (?:BAT DAU )?(?:CO HIEU LUC|(?:DUOC )?AP DUNG)"
+    r"|KHONG (?:CON )?(?:CO HIEU LUC|(?:DUOC )?AP DUNG)"
+    r"|(?:DA )?HET (?:HAN|HIEU LUC)"
+    r"|(?:CHUA|KHONG) (?:DU |CO )?CAN CU"
+    r"|CHUA CO NGUON"
+    r"|(?:CHUA|KHONG) (?:THE )?(?:XAC DINH|XAC MINH))\b"
+)
+_INSUFFICIENT_RULE_RE = re.compile(
+    r"\b(?:(?:CHUA|KHONG) (?:DU |CO )?CAN CU|CHUA CO NGUON|(?:CHUA|KHONG) (?:THE )?(?:XAC DINH|XAC MINH))\b"
+)
+_INVALID_RESPECTIVELY_CLAIM = "__INVALID_RESPECTIVELY_CLAIM__"
 
 
 def _date_roles(text: str) -> list[tuple[str, str]]:
@@ -568,12 +594,70 @@ def _date_roles(text: str) -> list[tuple[str, str]]:
     for label, value in _DATE_ROLE.findall(text):
         if label in {"KY", "BAN HANH"}:
             field = "issued_date"
-        elif label in {"HIEU LUC DEN", "HET HAN"}:
+        elif label in {
+            "HIEU LUC DEN", "HET HAN", "HET HAN HIEU LUC", "HET HAN AP DUNG",
+            "HET HAN THI HANH", "HET HIEU LUC", "NGAY CUOI AP DUNG", "NGAY HET HAN",
+            "NGAY HET HIEU LUC",
+        }:
             field = "effective_to"
         else:
             field = "effective_from"
         roles.append((field, value))
     return roles
+
+
+def _is_source_active_at(ch: dict, as_of_iso: str | None) -> bool:
+    role = ch.get("evidence_role") or ""
+    if role == "FUTURE_PENDING" or role.startswith("HISTORICAL"):
+        return False
+    if (ch.get("validity_status") or "") in {"UPCOMING", "EXPIRED", "CONFLICT"}:
+        return False
+    if as_of_iso and not _applies_on(ch, as_of_iso):
+        return False
+    return True
+
+
+def _has_substantive_figures(text: str) -> bool:
+    stripped = text or ""
+    for pat in (_SOURCE_REF_RE, _DOC_CODE_PATTERN, _DATE_PATTERN, re.compile(r"\b\d{4}-\d{2}-\d{2}\b")):
+        stripped = pat.sub(" ", stripped)
+    return bool(_QUANT_PATTERN.search(stripped) or _AMOUNT_PATTERN.search(stripped))
+
+
+def _find_accent_insensitive(pattern: str, text: str) -> tuple[int, int] | None:
+    ascii_chars: list[str] = []
+    orig_indices: list[int] = []
+    for idx, ch in enumerate(text):
+        for nc in _strip_accents_upper(ch):
+            ascii_chars.append(nc)
+            orig_indices.append(idx)
+    if not ascii_chars:
+        return None
+    m = re.search(pattern, "".join(ascii_chars))
+    if not m:
+        return None
+    return orig_indices[m.start()], orig_indices[m.end() - 1] + 1
+
+
+def _extract_ordered_figure_spans(text: str) -> list[tuple[int, int]]:
+    excluded: list[tuple[int, int]] = []
+    for pat in (_SOURCE_REF_RE, _DOC_CODE_PATTERN, _DATE_PATTERN, re.compile(r"\b\d{4}-\d{2}-\d{2}\b")):
+        excluded.extend((m.start(), m.end()) for m in pat.finditer(text or ""))
+
+    def _overlaps(span: tuple[int, int], others: list[tuple[int, int]]) -> bool:
+        return any(span[0] < b and a < span[1] for a, b in others)
+
+    spans: list[tuple[int, int]] = []
+    for m in _QUANT_PATTERN.finditer(text or ""):
+        sp = (m.start(), m.end())
+        if not _overlaps(sp, excluded):
+            spans.append(sp)
+    for m in _AMOUNT_PATTERN.finditer(text or ""):
+        sp = (m.start(), m.end())
+        if not _overlaps(sp, excluded) and not _overlaps(sp, spans):
+            spans.append(sp)
+    spans.sort(key=lambda item: (item[0], -item[1]))
+    return spans
 
 
 def _validity_predicates(text: str, *, applicability: bool) -> set[str]:
@@ -651,28 +735,187 @@ _CLAUSE_START = re.compile(
     r"(?:^|(?<=[.;:!?])\s+)[ \t]*(?:khoản\s+(\d+)[.):]?|\(?(\d+)[.):])(?=\s|$)",
     re.I | re.M,
 )
+_POINT_START = re.compile(
+    r"(?:^|(?<=[.;:!?\n])\s*)[ \t]*(?:điểm\s+([a-zđ])[.):]?|\(([a-zđ])\)|([a-zđ])[.)])(?=\s|$)",
+    re.I | re.M,
+)
+
+
+def _filter_points_in_block(block: str, target_points: set[str]) -> str | None:
+    pt_markers = [
+        (m.start(), _strip_accents_upper(m[1] or m[2] or m[3]).lower())
+        for m in _POINT_START.finditer(block)
+    ]
+    if not target_points.issubset({lbl for _, lbl in pt_markers}):
+        return None
+    kept = [block[:pt_markers[0][0]]]
+    for i, (start, lbl) in enumerate(pt_markers):
+        if lbl not in target_points:
+            end = pt_markers[i + 1][0] if i + 1 < len(pt_markers) else len(block)
+            kept.append(block[start:end])
+    return "\n".join(part.strip() for part in kept if part.strip())
+
+
+def _slice_by_structure_nodes(
+    content: str,
+    structure_nodes: list[dict],
+    raw_keys: list[str],
+) -> str | None:
+    if not structure_nodes:
+        return None
+    # Verify any top-level section/article span matches the current content length.
+    for n in structure_nodes:
+        if n.get("node_type") not in {"CLAUSE", "POINT"} and n.get("char_start") == 0:
+            if n.get("char_end") != len(content):
+                return None
+
+    sub_nodes = [n for n in structure_nodes if n.get("node_type") in {"CLAUSE", "POINT"}]
+    if not sub_nodes:
+        return None
+    for n in sub_nodes:
+        cs = n.get("char_start")
+        ce = n.get("char_end")
+        raw_h = (n.get("raw_heading") or "").strip()
+        if (
+            type(cs) is not int
+            or type(ce) is not int
+            or not (0 <= cs < ce <= len(content))
+            or not raw_h
+            or not content[cs:ce].lstrip().startswith(raw_h)
+        ):
+            return None
+
+    # Validate sibling contiguity for CLAUSE nodes and POINT nodes sharing a clause prefix.
+    clause_nodes = sorted(
+        (n for n in sub_nodes if n.get("node_type") == "CLAUSE"),
+        key=lambda n: (n["char_start"], n["char_end"]),
+    )
+    if clause_nodes:
+        for prev_n, cur_n in zip(clause_nodes, clause_nodes[1:]):
+            if prev_n["char_end"] > cur_n["char_start"] or content[prev_n["char_end"]:cur_n["char_start"]].strip():
+                return None
+        if content[clause_nodes[-1]["char_end"]:].strip():
+            return None
+
+    points_by_parent: dict[str, list[dict]] = {}
+    for n in sub_nodes:
+        if n.get("node_type") == "POINT":
+            nk = str(n.get("norm_clause_key") or "").strip().lower()
+            parent_key = nk.rsplit(".diem_", 1)[0] if ".diem_" in nk else ""
+            points_by_parent.setdefault(parent_key, []).append(n)
+    clause_end_by_key = {
+        str(n.get("norm_clause_key") or "").strip().lower(): n["char_end"]
+        for n in clause_nodes
+    }
+    for parent_key, pts in points_by_parent.items():
+        pts_sorted = sorted(pts, key=lambda n: (n["char_start"], n["char_end"]))
+        for prev_n, cur_n in zip(pts_sorted, pts_sorted[1:]):
+            if prev_n["char_end"] > cur_n["char_start"] or content[prev_n["char_end"]:cur_n["char_start"]].strip():
+                return None
+        limit_end = clause_end_by_key.get(parent_key, len(content))
+        if pts_sorted[-1]["char_end"] > limit_end or content[pts_sorted[-1]["char_end"]:limit_end].strip():
+            return None
+
+    remove_spans: list[tuple[int, int]] = []
+    for rk in raw_keys:
+        matched = [
+            n for n in sub_nodes
+            if (nk := str(n.get("norm_clause_key") or "").strip().lower())
+            and (nk == rk or (not rk.startswith("dieu_") and nk.endswith(f".{rk}")))
+        ]
+        if not matched:
+            return None
+        for n in matched:
+            remove_spans.append((n["char_start"], n["char_end"]))
+
+    remove_spans.sort()
+    merged: list[list[int]] = []
+    for s, e in remove_spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+
+    parts: list[str] = []
+    cursor = 0
+    for s, e in merged:
+        if cursor < s:
+            chunk_part = content[cursor:s].strip()
+            if chunk_part:
+                parts.append(chunk_part)
+        cursor = max(cursor, e)
+    if cursor < len(content):
+        tail = content[cursor:].strip()
+        if tail:
+            parts.append(tail)
+    return "\n".join(parts)
 
 
 def _current_clause_text(chunk: dict) -> str:
-    """Exclude replaced numbered paragraphs from the facts of a partial base."""
+    """Exclude replaced clauses or points from the facts of a partial base."""
     content = chunk.get("content") or ""
     if chunk.get("evidence_role") != "PARTIAL_BASE":
         return content
-    replaced = {
-        match[1] for key in chunk.get("superseded_subclauses") or []
-        if (match := re.search(r"(?:^|\.)khoan_(\d+)$", key))
-    }
-    if not replaced:
+    raw_keys = [str(k).strip().lower() for k in (chunk.get("superseded_subclauses") or []) if str(k).strip()]
+    if not raw_keys:
         return content
-    markers = [(m.start(), m[1] or m[2]) for m in _CLAUSE_START.finditer(content)]
-    if not replaced.issubset({number for _, number in markers}):
-        return ""  # Cannot safely separate the superseded text.
-    kept = [content[:markers[0][0]]]
-    for i, (start, number) in enumerate(markers):
-        if number not in replaced:
+
+    replaced_clauses: set[str] = set()
+    replaced_points_by_clause: dict[str, set[str]] = {}
+    replaced_direct_points: set[str] = set()
+    for key in raw_keys:
+        if (m_cls := re.search(r"(?:^|\.)khoan_(\d+)$", key)):
+            replaced_clauses.add(m_cls[1])
+        elif (m_cp := re.search(r"(?:^|\.)khoan_(\d+)\.diem_([a-z0-9đ]+)$", key)):
+            lbl = _strip_accents_upper(m_cp[2]).lower()
+            replaced_points_by_clause.setdefault(m_cp[1], set()).add(lbl)
+        elif (m_pt := re.search(r"(?:^|\.)diem_([a-z0-9đ]+)$", key)):
+            replaced_direct_points.add(_strip_accents_upper(m_pt[1]).lower())
+        else:
+            return ""
+
+    for c_num in replaced_clauses:
+        replaced_points_by_clause.pop(c_num, None)
+
+    # Priority 1: use verified structure_nodes spans when consistent with content.
+    sec_nodes = chunk.get("structure_nodes") or []
+    if sec_nodes:
+        sliced = _slice_by_structure_nodes(content, sec_nodes, raw_keys)
+        if sliced is not None:
+            return sliced
+
+    # Priority 2: bounded text fallback strictly scoped inside each target clause.
+    if replaced_clauses or replaced_points_by_clause:
+        markers = [(m.start(), m[1] or m[2]) for m in _CLAUSE_START.finditer(content)]
+        required_clauses = replaced_clauses | set(replaced_points_by_clause.keys())
+        if not required_clauses.issubset({number for _, number in markers}):
+            return ""  # Cannot safely separate the superseded text.
+        kept: list[str] = []
+        preamble = content[:markers[0][0]]
+        if replaced_direct_points:
+            filtered_pre = _filter_points_in_block(preamble, replaced_direct_points)
+            if filtered_pre is None:
+                return ""
+            preamble = filtered_pre
+        if preamble.strip():
+            kept.append(preamble)
+        for i, (start, number) in enumerate(markers):
             end = markers[i + 1][0] if i + 1 < len(markers) else len(content)
-            kept.append(content[start:end])
-    return "\n".join(part.strip() for part in kept if part.strip())
+            clause_slice = content[start:end]
+            if number in replaced_clauses:
+                continue
+            if number in replaced_points_by_clause:
+                filtered_cls = _filter_points_in_block(clause_slice, replaced_points_by_clause[number])
+                if filtered_cls is None:
+                    return ""
+                if filtered_cls.strip():
+                    kept.append(filtered_cls)
+            elif clause_slice.strip():
+                kept.append(clause_slice)
+        return "\n".join(part.strip() for part in kept if part.strip())
+
+    filtered_direct = _filter_points_in_block(content, replaced_direct_points)
+    return filtered_direct.strip() if filtered_direct is not None else ""
 
 
 def _cited_statements(line: str) -> list[str]:
@@ -684,13 +927,46 @@ def _cited_statements(line: str) -> list[str]:
 
 
 def _comparison_parts(statement: str, days: list[str]) -> list[tuple[str, set[str]]]:
-    """Bind figures to dates within a statement, including one shared citation group."""
+    """Bind figures to dates within a statement, including ordered 'lần lượt' and shared citations."""
     if not days:
         return [(statement, set())]
     mentions = [
         (m, day) for m in re.finditer(r"\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{2}-\d{2})\b", statement)
         for day in days if day in _normalize_date_variants(m[0])
     ]
+    figs = _extract_ordered_figure_spans(statement)
+    ll_span = _find_accent_insensitive(r"\bLAN\s+LUOT\b", statement)
+
+    if ll_span is not None:
+        ll_start, _ = ll_span
+        ordered_days: list[str] | None = None
+        if len(mentions) == 0:
+            ordered_days = list(days)
+        elif (
+            len(mentions) == len(days)
+            and all(m.end() <= ll_start for m, _ in mentions)
+            and all(fs >= ll_start for fs, _ in figs)
+        ):
+            ordered_days = [day for _, day in mentions]
+
+        if ordered_days is not None:
+            if len(figs) != len(ordered_days):
+                return [(_INVALID_RESPECTIVELY_CLAIM, set(ordered_days))]
+            start_0 = (
+                ll_start
+                if (len(mentions) > 0 or len(_DOC_CODE_PATTERN.findall(statement[:ll_start])) >= 2)
+                else 0
+            )
+            bounds = [start_0]
+            for prev_fig, next_fig in zip(figs, figs[1:]):
+                gap = statement[prev_fig[1]:next_fig[0]]
+                m_sep = re.search(r"(?:,|;|\bvà\b|\bcòn\b|->|→)", gap, flags=re.IGNORECASE)
+                bounds.append(prev_fig[1] + m_sep.end() if m_sep else next_fig[0])
+            bounds.append(len(statement))
+            return [
+                (statement[bounds[i]:bounds[i + 1]], {ordered_days[i]})
+                for i in range(len(ordered_days))
+            ]
 
     def has_figure(text: str) -> bool:
         return bool(_QUANT_PATTERN.search(text) or _AMOUNT_PATTERN.search(text))
@@ -703,6 +979,8 @@ def _comparison_parts(statement: str, days: list[str]) -> list[tuple[str, set[st
             # "day A: X, day B: Y" or "X on day A, Y on day B".
             cut = first.end() if before else second.start()
             return [(statement[:cut], {day1}), (statement[cut:], {day2})]
+    if len(mentions) == 0 and len(figs) >= 2:
+        return [(statement, set(days))]
     # A range or an ambiguous grouping needs evidence valid on all its dates.
     return [(statement, {day for _, day in mentions})]
 
@@ -716,6 +994,8 @@ def _applies_on(chunk: dict, day: str) -> bool:
 
 def _applicability_answer(chunks: list[dict], query: dict) -> str | None:
     """Answer a single, identified document's status from authoritative metadata."""
+    if query.get("has_substantive_rule_part"):
+        return None
     fields = query["requested_dates"]
     if (query["intent"] != "DOC_APPLICABILITY_CHECK" or (len(query["subqueries"]) != 1 and len(fields) < 2)
             or len({ch["document_id"] for ch in chunks}) != 1):
@@ -732,6 +1012,8 @@ def _applicability_answer(chunks: list[dict], query: dict) -> str | None:
         return None
     if fields == ["issued_date"] and not query["asks_status"]:
         return f"TOM_TAT: Văn bản {code} ban hành ngày {ch['issued_date']} [S1]."
+    if fields == ["effective_to"] and not query["asks_status"]:
+        return f"TOM_TAT: Văn bản {code} hết hiệu lực ngày {ch['effective_to']} [S1]."
     issued = f" ban hành ngày {ch['issued_date']}," if "issued_date" in fields else ""
     status = ch.get("validity_status")
     if status == "UPCOMING" and ch.get("effective_from"):
@@ -828,11 +1110,15 @@ def parse_llm_answer(
     cited_indices: list[int] = []
 
     checks = [
-        (claim, days, _SOURCE_REF_RE.findall(statement))
+        (claim, days, _SOURCE_REF_RE.findall(statement), statement)
         for statement in all_claims
         for claim, days in _comparison_parts(statement, query["compare_dates"])
     ]
-    for claim, days, ref_numbers in checks:
+    checked_preambles: set[int] = set()
+    for claim, days, ref_numbers, statement in checks:
+        if claim == _INVALID_RESPECTIVELY_CLAIM:
+            verification_issues.append("Số lượng giá trị nêu 'lần lượt' không khớp với số mốc ngày so sánh trong câu hỏi.")
+            continue
         refs = [int(m) for m in ref_numbers]
         valid_refs = [r for r in refs if 1 <= r <= len(primary_chunks)]
         if not valid_refs or len(valid_refs) != len(refs):
@@ -848,17 +1134,72 @@ def parse_llm_answer(
                 cited_indices.append(r)
         sources = [primary_chunks[r - 1] for r in valid_refs]
         verification_issues.extend(_validity_issues(claim, sources, as_of_date, applicability=applicability))
-        if applicability and query["codes"] and any(
-            normalize_code_key(ch.get("document_code")) not in query["codes"] for ch in sources
+        claim_up = " ".join(_strip_accents_upper(claim).split())
+        if applicability:
+            if not query.get("has_substantive_rule_part"):
+                if query["codes"] and any(
+                    normalize_code_key(ch.get("document_code")) not in query["codes"] for ch in sources
+                ):
+                    verification_issues.append("Nguồn không khớp mã văn bản trong câu hỏi.")
+                if query["doc_identifier_dates"] and any(
+                    ch.get("issued_date") not in query["doc_identifier_dates"] for ch in sources
+                ):
+                    verification_issues.append("Nguồn không khớp ngày ký trong câu hỏi.")
+            else:
+                claim_codes = {normalize_code_key(c) for c in _extract_claim_facts(claim)["codes"]}
+                asks_target_meta = (
+                    bool(_date_roles(claim_up))
+                    or bool(_validity_predicates(claim_up, applicability=True))
+                    or bool(claim_codes & set(query["codes"]))
+                )
+                if asks_target_meta:
+                    if query["codes"] and not any(
+                        normalize_code_key(ch.get("document_code")) in query["codes"] for ch in sources
+                    ):
+                        verification_issues.append("Nguồn không khớp mã văn bản trong câu hỏi.")
+                    if query["doc_identifier_dates"] and not any(
+                        ch.get("issued_date") in query["doc_identifier_dates"] for ch in sources
+                    ):
+                        verification_issues.append("Nguồn không khớp ngày ký trong câu hỏi.")
+
+        # Ensure doc codes appearing before a 'lần lượt' slice are still backed by cited sources.
+        if id(statement) not in checked_preambles:
+            checked_preambles.add(id(statement))
+            ll_span = _find_accent_insensitive(r"\bLAN\s+LUOT\b", statement) if query["compare_dates"] else None
+            if ll_span is not None and not claim.startswith(statement[:ll_span[0]]):
+                stmt_sources = [primary_chunks[r - 1] for r in refs if 1 <= r <= len(primary_chunks)]
+                stmt_codes = {
+                    _strip_accents_upper(str(ch["document_code"]))
+                    for ch in stmt_sources if ch.get("document_code")
+                }
+                for pre_code in _extract_claim_facts(statement[:ll_span[0]])["codes"]:
+                    if _strip_accents_upper(pre_code) not in stmt_codes:
+                        verification_issues.append(f"Mã văn bản '{pre_code}' không có trong đúng đoạn nguồn trích dẫn.")
+
+        active_sources = [ch for ch in sources if _is_source_active_at(ch, as_of_date)]
+        if not days and not active_sources:
+            if _CURRENT_ASSERTION_RE.search(claim_up) and not _INACTIVE_OR_INSUFFICIENT_RE.search(claim_up):
+                verification_issues.append("Không dùng văn bản chưa có hiệu lực hoặc đã hết hiệu lực làm quy định hiện hành.")
+            if query["intent"] not in {"CHANGE_HISTORY", "COMPARE_TIMELINE"} and _has_substantive_figures(claim):
+                verification_issues.append("Nguồn chưa có hiệu lực hoặc đã hết hiệu lực tại mốc hỏi không đủ căn cứ xác minh số liệu áp dụng.")
+        elif (
+            not days
+            and active_sources
+            and len(active_sources) < len(sources)
+            and query["intent"] not in {"CHANGE_HISTORY", "COMPARE_TIMELINE"}
+            and _has_substantive_figures(claim)
         ):
-            verification_issues.append("Nguồn không khớp mã văn bản trong câu hỏi.")
-        if applicability and query["doc_identifier_dates"] and any(
-            ch.get("issued_date") not in query["doc_identifier_dates"] for ch in sources
-        ):
-            verification_issues.append("Nguồn không khớp ngày ký trong câu hỏi.")
-        if any((ch.get("evidence_role") or "").startswith("HISTORICAL") for ch in sources):
-            if re.search(r"\b(HIEN NAY|HIEN HANH|DANG AP DUNG)\b", _strip_accents_upper(claim)):
-                verification_issues.append("Không dùng điều khoản lịch sử làm quy định hiện hành.")
+            active_text = "\n".join(_current_clause_text(ch) for ch in active_sources)
+            active_codes = {str(ch["document_code"]).strip().upper() for ch in active_sources if ch.get("document_code")}
+            ok_active, _ = _claim_supported_by_source(
+                claim,
+                active_text,
+                source_doc_codes=active_codes,
+                allowed_context_dates={str(as_of_date)} if as_of_date else set(),
+            )
+            if not ok_active:
+                verification_issues.append("Số liệu áp dụng hiện hành phải lấy từ nguồn đang có hiệu lực.")
+
         cited_text = "\n".join(_current_clause_text(ch) for ch in sources)
         if not cited_text.strip():
             verification_issues.append("Không còn nội dung nguồn để đối chiếu kết luận.")
@@ -878,6 +1219,23 @@ def parse_llm_answer(
         )
         if not ok:
             verification_issues.extend(issues)
+
+    # Compound applicability + substantive rule query with zero active cited sources
+    # may only pass if it states both inactive status and lack of current-rule evidence.
+    if (
+        cited_indices
+        and query.get("has_substantive_rule_part")
+        and not any(_is_source_active_at(primary_chunks[r - 1], as_of_date) for r in cited_indices)
+    ):
+        full_ans_up = " ".join(_strip_accents_upper(" ".join(all_claims)).split())
+        has_inactive_note = bool(
+            {"pending", "expired", "inactive"} & _validity_predicates(full_ans_up, applicability=True)
+        )
+        has_insufficient_note = bool(_INSUFFICIENT_RULE_RE.search(full_ans_up))
+        if not (has_inactive_note and has_insufficient_note):
+            verification_issues.append(
+                "Chưa đủ căn cứ từ nguồn đang có hiệu lực để trả lời phần quy định hiện hành của câu hỏi ghép."
+            )
 
     # Also catch any unsupported factual numbers even if model omitted [Sn]
     if not cited_indices:

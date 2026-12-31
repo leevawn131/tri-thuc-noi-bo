@@ -105,3 +105,161 @@ def test_future_metadata_must_match_requested_fields(question, reply, ok):
 ])
 def test_ordinary_question_does_not_admit_pending_documents(question):
     assert rag.analyze_query(question)["intent"] != "DOC_APPLICABILITY_CHECK"
+
+
+def test_expired_doc_date_allowed_but_not_current_fee_and_active_fallback_works():
+    docs, sections, nodes, edges = rag._build_full_corpus()
+    docs["d_exp"] = {
+        **docs["d100"], "id": "d_exp", "document_code": "150/QĐ-EXP",
+        "title": "Quyết định học phí cũ đã hết hiệu lực",
+        "issued_date": "2023-05-10", "effective_from": "2023-06-01",
+        "effective_to": "2024-06-30", "validity_mode": "BOUNDED",
+    }
+    sections["d_exp"] = [{
+        **sections["d100"][1], "id": "s_exp_1", "stable_section_id": "s_exp_1",
+        "document_id": "d_exp",
+        "content": "Ban hành ngày 10/05/2023, hết hiệu lực ngày 30/06/2024. Học phí là 300.000 đồng/tín chỉ.",
+        "content_hash": rag._sha("Điều 2\nBan hành ngày 10/05/2023, hết hiệu lực ngày 30/06/2024. Học phí là 300.000 đồng/tín chỉ."),
+    }]
+    # Expired document can answer its expiry date.
+    cap_date = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo({"d_exp": docs["d_exp"]}, {"d_exp": sections["d_exp"]}, {}, []),
+        question="Quyết định 150/QĐ-EXP hết hiệu lực ngày nào?",
+        today=date(2026, 12, 31),
+        vector_hits=[rag._vec_hit("d_exp", sections["d_exp"][0])],
+        mock_llm_reply="TOM_TAT: Quyết định 150/QĐ-EXP hết hiệu lực ngày 30/06/2024 [S1].",
+    )
+    assert rag._answer(cap_date)["answerStatus"] == "VERIFIED"
+
+    # Expired document must NOT authorize 300.000 as current fee.
+    cap_bad = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo({"d_exp": docs["d_exp"]}, {"d_exp": sections["d_exp"]}, {}, []),
+        question="Quyết định 150/QĐ-EXP hết hiệu lực ngày nào và học phí hiện nay là bao nhiêu?",
+        today=date(2026, 12, 31),
+        vector_hits=[rag._vec_hit("d_exp", sections["d_exp"][0])],
+        mock_llm_reply="TOM_TAT: Quyết định 150/QĐ-EXP hết hiệu lực ngày 30/06/2024, học phí hiện nay là 300.000 đồng/tín chỉ [S1].",
+    )
+    assert rag._answer(cap_bad)["answerStatus"] == "INSUFFICIENT_EVIDENCE"
+
+    # Compound query with pending d400 + active d200 verifies date from d400 and current rate from d200.
+    cap_compound = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+        question="Quyết định 400/QĐ-TEST ban hành ngày nào và học phí hiện nay là bao nhiêu?",
+        today=date(2026, 12, 31),
+        vector_hits=[rag._vec_hit("d400", sections["d400"][0]), rag._vec_hit("d200", sections["d200"][1])],
+        mock_llm_reply=lambda ctx: (
+            f"TOM_TAT: Quyết định 400/QĐ-TEST ban hành ngày 01/12/2026 và chưa có hiệu lực {rag._source(ctx, 'd400')}.\n"
+            f"- Mức học phí hiện nay là 450.000 đồng/tín chỉ {rag._source(ctx, 'd200')}."
+        ),
+    )
+    ans_compound = rag._answer(cap_compound)
+    assert ans_compound["answerStatus"] == "VERIFIED", ans_compound["lead"]
+    assert {c["docId"] for c in ans_compound["citations"]} == {"d400", "d200"}
+
+    # Compound query with only pending d400 may verify only when stating both pending status and missing basis.
+    cap_limit = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+        question="Quyết định 400/QĐ-TEST ban hành ngày nào và học phí hiện nay là bao nhiêu?",
+        today=date(2026, 12, 31),
+        vector_hits=[rag._vec_hit("d400", sections["d400"][0])],
+        mock_llm_reply=(
+            "TOM_TAT: Quyết định 400/QĐ-TEST ban hành ngày 01/12/2026, chưa có hiệu lực tại 31/12/2026 "
+            "nên chưa đủ căn cứ xác định học phí hiện hành [S1]."
+        ),
+    )
+    assert rag._answer(cap_limit)["answerStatus"] == "VERIFIED"
+
+
+def test_amending_point_keeps_same_label_point_in_other_clause_and_original_excerpt():
+    docs, sections, nodes, edges = rag._build_full_corpus()
+    sec = sections["d100"][3]
+    original_body = (
+        "1. Đối tượng áp dụng:\n"
+        "a) Chính quy tập trung.\n"
+        "b) Liên thông.\n"
+        "2. Nộp hồ sơ:\n"
+        "a) Hạn nộp trước 7 ngày làm việc.\n"
+        "b) Nộp hai bản."
+    )
+    sec.update(content=original_body, content_hash=rag._sha(sec["heading"] + "\n" + original_body))
+    title = "Điều 1. Sửa đổi điểm a khoản 2 Điều 4"
+    sections["d310"][0].update(heading=title, display_heading=title)
+    body_310 = "Sửa đổi điểm a khoản 2 Điều 4 của Quyết định số 100/QĐ-TEST: hạn nộp trước 5 ngày làm việc từ ngày 01/06/2026."
+    sections["d310"][0].update(content=body_310, content_hash=rag._sha(title + "\n" + body_310))
+    edge = next(r for r in edges if r["id"] == "r310-d4k2")
+    edge.update(
+        target_norm_clause_key="dieu_4.khoan_2.diem_a",
+        target_clause_path="Điều 4 · Khoản 2 · Điểm a",
+        evidence_excerpt=body_310,
+    )
+    with rag._isolated_service_app("processing-service"):
+        from app.services.structure_analyzer import build_logical_structure_nodes
+        nodes["d100"] = build_logical_structure_nodes("d100", 1, sections["d100"])
+
+    repo = rag.InMemoryDocumentRepo(docs, sections, nodes, edges)
+    cap = rag._run_rag_with_captured_prompt(
+        repo=repo,
+        question="Theo điểm a khoản 1 và điểm b khoản 2 Điều 4 quy định gì?",
+        today=date(2026, 6, 1),
+        vector_hits=[rag._vec_hit("d310", sections["d310"][0])],
+        mock_llm_reply=lambda ctx: (
+            f"TOM_TAT: Điểm a khoản 1 là Chính quy tập trung và điểm b khoản 2 là Nộp hai bản {rag._source(ctx, 'd100')}."
+        ),
+    )
+    assert "7 ngày làm việc" not in cap["prompt_text"]
+    ans = rag._answer(cap)
+    assert ans["answerStatus"] == "VERIFIED", ans["lead"]
+    base_cit = next(c for c in ans["citations"] if c["docId"] == "d100")
+    assert "Chính quy tập trung" in base_cit["excerpt"]
+    assert "Nộp hai bản" in base_cit["excerpt"]
+    assert "7 ngày làm việc" not in base_cit["excerpt"]
+    assert base_cit["contentHash"] == sec["content_hash"]
+
+    # Original excerpt modal still resolves intact section by content_hash.
+    doc_svc = rag.DocumentService(repo)
+    from types import SimpleNamespace
+    user = SimpleNamespace(
+        id="u-emp", email="e@v.vn", full_name="NV",
+        role="EMPLOYEE", department="Phòng Đào tạo", department_code="PHONG_DAO_TAO",
+    )
+    exc = doc_svc.get_document_excerpt(
+        "d100", user, section_id=base_cit["stableSectionId"],
+        content_hash=base_cit["contentHash"], expected_version=base_cit["documentVersion"],
+    )
+    assert "7 ngày làm việc" in exc.content and exc.versionMismatch is False
+
+
+@pytest.mark.parametrize(("reply_pair", "ok"), [
+    (("500.000", "450.000"), True),
+    (("450.000", "500.000"), False),
+])
+def test_respectively_reverse_chronological_question_order(reply_pair, ok):
+    docs, sections, nodes, edges = rag._build_full_corpus()
+    first, second = reply_pair
+    cap = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+        question="So sánh học phí ngày 01/01/2027 và ngày 31/12/2026",
+        today=date(2026, 12, 31),
+        vector_hits=[rag._vec_hit("d200", sections["d200"][1]), rag._vec_hit("d400", sections["d400"][0])],
+        mock_llm_reply=lambda ctx: (
+            f"TOM_TAT: Mức học phí lần lượt là {first} đồng/tín chỉ và {second} đồng/tín chỉ "
+            f"{rag._source(ctx, 'd200')} {rag._source(ctx, 'd400')}."
+        ),
+    )
+    assert (rag._answer(cap)["answerStatus"] == "VERIFIED") is ok
+
+
+@pytest.mark.parametrize("reply_body", [
+    "Mức học phí lần lượt là 450.000 đồng/tín chỉ",
+    "Mức học phí lần lượt là 450.000 đồng/tín chỉ, 500.000 đồng/tín chỉ và 400.000 đồng/tín chỉ",
+])
+def test_respectively_figure_count_mismatch_rejected(reply_body):
+    docs, sections, nodes, edges = rag._build_full_corpus()
+    cap = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+        question="So sánh học phí ngày 31/12/2026 và ngày 01/01/2027",
+        today=date(2026, 12, 31),
+        vector_hits=[rag._vec_hit("d200", sections["d200"][1]), rag._vec_hit("d400", sections["d400"][0])],
+        mock_llm_reply=lambda ctx: f"TOM_TAT: {reply_body} {rag._source(ctx, 'd200')} {rag._source(ctx, 'd400')}.",
+    )
+    assert rag._answer(cap)["answerStatus"] == "INSUFFICIENT_EVIDENCE"

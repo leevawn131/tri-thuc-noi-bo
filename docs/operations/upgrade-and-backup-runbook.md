@@ -33,7 +33,7 @@ common=(
 
 Giữ nguyên file JSON ở đường dẫn `json_report` làm `BASELINE`. Kiểm tra `target`, 667 ID phân biệt, đủ item, file MinIO, số point từng ID, không có point mồ côi, không có `unverified_components`, cả hai bộ đếm RabbitMQ bằng 0. `inventory` cho phép xuất báo cáo chẩn đoán thiếu thành phần. Mã 0 của lệnh này chỉ xác nhận xuất được báo cáo. `verify` cần baseline hợp lệ và trả mã 2 nếu không thể đối soát.
 
-Mỗi item trong baseline và plan phải có `document_code_hash` và `effective_from_hash`, kể cả khi trường gốc là `NULL`. Nếu báo cáo cũ thiếu một trong hai, cần lập lại baseline và plan trong lượt được duyệt. Không bổ sung hash thủ công. `verify` và bước kiểm tra trước khi ghi đối chiếu cả hai trường trên toàn bộ tập ID, kể cả tài liệu ngoài lô và tài liệu không tăng phiên bản. Không thể miễn kiểm tra hai trường này qua `--allowed-changes-file`.
+Mỗi item trong baseline và plan bắt buộc phải có đủ 4 trường băm `document_code_hash`, `issued_date_hash`, `effective_from_hash` và `effective_to_hash`, kể cả khi trường gốc là `NULL` (thiếu cột SQL hoặc thiếu bằng chứng băm không bao giờ được xem là `NULL` hợp lệ). Nếu báo cáo/kế hoạch cũ thiếu bất kỳ trường nào trong 4 trường này, cần lập lại baseline và plan trong lượt triển khai được duyệt riêng. Không bổ sung hash thủ công. `verify` và bước kiểm tra trước khi ghi đối chiếu cả 4 trường trên toàn bộ tập ID, kể cả tài liệu ngoài lô và tài liệu không tăng phiên bản. Không thể miễn kiểm tra 4 trường này qua `--allowed-changes-file`.
 
 ## 2. Sao lưu và diễn tập khôi phục cô lập
 

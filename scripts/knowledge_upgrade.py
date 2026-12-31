@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import os
@@ -108,7 +108,7 @@ DEFAULT_REPORT_DIR = Path("data/upgrade-reports")
 PILOT_MAX_DOCS = 5
 SUBSEQUENT_BATCH_MAX_DOCS = 20
 CONFIG_VERSION = "knowdesk-upgrade-v3"
-SOURCE_METADATA_FIELDS = ("document_code", "effective_from")
+SOURCE_METADATA_FIELDS = ("document_code", "issued_date", "effective_from", "effective_to")
 
 
 def _utc_now_iso() -> str:
@@ -120,14 +120,42 @@ def _canonical_sha256(obj: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _normalize_source_metadata_value(key: str, val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.date().isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    if key in {"issued_date", "effective_from", "effective_to"} and isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 10:
+            try:
+                return date.fromisoformat(s[:10]).isoformat()
+            except ValueError:
+                return s
+        return s
+    return val
+
+
 def _source_metadata_hashes(doc: dict[str, Any]) -> dict[str, str]:
     # Keep values out of the manifest. Even a NULL value has a digest so that
-    # a missing proof in an older plan cannot be mistaken for a NULL field.
-    return {f"{key}_hash": _canonical_sha256(doc.get(key)) for key in SOURCE_METADATA_FIELDS}
+    # a missing proof or omitted SQL column can never be mistaken for NULL.
+    return {
+        f"{key}_hash": _canonical_sha256(_normalize_source_metadata_value(key, doc[key]))
+        for key in SOURCE_METADATA_FIELDS
+        if key in doc
+    }
 
 
 def _metadata_matches(item: dict[str, Any], doc: dict[str, Any]) -> bool:
-    return all(item.get(key) == digest for key, digest in _source_metadata_hashes(doc).items())
+    if not all(key in doc for key in SOURCE_METADATA_FIELDS):
+        return False
+    expected_hashes = _source_metadata_hashes(doc)
+    return len(expected_hashes) == len(SOURCE_METADATA_FIELDS) and all(
+        isinstance(item.get(hkey), str) and bool(item.get(hkey)) and item.get(hkey) == digest
+        for hkey, digest in expected_hashes.items()
+    )
 
 
 def _short_hash(val: str) -> str:
@@ -469,6 +497,9 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
     try:
         doc_cols = _detect_columns(pg_conn, "documents", "documents")
         sec_cols = _detect_columns(pg_conn, "documents", "document_sections")
+        missing_meta_cols = [c for c in SOURCE_METADATA_FIELDS if c not in doc_cols]
+        if missing_meta_cols:
+            unverified_components.append("postgres_schema")
         schema_has_004 = "workflow_status" in doc_cols and "validity_mode" in doc_cols
         schema_has_005 = (
             pg_conn.execute(
@@ -786,6 +817,8 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     apply_block_reasons: list[str] = []
+    if missing_meta_cols:
+        apply_block_reasons.append(f"Bảng documents thiếu cột metadata bắt buộc: {missing_meta_cols}.")
     if not target_db or not args.qdrant_collection:
         apply_block_reasons.append("Thiếu DB hoặc collection đích.")
     if not protected_ids or len(protected_ids) != len(docs):
@@ -1129,7 +1162,8 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
 
         all_headers = pg_conn.execute(
             """
-            SELECT id::text AS id, title, document_code, issued_date, issuing_body, effective_from,
+            SELECT id::text AS id, title, document_code, issued_date, issuing_body,
+                   effective_from, effective_to,
                    access_scope, COALESCE(workflow_status, 'PUBLISHED') AS workflow_status
             FROM documents.documents
             """
@@ -1281,7 +1315,7 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
                 # it again for the database-only batch, never across model calls.
                 if set(sub_actions) <= PILOT_ACTIONS:
                     current = pg_conn.execute(
-                        "SELECT document_code, effective_from FROM documents.documents WHERE id::text = %s FOR SHARE",
+                        "SELECT document_code, issued_date, effective_from, effective_to FROM documents.documents WHERE id::text = %s FOR SHARE",
                         (did,),
                     ).fetchone()
                     if not current or not _metadata_matches(it, current):
@@ -1740,10 +1774,15 @@ def _index_report(report: dict[str, Any], label: str, issues: list[str]) -> dict
             error(f"doc={did}: item trùng ID.")
         by_id[did] = item
         missing = [k for k in PROTECTED_FIELDS if k not in item]
-        if report.get("config_version") == CONFIG_VERSION:
-            missing.extend(f"{k}_hash" for k in SOURCE_METADATA_FIELDS if not item.get(f"{k}_hash"))
-        if missing:
-            error(f"doc={did}: thiếu trường {missing}.")
+        missing_meta = [f"{k}_hash" for k in SOURCE_METADATA_FIELDS if not item.get(f"{k}_hash")]
+        if missing or missing_meta:
+            if missing:
+                error(f"doc={did}: thiếu trường {missing}.")
+            if missing_meta:
+                error(
+                    f"doc={did}: thiếu bằng chứng metadata {missing_meta} — "
+                    "cần lập lại baseline và kế hoạch mới trong lượt triển khai được duyệt riêng."
+                )
             continue
         if (item["minio_exists"] is not True or not item["minio_bucket"]
                 or not item["minio_object_key"] or not item["minio_etag"]

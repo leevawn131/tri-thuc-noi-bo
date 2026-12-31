@@ -542,12 +542,16 @@ def build_logical_structure_nodes(
         if art_parent_id and cur_art_key.startswith("dieu_"):
             active_clause_num: str | None = None
             active_clause_id: str | None = None
+            active_clause_node: dict[str, Any] | None = None
+            active_point_node: dict[str, Any] | None = None
             offset = 0
             for raw_ln in content.splitlines(keepends=True):
                 ln_clean = raw_ln.strip()
+                ln_end = offset + len(raw_ln)
                 m_cls = _CLAUSE_RE.match(ln_clean)
                 if m_cls and not _PRIZE_TABLE_ROW_RE.match(ln_clean):
                     active_clause_num = m_cls.group(1)
+                    active_point_node = None
                     cls_key = f"{cur_art_key}.khoan_{active_clause_num}"
                     cls_path = f"{cur_art_key.replace('dieu_', 'Điều ')} · Khoản {active_clause_num}"
                     c_node = _add_node(
@@ -559,13 +563,14 @@ def build_logical_structure_nodes(
                         display_label=f"Khoản {active_clause_num}",
                         stable_section_id=sec_id,
                         char_start=offset,
-                        char_end=offset + len(raw_ln),
+                        char_end=ln_end,
                         page_start=pg_start,
                         page_end=pg_end,
                         parent_id=art_parent_id,
                         confidence=0.92,
                     )
                     active_clause_id = c_node["stable_node_id"]
+                    active_clause_node = c_node
                 else:
                     m_pt = _POINT_RE.match(ln_clean)
                     if m_pt and active_clause_num and active_clause_id:
@@ -573,7 +578,7 @@ def build_logical_structure_nodes(
                         pt_ascii = strip_accents(pt_lbl).lower()
                         pt_key = f"{cur_art_key}.khoan_{active_clause_num}.diem_{pt_ascii}"
                         pt_path = f"{cur_art_key.replace('dieu_', 'Điều ')} · Khoản {active_clause_num} · Điểm {pt_lbl}"
-                        _add_node(
+                        p_node = _add_node(
                             node_type="POINT",
                             ordinal_label=f"Điểm {pt_lbl}",
                             clause_path=pt_path,
@@ -582,12 +587,20 @@ def build_logical_structure_nodes(
                             display_label=f"Điểm {pt_lbl}",
                             stable_section_id=sec_id,
                             char_start=offset,
-                            char_end=offset + len(raw_ln),
+                            char_end=ln_end,
                             page_start=pg_start,
                             page_end=pg_end,
                             parent_id=active_clause_id,
                             confidence=0.90,
                         )
-                offset += len(raw_ln)
+                        active_point_node = p_node
+                        if active_clause_node is not None:
+                            active_clause_node["char_end"] = ln_end
+                    else:
+                        if active_point_node is not None:
+                            active_point_node["char_end"] = ln_end
+                        if active_clause_node is not None:
+                            active_clause_node["char_end"] = ln_end
+                offset = ln_end
 
     return nodes

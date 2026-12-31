@@ -1459,6 +1459,27 @@ class DocumentService:
                     return nlist[0].get("clause_path") or nlist[0].get("display_label") or fallback_heading or None
             return fallback_heading or None
 
+        def _section_structure_spans(doc_id: str, sec_id: str | None) -> list[dict[str, Any]]:
+            if not sec_id:
+                return []
+            return [
+                {
+                    "node_type": n.get("node_type"),
+                    "norm_clause_key": n.get("norm_clause_key"),
+                    "raw_heading": n.get("raw_heading"),
+                    "char_start": n.get("char_start"),
+                    "char_end": n.get("char_end"),
+                }
+                for n in (_nodes_by_section(doc_id).get(str(sec_id)) or [])
+            ]
+
+        req_norm_codes = {
+            normalize_doc_code_key(c) for c in (payload.norm_codes or []) if c and str(c).strip()
+        }
+        req_doc_id_dates = {
+            str(d).strip()[:10] for d in (payload.doc_identifier_dates or []) if d and str(d).strip()
+        }
+
         def _is_doc_eligible(doc: dict[str, Any]) -> tuple[bool, str, str, str]:
             if doc["access_scope"] not in allowed_set:
                 return False, "ACCESS_DENIED", "UNKNOWN", ""
@@ -1474,14 +1495,18 @@ class DocumentService:
             )
             if v_status == "CONFLICT":
                 return False, "VALIDITY_CONFLICT", v_status, v_label
-            if v_status == "EXPIRED":
-                if is_history_mode or is_applicability_mode:
+            if v_status in {"EXPIRED", "UPCOMING"}:
+                if is_history_mode:
                     return True, "", v_status, v_label
-                return False, "EXPIRED_AS_OF", v_status, v_label
-            if v_status == "UPCOMING":
-                if is_applicability_mode or is_history_mode:
-                    return True, "", v_status, v_label
-                return False, "UPCOMING_AS_OF", v_status, v_label
+                if is_applicability_mode:
+                    matches_identifier = (
+                        not (req_norm_codes or req_doc_id_dates)
+                        or (req_norm_codes and normalize_doc_code_key(doc.get("document_code")) in req_norm_codes)
+                        or (req_doc_id_dates and format_iso_date(doc.get("issued_date")) in req_doc_id_dates)
+                    )
+                    if matches_identifier:
+                        return True, "", v_status, v_label
+                return False, f"{v_status}_AS_OF", v_status, v_label
             if wf == "SUPERSEDED" and not allow_superseded_flag:
                 return False, "SUPERSEDED", v_status, v_label
             return True, "", v_status, v_label
@@ -1556,6 +1581,7 @@ class DocumentService:
                 "condition_note": condition_note,
                 "audience_scope": audience_scope,
                 "superseded_subclauses": list(superseded_subclauses or []),
+                "structure_nodes": _section_structure_spans(doc_id, sec_id),
             }
 
         verified: list[dict[str, Any]] = []
@@ -1710,6 +1736,7 @@ class DocumentService:
                     "evidence_role": ev_role,
                     "is_mandatory_effect": ev_role == "FUTURE_PENDING",
                     "superseded_subclauses": [],
+                    "structure_nodes": _section_structure_spans(cand.document_id, resolved_sec_id),
                 }
             )
 

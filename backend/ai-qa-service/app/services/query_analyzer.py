@@ -30,10 +30,31 @@ _DATE_REQUESTS = {
         rf"|{_DATE_NOUN}(?:ban hanh|ky)\b(?! (?:la )?(?:ngay )?\d)"
     ),
     "effective_from": re.compile(
-        rf"\b(?:ap dung|(?:co )?hieu luc|thi hanh) (?:(?:ke )?tu |vao |la )?{_WHEN}\b"
+        rf"\b(?<!het )(?<!het han )(?:ap dung|(?:co )?hieu luc|thi hanh) (?:(?:ke )?tu |vao |la )?{_WHEN}\b"
         rf"|{_DATE_NOUN}(?:bat dau )?(?:ap dung|(?:co )?hieu luc)\b(?! (?:la |tu )?(?:ngay )?\d)"
     ),
+    "effective_to": re.compile(
+        rf"\b(?:het hieu luc|het han (?:ap dung|hieu luc|thi hanh)|(?:co )?hieu luc den) (?:vao |la )?{_WHEN}\b"
+        rf"|{_DATE_NOUN}(?:het hieu luc|ket thuc hieu luc)\b(?! (?:la )?(?:ngay )?\d)"
+    ),
 }
+_ASKS_STATUS_RE = re.compile(
+    r"\b(?:(?:duoc )?ap dung (?:hay )?chua|(?:co|con) hieu luc (?:hay )?(?:chua|khong)|"
+    r"het (?:han|hieu luc) chua|hien con hieu luc)\b"
+)
+_SUBSTANTIVE_INQUIRY_RE = re.compile(
+    r"\b(?:bao nhieu|nhu the nao|the nao|ra sao|la gi|gom nhung gi|quy dinh gi|dieu kien gi"
+    r"|muc (?:hoc )?phi|nop may|thi lai may|may (?:lan|ban|ngay|tin chi|phan tram)"
+    r"|(?:co duoc|duoc phep|phai|can) [^?.;]{1,60} (?:khong|gi|nao)"
+    r"|(?:cho biet|hoi|tra cuu|neu) [^?.;]{0,50}\b(?:muc|hoc phi|dieu kien|quy dinh|noi dung|han nop))\b"
+)
+
+
+def _strip_applicability_spans(text_ascii: str) -> str:
+    masked = text_ascii
+    for pattern in (*_DATE_REQUESTS.values(), _ASKS_STATUS_RE):
+        masked = pattern.sub(" ", masked)
+    return " ".join(masked.split())
 
 
 def strip_accents(text: str) -> str:
@@ -163,10 +184,21 @@ def analyze_query(
     # Asking for a metadata field differs from supplying a known date to
     # identify a document or select the rules in force on a given day.
     requested_dates = [field for field, pattern in _DATE_REQUESTS.items() if pattern.search(q_ascii)]
-    asks_status = bool(
-        re.search(r"\b(?:(?:duoc )?ap dung (?:hay )?chua|(?:co|con) hieu luc (?:hay )?(?:chua|khong)|"
-                  r"het (?:han|hieu luc) chua|hien con hieu luc)\b", q_ascii)
+    asks_status = bool(_ASKS_STATUS_RE.search(q_ascii))
+    has_applicability_part = bool(asks_status or requested_dates)
+    has_substantive_rule_part = bool(
+        _SUBSTANTIVE_INQUIRY_RE.search(_strip_applicability_spans(q_ascii))
     )
+    subqueries = split_subqueries(q_text)
+    subquery_intents: list[str] = []
+    for sq in subqueries:
+        sq_ascii = " ".join(strip_accents(sq).lower().split())
+        if _SUBSTANTIVE_INQUIRY_RE.search(_strip_applicability_spans(sq_ascii)):
+            subquery_intents.append("SUBSTANTIVE_RULE")
+        elif any(p.search(sq_ascii) for p in _DATE_REQUESTS.values()) or _ASKS_STATUS_RE.search(sq_ascii):
+            subquery_intents.append("DOC_APPLICABILITY_CHECK")
+        else:
+            subquery_intents.append("DOC_APPLICABILITY_CHECK" if has_applicability_part else "SUBSTANTIVE_RULE")
     is_basis = bool(re.search(r"\b(?:can cu|co so phap ly|dua vao van ban nao)\b", q_ascii))
     is_follow_up = bool(
         len(q_text) <= 65
@@ -176,7 +208,7 @@ def analyze_query(
 
     compare_dates: list[str] = []
     if is_compare and len(all_dates_outside_doc_id) >= 2:
-        compare_dates = [d.isoformat() for d in all_dates_outside_doc_id[:2]]
+        compare_dates = [d.isoformat() for d in all_dates_outside_doc_id]
 
     # Pick authoritative query validity date
     explicit_q_date: date | None = None
@@ -237,10 +269,13 @@ def analyze_query(
         "doc_identifier_dates": [d.isoformat() for d in doc_id_dates],
         "requested_dates": requested_dates,
         "asks_status": asks_status,
+        "has_applicability_part": has_applicability_part,
+        "has_substantive_rule_part": has_substantive_rule_part,
+        "subquery_intents": subquery_intents,
         "compare_dates": compare_dates,
         "codes": codes,
         "clause_keys": clauses,
-        "subqueries": split_subqueries(q_text),
+        "subqueries": subqueries,
     }
 
 

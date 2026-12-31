@@ -26,6 +26,7 @@ def _clean_doc(did: str, **overrides):
         "review_status": "APPROVED", "access_scope": "ALL", "version_number": 1,
         "active_index_version": 1, "content_hash": f"h-{did}", "embedding_provider": "ollama",
         "embedding_model": "qwen3-embedding:4b", "embedding_dim": 2560, "validity_mode": "CONFIRMED_NO_EXPIRY",
+        "document_code": None, "issued_date": None,
         "effective_from": None, "effective_to": None, "section_count": 2, "ocr_used": False,
         "original_filename": f"{did}.pdf", "mime_type": "application/pdf",
         "minio_bucket": "b", "minio_object_key": f"{did}.pdf", "file_size_bytes": 1000,
@@ -478,6 +479,7 @@ def test_verify_against_baseline_667_table_catches_all_tampering_and_unverified(
                 "staged_point_ids": [],
                 "active_serving_versions": [1],
                 "point_digests": {f"pt-{i}": f"pd-{i}"},
+                **upgrade_mod._source_metadata_hashes({k: None for k in upgrade_mod.SOURCE_METADATA_FIELDS}),
             }
             if override_idx == i and override_fn:
                 override_fn(it)
@@ -547,6 +549,7 @@ def test_verify_rejects_extra_orphan_point(tmp_path, monkeypatch):
         "active_index_version": 1, "active_serving_versions": [1],
         "content_hash": "h1", "section_hashes": [["s1", "h1", "EXTRACTED_TEXT"]],
         "minio_exists": True, "access_scope": "ALL", "point_digests": {"pt1": "p1"},
+        **upgrade_mod._source_metadata_hashes({k: None for k in upgrade_mod.SOURCE_METADATA_FIELDS}),
     }
     baseline = {
         "protected_ids": [did], "items": [item], "unverified_components": [],
