@@ -8,7 +8,13 @@ from fastapi import HTTPException, status
 import httpx
 
 from app.core.config import get_settings
-from app.services.query_analyzer import analyze_query, normalize_code_key, rrf_fuse_candidates
+from app.services.query_analyzer import (
+    analyze_query,
+    extract_query_clause_keys,
+    normalize_code_key,
+    normalize_point_token,
+    rrf_fuse_candidates,
+)
 
 BUSINESS_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 PRIMARY_SOURCE_KINDS = ("EXTRACTED_TEXT", "OCR_TEXT", "HUMAN_APPROVED", "TABLE_ROW")
@@ -741,9 +747,128 @@ _POINT_START = re.compile(
 )
 
 
+_REL_POINT_CLAUSE_RE = re.compile(
+    r"(?:[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)\s*,?\s*kho[aảàáãạ]n\s+(\d+)\b"
+    r"|kho[aảàáãạ]n\s+(\d+)\b\s*[·.,/-]?\s*[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$))",
+    flags=re.IGNORECASE,
+)
+_BARE_POINT_REF_RE = re.compile(
+    r"\b[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)",
+    flags=re.IGNORECASE,
+)
+
+
+def _norm_point_token(label: str | None) -> str:
+    return normalize_point_token(label)
+
+
+def _extract_claim_point_refs(text: str, *, allow_bare_point: bool) -> list[str]:
+    nfc = unicodedata.normalize("NFC", text or "")
+    refs: list[str] = [k for k in extract_query_clause_keys(nfc) if ".diem_" in k]
+    for m in _REL_POINT_CLAUSE_RE.finditer(nfc):
+        pt_raw = m.group(1) or m.group(4)
+        cls_n = m.group(2) or m.group(3)
+        rel_key = f"khoan_{cls_n}.diem_{_norm_point_token(pt_raw)}"
+        if not any(r == rel_key or r.endswith(f".{rel_key}") for r in refs):
+            refs.append(rel_key)
+    for m in _BARE_POINT_REF_RE.finditer(nfc):
+        pt_tok = _norm_point_token(m.group(1))
+        if pt_tok == "dd" or allow_bare_point:
+            bare_key = f"diem_{pt_tok}"
+            if not any(r == bare_key or r.endswith(f".{bare_key}") for r in refs):
+                refs.append(bare_key)
+    return refs
+
+
+def _point_key_matches(full_key: str, ref_key: str) -> bool:
+    return full_key == ref_key or full_key.endswith(f".{ref_key}")
+
+
+def _point_key_is_superseded(point_key: str, superseded_keys: list[str]) -> bool:
+    for raw in superseded_keys:
+        sk = str(raw or "").strip().lower()
+        if not sk:
+            continue
+        if _point_key_matches(point_key, sk) or _point_key_matches(sk, point_key) or point_key.startswith(f"{sk}."):
+            return True
+    return False
+
+
+def _extract_inline_point_keys(text: str, *, heading_context: str = "") -> set[str]:
+    keys: set[str] = set()
+    art_keys = [k.split(".")[0] for k in extract_query_clause_keys(heading_context) if k.startswith("dieu_")]
+    art_prefix = f"{art_keys[0]}." if art_keys else ""
+    markers = [(m.start(), m[1] or m[2]) for m in _CLAUSE_START.finditer(text or "")]
+    if markers:
+        for i, (start, cls_num) in enumerate(markers):
+            end = markers[i + 1][0] if i + 1 < len(markers) else len(text)
+            clause_slice = text[start:end]
+            for pm in _POINT_START.finditer(clause_slice):
+                tok = _norm_point_token(pm[1] or pm[2] or pm[3])
+                keys.add(f"{art_prefix}khoan_{cls_num}.diem_{tok}")
+    else:
+        for pm in _POINT_START.finditer(text or ""):
+            tok = _norm_point_token(pm[1] or pm[2] or pm[3])
+            keys.add(f"{art_prefix}diem_{tok}")
+    return keys
+
+
+def _chunk_supports_point_ref(ch: dict, ref_key: str) -> bool:
+    ref = ref_key.strip().lower()
+    if not ref:
+        return False
+    ambig_keys = [str(k).strip().lower() for k in (ch.get("ambiguous_clause_keys") or []) if str(k).strip()]
+    if any(_point_key_matches(ak, ref) or _point_key_matches(ref, ak) for ak in ambig_keys):
+        return False
+    for n in ch.get("structure_nodes") or []:
+        if n.get("ambiguous_point"):
+            nk = str(n.get("norm_clause_key") or "").strip().lower()
+            if nk and (
+                _point_key_matches(nk, ref)
+                or _point_key_matches(ref, nk)
+                or (
+                    ref.endswith("diem_dd")
+                    and nk.endswith("diem_d")
+                    and (
+                        _point_key_matches(f"{nk}d", ref)
+                        or _point_key_matches(ref, f"{nk}d")
+                    )
+                )
+            ):
+                return False
+
+    superseded = [str(k).strip().lower() for k in (ch.get("superseded_subclauses") or []) if str(k).strip()]
+    if _point_key_is_superseded(ref, superseded):
+        return False
+
+    effective_body = _current_clause_text(ch)
+    amends = [str(k).strip().lower() for k in (ch.get("amends_clause_keys") or []) if str(k).strip()]
+    valid_keys: set[str] = set()
+    if amends:
+        valid_keys.update(k for k in amends if ".diem_" in k)
+        heading_ctx = f"{ch.get('heading') or ''} {ch.get('clause_path') or ''}"
+        valid_keys.update(_extract_claim_point_refs(f"{heading_ctx}\n{effective_body}", allow_bare_point=True))
+        valid_keys.update(_extract_inline_point_keys(effective_body, heading_context=heading_ctx))
+    else:
+        for n in ch.get("structure_nodes") or []:
+            if n.get("node_type") == "POINT" and not n.get("ambiguous_point"):
+                nk = str(n.get("norm_clause_key") or "").strip().lower()
+                if nk and not _point_key_is_superseded(nk, superseded):
+                    valid_keys.add(nk)
+        heading_ctx = f"{ch.get('heading') or ''} {ch.get('clause_path') or ''}"
+        for ik in _extract_inline_point_keys(effective_body, heading_context=heading_ctx):
+            if not _point_key_is_superseded(ik, superseded):
+                valid_keys.add(ik)
+        for ck in _extract_claim_point_refs(effective_body, allow_bare_point=True):
+            if not _point_key_is_superseded(ck, superseded):
+                valid_keys.add(ck)
+
+    return any(_point_key_matches(pk, ref) or _point_key_matches(ref, pk) for pk in valid_keys)
+
+
 def _filter_points_in_block(block: str, target_points: set[str]) -> str | None:
     pt_markers = [
-        (m.start(), _strip_accents_upper(m[1] or m[2] or m[3]).lower())
+        (m.start(), _norm_point_token(m[1] or m[2] or m[3]))
         for m in _POINT_START.finditer(block)
     ]
     if not target_points.issubset({lbl for _, lbl in pt_markers}):
@@ -809,6 +934,12 @@ def _slice_by_structure_nodes(
     }
     for parent_key, pts in points_by_parent.items():
         pts_sorted = sorted(pts, key=lambda n: (n["char_start"], n["char_end"]))
+        seen_pkeys: set[str] = set()
+        for pn in pts_sorted:
+            pk = str(pn.get("norm_clause_key") or "").strip().lower()
+            if pn.get("ambiguous_point") or pk in seen_pkeys:
+                return None
+            seen_pkeys.add(pk)
         for prev_n, cur_n in zip(pts_sorted, pts_sorted[1:]):
             if prev_n["char_end"] > cur_n["char_start"] or content[prev_n["char_end"]:cur_n["char_start"]].strip():
                 return None
@@ -867,10 +998,10 @@ def _current_clause_text(chunk: dict) -> str:
         if (m_cls := re.search(r"(?:^|\.)khoan_(\d+)$", key)):
             replaced_clauses.add(m_cls[1])
         elif (m_cp := re.search(r"(?:^|\.)khoan_(\d+)\.diem_([a-z0-9đ]+)$", key)):
-            lbl = _strip_accents_upper(m_cp[2]).lower()
+            lbl = _norm_point_token(m_cp[2])
             replaced_points_by_clause.setdefault(m_cp[1], set()).add(lbl)
         elif (m_pt := re.search(r"(?:^|\.)diem_([a-z0-9đ]+)$", key)):
-            replaced_direct_points.add(_strip_accents_upper(m_pt[1]).lower())
+            replaced_direct_points.add(_norm_point_token(m_pt[1]))
         else:
             return ""
 
@@ -1219,6 +1350,23 @@ def parse_llm_answer(
         )
         if not ok:
             verification_issues.extend(issues)
+
+        point_context = any(".diem_" in ck for ck in query["clause_keys"]) or any(
+            any("diem_" in k for k in (ch.get("superseded_subclauses") or []) + (ch.get("amends_clause_keys") or []) + (ch.get("ambiguous_clause_keys") or []))
+            for ch in sources
+        )
+        claim_pt_refs = _extract_claim_point_refs(claim, allow_bare_point=point_context)
+        if claim_pt_refs:
+            for pt_ref in claim_pt_refs:
+                if not any(_chunk_supports_point_ref(ch, pt_ref) for ch in sources):
+                    verification_issues.append("Điểm/khoản nêu trong câu trả lời không khớp với nguồn trích dẫn.")
+        elif (
+            len(query["clause_keys"]) == 1
+            and ".diem_" in query["clause_keys"][0]
+            and len(query["subqueries"]) == 1
+            and not any(_chunk_supports_point_ref(ch, query["clause_keys"][0]) for ch in sources)
+        ):
+            verification_issues.append("Nguồn trích dẫn không xác minh được điểm được hỏi.")
 
     # Compound applicability + substantive rule query with zero active cited sources
     # may only pass if it states both inactive status and lack of current-rule evidence.

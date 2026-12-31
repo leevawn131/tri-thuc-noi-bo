@@ -13,7 +13,7 @@ _DATE_TEXT_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _CLAUSE_REF_RE = re.compile(
-    r"(?:điểm\s+([a-zđ])\s+)?(?:khoản\s+(\d+)\s+)?(?:Điều\s+(\d+[a-zA-Z]?))",
+    r"(?:điểm\s+([a-zđ])\b\s*,?\s*)?(?:khoản\s+(\d+)\b\s*,?\s*)?(?:Điều\s+(\d+[a-zA-Z]?)\b)",
     flags=re.IGNORECASE,
 )
 _PHRASE_REPLACE_RE = re.compile(
@@ -110,7 +110,7 @@ def _classify_relation_type(sentence: str) -> tuple[str, float, str] | None:
     if re.search(r"\bthay\s+(?:thế\s+)?cụm\s+từ\b", low):
         return "REPLACES_PHRASE", 0.88, "PHRASE"
     if re.search(r"\bthay\s+thế\s+(?:toàn\s+bộ|toàn\s+văn)\b", low) or (
-        re.search(r"\bthay\s+thế\b", low) and not re.search(r"\b(?:điều|khoản|điểm)\s+\d+", low)
+        re.search(r"\bthay\s+thế\b", low) and not re.search(r"\b(?:điều|khoản|điểm)\s+(?:[a-zđ]\b|\d+)", low)
     ):
         return "SUPERSEDES", 0.88, "DOCUMENT"
     if re.search(r"\bbãi\s+bỏ\b", low):

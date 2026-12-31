@@ -263,3 +263,147 @@ def test_respectively_figure_count_mismatch_rejected(reply_body):
         mock_llm_reply=lambda ctx: f"TOM_TAT: {reply_body} {rag._source(ctx, 'd200')} {rag._source(ctx, 'd400')}.",
     )
     assert rag._answer(cap)["answerStatus"] == "INSUFFICIENT_EVIDENCE"
+
+
+def _build_d_dd_corpus(
+    *,
+    amend_label: str = "d",
+    legacy_duplicate_keys: bool = False,
+    unresolvable_ascii_relation: bool = False,
+):
+    docs, sections, nodes, edges = rag._build_full_corpus()
+    body_100 = (
+        "1. Sinh viên được thi lại một lần.\n2. Nộp hồ sơ:\n"
+        "a) Nộp trực tiếp.\nb) Nộp hai bản.\nc) Ký tên.\n"
+        "d) Nộp trước 9 ngày làm việc.\nđ) Gửi bản sao trước 7 ngày làm việc."
+    )
+    sections["d100"][3].update(
+        content=body_100,
+        content_hash=rag._sha(sections["d100"][3]["heading"] + "\n" + body_100),
+    )
+    if unresolvable_ascii_relation:
+        title_310 = "Dieu 1. Sua doi diem d khoan 2 Dieu 4"
+        body_310 = "Sua doi diem d khoan 2 Dieu 4 cua Quyet dinh 100/QD-TEST: nop truoc 5 ngay lam viec tu ngay 01/06/2026."
+        target_path = "Dieu 4 · Khoan 2 · Diem d"
+        target_key = "dieu_4.khoan_2.diem_d"
+    else:
+        title_310 = f"Điều 1. Sửa đổi điểm {amend_label} khoản 2 Điều 4"
+        body_310 = (
+            f"Sửa đổi điểm {amend_label} khoản 2 Điều 4 của Quyết định số 100/QĐ-TEST: "
+            "nộp trước 5 ngày làm việc từ ngày 01/06/2026."
+        )
+        target_path = f"Điều 4 · Khoản 2 · Điểm {amend_label}"
+        target_key = None
+
+    sections["d310"][0].update(
+        heading=title_310,
+        display_heading=title_310,
+        content=body_310,
+        content_hash=rag._sha(title_310 + "\n" + body_310),
+    )
+    with rag._isolated_service_app("processing-service"):
+        from app.services.relation_extractor import extract_relations_from_sections
+        from app.services.structure_analyzer import build_logical_structure_nodes
+
+        nodes["d100"] = build_logical_structure_nodes("d100", 1, sections["d100"])
+        if target_key is None:
+            proposals = extract_relations_from_sections(
+                sections["d310"], own_doc_code="310/QĐ-TEST", own_effective_from="2026-06-01"
+            )
+            prop = next(r for r in proposals if r["relation_type"] == "AMENDS")
+            target_key = prop["target_norm_clause_key"]
+            target_path = prop["target_clause_path"]
+
+    if legacy_duplicate_keys:
+        for n in nodes["d100"]:
+            if n.get("norm_clause_key") == "dieu_4.khoan_2.diem_dd":
+                n["norm_clause_key"] = "dieu_4.khoan_2.diem_d"
+        if not unresolvable_ascii_relation:
+            target_key = "dieu_4.khoan_2.diem_d"
+
+    edge = next(r for r in edges if r["id"] == "r310-d4k2")
+    edge.update(
+        target_norm_clause_key=target_key,
+        target_clause_path=target_path,
+        evidence_excerpt=body_310,
+    )
+    return docs, sections, nodes, edges
+
+
+@pytest.mark.parametrize(("point", "days", "source", "ok"), [
+    ("đ", 7, "d100", True),
+    ("d", 5, "d310", True),
+    ("đ", 5, "d310", False),
+    ("d", 9, "d100", False),
+])
+def test_amend_only_point_d_preserves_point_dd(point, days, source, ok):
+    docs, sections, nodes, edges = _build_d_dd_corpus(amend_label="d")
+    cap = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+        today=date(2026, 6, 1),
+        question=f"Theo điểm {point} khoản 2 Điều 4, cần nộp trước mấy ngày làm việc?",
+        vector_hits=[rag._vec_hit("d310", sections["d310"][0])],
+        mock_llm_reply=lambda ctx: (
+            f"TOM_TAT: Theo điểm {point} khoản 2 Điều 4, cần nộp trước {days} ngày làm việc "
+            f"{rag._source(ctx, source) or '[S1]'}."
+        ),
+    )
+    ans = rag._answer(cap)
+    assert (ans["answerStatus"] == "VERIFIED") is ok, ans["lead"]
+    assert "9 ngày làm việc" not in cap["context"]
+    if point == "đ" and ok:
+        assert "7 ngày làm việc" in cap["context"]
+
+
+def test_legacy_duplicate_diem_d_key_resolves_from_original_labels():
+    docs, sections, nodes, edges = _build_d_dd_corpus(amend_label="đ", legacy_duplicate_keys=True)
+    for point, days, source in (("d", 9, "d100"), ("đ", 5, "d310")):
+        cap = rag._run_rag_with_captured_prompt(
+            repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+            today=date(2026, 6, 1),
+            question=f"Theo điểm {point} khoản 2 Điều 4, cần nộp trước mấy ngày làm việc?",
+            vector_hits=[rag._vec_hit("d310", sections["d310"][0])],
+            mock_llm_reply=lambda ctx, p=point, d=days, s=source: (
+                f"TOM_TAT: Theo điểm {p} khoản 2 Điều 4, cần nộp trước {d} ngày làm việc {rag._source(ctx, s)}."
+            ),
+        )
+        ans = rag._answer(cap)
+        assert ans["answerStatus"] == "VERIFIED", ans["lead"]
+        assert "7 ngày làm việc" not in cap["context"]
+    # Unresolvable ASCII-only legacy relation must fail closed for both d and đ, but preserve b.
+    docs_u, secs_u, nodes_u, edges_u = _build_d_dd_corpus(
+        legacy_duplicate_keys=True, unresolvable_ascii_relation=True
+    )
+    for point, days, source in (("d", 9, "d100"), ("d", 5, "d310"), ("đ", 7, "d100"), ("đ", 5, "d310")):
+        cap_u = rag._run_rag_with_captured_prompt(
+            repo=rag.InMemoryDocumentRepo(docs_u, secs_u, nodes_u, edges_u),
+            today=date(2026, 6, 1),
+            question=f"Theo điểm {point} khoản 2 Điều 4, cần nộp trước mấy ngày làm việc?",
+            vector_hits=[rag._vec_hit("d310", secs_u["d310"][0])],
+            mock_llm_reply=lambda ctx, p=point, d=days, s=source: (
+                f"TOM_TAT: Theo điểm {p} khoản 2 Điều 4, cần nộp trước {d} ngày làm việc "
+                f"{rag._source(ctx, s) or '[S1]'}."
+            ),
+        )
+        assert rag._answer(cap_u)["answerStatus"] == "INSUFFICIENT_EVIDENCE"
+    cap_b = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs_u, secs_u, nodes_u, edges_u),
+        today=date(2026, 6, 1),
+        question="Theo điểm b khoản 2 Điều 4, cần nộp mấy bản?",
+        vector_hits=[rag._vec_hit("d310", secs_u["d310"][0])],
+        mock_llm_reply=lambda ctx: f"TOM_TAT: Theo điểm b khoản 2 Điều 4, nộp hai bản {rag._source(ctx, 'd100')}.",
+    )
+    assert rag._answer(cap_b)["answerStatus"] == "VERIFIED"
+
+
+def test_unaccented_vietnamese_search_preserved():
+    docs, sections, nodes, _ = rag._build_full_corpus()
+    with rag._isolated_service_app("document-service"):
+        from app.services.effective_resolver import select_relevant_primary_sections
+
+        hits = select_relevant_primary_sections(
+            "muc hoc phi tin chi",
+            sections["d100"],
+            structure_nodes=nodes["d100"],
+        )
+    assert hits and hits[0]["stable_section_id"] == "s100-d2"

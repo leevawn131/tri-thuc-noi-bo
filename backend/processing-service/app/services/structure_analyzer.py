@@ -59,6 +59,15 @@ def strip_accents(text: str) -> str:
     return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
 
 
+def normalize_point_token(label: str | None) -> str:
+    s = unicodedata.normalize("NFC", str(label or "")).strip().lower()
+    if not s:
+        return ""
+    if s in {"đ", "dd"}:
+        return "dd"
+    return strip_accents(s).lower()
+
+
 def normalize_doc_code_key(code: str | None) -> str:
     """Canonical ASCII uppercase code for relation lookup (preserves digits, slashes, dashes)."""
     if not code:
@@ -72,10 +81,11 @@ def normalize_doc_code_key(code: str | None) -> str:
 
 
 def normalize_clause_key_from_path(text: str | None) -> str:
-    """Build canonical clause key like 'dieu_4.khoan_2.diem_a' or 'phu_luc_1'."""
+    """Build canonical clause key like 'dieu_4.khoan_2.diem_a' or 'dieu_4.khoan_2.diem_dd'."""
     if not text:
         return ""
-    raw = strip_accents(str(text)).lower()
+    raw_nfc = unicodedata.normalize("NFC", str(text)).lower()
+    raw = strip_accents(raw_nfc).lower()
     parts: list[str] = []
     m_app = re.search(r"phu\s+luc\s*([ivxlc0-9a-z]+)?", raw)
     if m_app and not re.search(r"dieu\s+\d+", raw):
@@ -87,9 +97,9 @@ def normalize_clause_key_from_path(text: str | None) -> str:
     m_cls = re.search(r"khoan\s+(\d+)", raw)
     if m_cls:
         parts.append(f"khoan_{m_cls.group(1)}")
-    m_pt = re.search(r"diem\s+([a-z])(?:\b|\)|\.|,)", raw)
+    m_pt = re.search(r"\b[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)", raw_nfc)
     if m_pt:
-        parts.append(f"diem_{m_pt.group(1)}")
+        parts.append(f"diem_{normalize_point_token(m_pt.group(1))}")
     if parts:
         return ".".join(parts)
     m_sec = re.search(r"muc\s+([ivxlc0-9]+)", raw)
@@ -575,8 +585,8 @@ def build_logical_structure_nodes(
                     m_pt = _POINT_RE.match(ln_clean)
                     if m_pt and active_clause_num and active_clause_id:
                         pt_lbl = m_pt.group(1).lower()
-                        pt_ascii = strip_accents(pt_lbl).lower()
-                        pt_key = f"{cur_art_key}.khoan_{active_clause_num}.diem_{pt_ascii}"
+                        pt_tok = normalize_point_token(pt_lbl)
+                        pt_key = f"{cur_art_key}.khoan_{active_clause_num}.diem_{pt_tok}"
                         pt_path = f"{cur_art_key.replace('dieu_', 'Điều ')} · Khoản {active_clause_num} · Điểm {pt_lbl}"
                         p_node = _add_node(
                             node_type="POINT",

@@ -1177,12 +1177,21 @@ class DocumentRepository:
                 art_part = ck_low.split(".")[0].replace("dieu_", "Điều ").replace("phu_luc_", "Phụ lục ")
                 art_like = f"%{_esc(art_part)}%"
                 if has_struct and ck_low:
-                    or_parts.append("sn.norm_clause_key = %s")
-                    match_params.append(ck_low)
-                    or_parts.append("sn.norm_clause_key LIKE %s ESCAPE '\\'")
-                    match_params.append(f"{_esc(ck_low)}.%")
-                    score_parts.append("(CASE WHEN sn.norm_clause_key = %s THEN 35 WHEN sn.norm_clause_key LIKE %s ESCAPE '\\' THEN 22 ELSE 0 END)")
-                    score_params.extend([ck_low, f"{_esc(ck_low)}.%"])
+                    if ck_low.endswith(".diem_dd"):
+                        legacy_ck = ck_low[:-1]
+                        or_parts.append("sn.norm_clause_key IN (%s, %s)")
+                        match_params.extend([ck_low, legacy_ck])
+                        or_parts.append("sn.norm_clause_key LIKE %s ESCAPE '\\'")
+                        match_params.append(f"{_esc(ck_low)}.%")
+                        score_parts.append("(CASE WHEN sn.norm_clause_key = %s THEN 35 WHEN sn.norm_clause_key = %s THEN 18 WHEN sn.norm_clause_key LIKE %s ESCAPE '\\' THEN 22 ELSE 0 END)")
+                        score_params.extend([ck_low, legacy_ck, f"{_esc(ck_low)}.%"])
+                    else:
+                        or_parts.append("sn.norm_clause_key = %s")
+                        match_params.append(ck_low)
+                        or_parts.append("sn.norm_clause_key LIKE %s ESCAPE '\\'")
+                        match_params.append(f"{_esc(ck_low)}.%")
+                        score_parts.append("(CASE WHEN sn.norm_clause_key = %s THEN 35 WHEN sn.norm_clause_key LIKE %s ESCAPE '\\' THEN 22 ELSE 0 END)")
+                        score_params.extend([ck_low, f"{_esc(ck_low)}.%"])
                 or_parts.append("s.heading ILIKE %s ESCAPE '\\'")
                 match_params.append(art_like)
                 or_parts.append("s.content ILIKE %s ESCAPE '\\'")

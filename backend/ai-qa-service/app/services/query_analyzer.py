@@ -10,7 +10,15 @@ _CODE_RE = re.compile(
     r"\b(\d{1,5}[A-Za-z]?\s*/\s*[A-ZĐÂĂÊÔƠƯ][A-ZĐÂĂÊÔƠƯ0-9._-]*(?:\s*-\s*[A-ZĐÂĂÊÔƠƯ0-9._-]+)*)\b"
 )
 _CLAUSE_RE = re.compile(
-    r"(?:điểm\s+([a-zđ])\s+)?(?:khoản\s+(\d+)\s+)?(?:điều\s+(\d+[a-z]?))",
+    r"(?:[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)\s*,?\s*)?"
+    r"(?:kho[aảàáãạ]n\s+(\d+)\b\s*,?\s*)?"
+    r"(?:[dđ]i[eêèéẻẽẹểềếễệ]u\s+(\d+[a-z]?)\b)",
+    flags=re.IGNORECASE,
+)
+_CLAUSE_TOP_DOWN_RE = re.compile(
+    r"\b[dđ]i[eêèéẻẽẹểềếễệ]u\s+(\d+[a-z]?)\b"
+    r"(?:\s*[·.,/-]?\s*kho[aảàáãạ]n\s+(\d+)\b)?"
+    r"(?:\s*[·.,/-]?\s*[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$))?",
     flags=re.IGNORECASE,
 )
 _DMY_DATE_RE = re.compile(r"(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{4})")
@@ -91,20 +99,42 @@ def extract_query_codes(question: str) -> list[str]:
     return out
 
 
+def normalize_point_token(label: str | None) -> str:
+    s = unicodedata.normalize("NFC", str(label or "")).strip().lower()
+    if not s:
+        return ""
+    if s in {"đ", "dd"}:
+        return "dd"
+    return strip_accents(s).lower()
+
+
 def extract_query_clause_keys(question: str) -> list[str]:
-    keys: list[str] = []
-    for m in _CLAUSE_RE.finditer(question or ""):
+    q_nfc = unicodedata.normalize("NFC", question or "")
+    candidates: list[str] = []
+    for m in _CLAUSE_RE.finditer(q_nfc):
         parts = []
         if m.group(3):
             parts.append(f"dieu_{m.group(3).lower()}")
         if m.group(2):
             parts.append(f"khoan_{m.group(2)}")
         if m.group(1):
-            parts.append(f"diem_{strip_accents(m.group(1)).lower()}")
+            parts.append(f"diem_{normalize_point_token(m.group(1))}")
         key = ".".join(parts)
-        if key and key not in keys:
-            keys.append(key)
-    return keys
+        if key and key not in candidates:
+            candidates.append(key)
+    for m in _CLAUSE_TOP_DOWN_RE.finditer(q_nfc):
+        parts = []
+        if m.group(1):
+            parts.append(f"dieu_{m.group(1).lower()}")
+        if m.group(2):
+            parts.append(f"khoan_{m.group(2)}")
+        if m.group(3):
+            parts.append(f"diem_{normalize_point_token(m.group(3))}")
+        key = ".".join(parts)
+        if key and key not in candidates:
+            candidates.append(key)
+    # Drop shorter ancestor keys shadowed by a more specific key parsed from the same clause mention.
+    return [k for k in candidates if not any(other.startswith(f"{k}.") for other in candidates)]
 
 
 def split_subqueries(question: str) -> list[str]:

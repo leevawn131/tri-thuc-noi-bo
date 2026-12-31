@@ -8,6 +8,8 @@ from app.services.relation_service import (
     EFFECTIVE_IMPACT_TYPES,
     normalize_clause_key,
     normalize_doc_code_key,
+    normalize_point_token,
+    resolve_legacy_clause_key,
     strip_accents,
 )
 
@@ -37,12 +39,60 @@ def is_resolved_impact(rel: dict[str, Any]) -> bool:
     )
 
 
+def resolve_relation_clause_key(
+    rel: dict[str, Any],
+    source_section_texts: list[str] | None = None,
+) -> tuple[str, bool]:
+    return resolve_legacy_clause_key(
+        rel.get("target_norm_clause_key"),
+        rel.get("target_clause_path"),
+        rel.get("evidence_excerpt"),
+        *(source_section_texts or []),
+    )
+
+
+def canonicalize_structure_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Canonicalize legacy 'diem_d' point nodes using original Unicode labels/paths."""
+    out: list[dict[str, Any]] = []
+    for raw in nodes or []:
+        n = dict(raw)
+        key = str(n.get("norm_clause_key") or "").strip().lower()
+        if key == "diem_d" or key.endswith(".diem_d"):
+            canon, ambig = resolve_legacy_clause_key(
+                key,
+                n.get("raw_heading"),
+                n.get("ordinal_label"),
+                n.get("display_label"),
+                n.get("clause_path"),
+            )
+            n["norm_clause_key"] = canon
+            if ambig:
+                n["ambiguous_point"] = True
+        out.append(n)
+
+    # Disambiguate a short ASCII heading like "d) Ky ten." when it is the unique
+    # unresolved point under its clause/section (e.g. sibling "đ)" resolved to diem_dd).
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for n in out:
+        if n.get("ambiguous_point"):
+            sid = str(n.get("stable_section_id") or "")
+            nk = str(n.get("norm_clause_key") or "")
+            groups.setdefault((sid, nk), []).append(n)
+    for grp in groups.values():
+        if len(grp) == 1:
+            n = grp[0]
+            head = (n.get("raw_heading") or n.get("ordinal_label") or n.get("display_label") or "").strip()
+            if re.match(r"^(?:điểm\s+d[.):]?|\(d\)|d[.)])(?=\s|$)", head, flags=re.IGNORECASE):
+                n.pop("ambiguous_point", None)
+    return out
+
+
 def amendment_key(rel: dict[str, Any]) -> str:
     if rel.get("target_scope") not in {"CLAUSE", "PHRASE"}:
         return ""
     if rel.get("relation_type") not in {"AMENDS", "SUPPLEMENTS", "REPEALS", "REPLACES_PHRASE", "CORRIGENDUM"}:
         return ""
-    return rel.get("target_norm_clause_key") or normalize_clause_key(rel.get("target_clause_path"))
+    return resolve_relation_clause_key(rel)[0]
 
 
 def _rel_is_effective_at(rel: dict[str, Any], source_doc: dict[str, Any] | None, as_of: date) -> bool:
@@ -212,7 +262,7 @@ def resolve_effective_state(
                             }
                         )
             else:
-                tgt_ck = rel.get("target_norm_clause_key") or normalize_clause_key(rel.get("target_clause_path"))
+                tgt_ck, tgt_ambig = resolve_relation_clause_key(rel)
                 if is_future:
                     if src_allowed:
                         future_clause_changes.append(
@@ -221,6 +271,7 @@ def resolve_effective_state(
                                 "relation_type": r_type,
                                 "target_clause_key": tgt_ck or None,
                                 "target_clause_path": rel.get("target_clause_path"),
+                                "ambiguous_target_point": tgt_ambig,
                                 "by_document_id": src_id,
                                 "by_document_code": src_doc.get("document_code"),
                                 "by_title": src_doc.get("title"),
@@ -234,7 +285,10 @@ def resolve_effective_state(
                         )
                 else:
                     if not src_allowed:
-                        withheld_restricted_clauses.append(tgt_ck or "*")
+                        if tgt_ambig and tgt_ck.endswith("diem_d"):
+                            withheld_restricted_clauses.extend([tgt_ck, f"{tgt_ck}d"])
+                        else:
+                            withheld_restricted_clauses.append(tgt_ck or "*")
                     else:
                         active_clause_changes.append(
                             {
@@ -242,6 +296,7 @@ def resolve_effective_state(
                                 "relation_type": r_type,
                                 "target_clause_key": tgt_ck or None,
                                 "target_clause_path": rel.get("target_clause_path"),
+                                "ambiguous_target_point": tgt_ambig,
                                 "by_document_id": src_id,
                                 "by_document_code": src_doc.get("document_code"),
                                 "by_title": src_doc.get("title"),
@@ -475,7 +530,7 @@ def select_relevant_primary_sections(
         return [] if require_positive_match else primary[:limit]
 
     nodes_by_sec: dict[str, list[dict[str, Any]]] = {}
-    for n in structure_nodes or []:
+    for n in canonicalize_structure_nodes(structure_nodes or []):
         sid = n.get("stable_section_id")
         if sid:
             nodes_by_sec.setdefault(str(sid), []).append(n)
@@ -499,7 +554,7 @@ def select_relevant_primary_sections(
         if m.group(2):
             parts.append(f"khoan_{m.group(2)}")
         if m.group(1):
-            parts.append(f"diem_{strip_accents(m.group(1)).lower()}")
+            parts.append(f"diem_{normalize_point_token(m.group(1))}")
         if parts:
             q_clause_keys.add(".".join(parts))
 

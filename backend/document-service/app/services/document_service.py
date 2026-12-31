@@ -53,9 +53,11 @@ from app.schemas.document import (
 )
 from app.services.effective_resolver import (
     amendment_key,
+    canonicalize_structure_nodes,
     classify_section_against_changes,
     is_resolved_impact,
     resolve_effective_state,
+    resolve_relation_clause_key,
     section_clause_keys,
     select_relevant_primary_sections,
     topic_conflict_key,
@@ -64,6 +66,7 @@ from app.services.relation_service import (
     EFFECTIVE_IMPACT_TYPES,
     detect_supersede_cycle,
     evidence_hash,
+    extract_explicit_vietnamese_point,
     filter_relations_for_user,
     normalize_clause_key,
     normalize_doc_code_key,
@@ -1437,7 +1440,9 @@ class DocumentService:
             if doc_id not in nodes_cache:
                 if hasattr(self.repo, "get_structure_nodes"):
                     try:
-                        nodes_cache[doc_id] = self.repo.get_structure_nodes(doc_id) or []
+                        nodes_cache[doc_id] = canonicalize_structure_nodes(
+                            self.repo.get_structure_nodes(doc_id) or []
+                        )
                     except Exception:
                         nodes_cache[doc_id] = []
                 else:
@@ -1462,16 +1467,19 @@ class DocumentService:
         def _section_structure_spans(doc_id: str, sec_id: str | None) -> list[dict[str, Any]]:
             if not sec_id:
                 return []
-            return [
-                {
+            spans: list[dict[str, Any]] = []
+            for n in (_nodes_by_section(doc_id).get(str(sec_id)) or []):
+                item = {
                     "node_type": n.get("node_type"),
                     "norm_clause_key": n.get("norm_clause_key"),
                     "raw_heading": n.get("raw_heading"),
                     "char_start": n.get("char_start"),
                     "char_end": n.get("char_end"),
                 }
-                for n in (_nodes_by_section(doc_id).get(str(sec_id)) or [])
-            ]
+                if n.get("ambiguous_point"):
+                    item["ambiguous_point"] = True
+                spans.append(item)
+            return spans
 
         req_norm_codes = {
             normalize_doc_code_key(c) for c in (payload.norm_codes or []) if c and str(c).strip()
@@ -1581,6 +1589,8 @@ class DocumentService:
                 "condition_note": condition_note,
                 "audience_scope": audience_scope,
                 "superseded_subclauses": list(superseded_subclauses or []),
+                "amends_clause_keys": [],
+                "ambiguous_clause_keys": [],
                 "structure_nodes": _section_structure_spans(doc_id, sec_id),
             }
 
@@ -1736,6 +1746,8 @@ class DocumentService:
                     "evidence_role": ev_role,
                     "is_mandatory_effect": ev_role == "FUTURE_PENDING",
                     "superseded_subclauses": [],
+                    "amends_clause_keys": [],
+                    "ambiguous_clause_keys": [],
                     "structure_nodes": _section_structure_spans(cand.document_id, resolved_sec_id),
                 }
             )
@@ -1988,6 +2000,42 @@ class DocumentService:
                     anchor = (src, str(rel["source_stable_section_id"]))
                     by_anchor.setdefault(anchor, []).append(rel)
 
+                def _clause_has_dd_point(sec: dict[str, Any], clause_prefix: str, sec_nodes: list[dict[str, Any]]) -> bool:
+                    dd_key = f"{clause_prefix}diem_dd"
+                    d_key = f"{clause_prefix}diem_d"
+                    for n in sec_nodes:
+                        nk = str(n.get("norm_clause_key") or "").strip().lower()
+                        if nk == dd_key or (nk == d_key and n.get("ambiguous_point")):
+                            return True
+                    body = sec.get("content") or ""
+                    return bool(re.search(r"(?:^|(?<=[.;:!?\n])\s*)[ \t]*(?:điểm\s+đ[.):]?|\(đ\)|đ[.)])(?=\s|$)", body, flags=re.I | re.M))
+
+                def _resolve_change_against_source(hc: dict[str, Any], base_sec: dict[str, Any], base_nodes: list[dict[str, Any]]) -> None:
+                    ck = str(hc.get("target_clause_key") or "").strip().lower()
+                    if not (hc.get("ambiguous_target_point") and (ck == "diem_d" or ck.endswith(".diem_d"))):
+                        return
+                    rel_id = hc.get("relation_id")
+                    matched_rel = next((rr for rr in rels if rr.get("id") == rel_id), None) if rel_id else None
+                    pref_sid = str(matched_rel.get("source_stable_section_id")) if (matched_rel and matched_rel.get("source_stable_section_id")) else None
+                    src_secs = _get_doc_sections(hc["by_document_id"])
+                    if pref_sid:
+                        src_secs = sorted(
+                            src_secs,
+                            key=lambda s: 0 if str(s.get("stable_section_id") or s.get("id")) == pref_sid else 1,
+                        )
+                    for s in src_secs:
+                        pt = extract_explicit_vietnamese_point(f"{s.get('heading') or ''}\n{s.get('content') or ''}")
+                        if pt == "dd":
+                            hc["target_clause_key"] = f"{ck[:-6]}diem_dd"
+                            hc["ambiguous_target_point"] = False
+                            return
+                        if pt == "d":
+                            hc["target_clause_key"] = ck
+                            hc["ambiguous_target_point"] = False
+                            return
+                    if not _clause_has_dd_point(base_sec, ck[:-6], base_nodes):
+                        hc["ambiguous_target_point"] = False
+
                 def _base_sections(item: dict[str, Any], path: tuple[str, ...] = ()) -> list[dict[str, Any]]:
                     did = item["document_id"]
                     if did in path or len(path) > 6 or did in unanchored:
@@ -2004,7 +2052,15 @@ class DocumentService:
                             return []
                         if not _is_doc_eligible(target)[0] and not state["superseded_by"]:
                             return []
-                        key = amendment_key(edge)
+                        src_sec_texts = [
+                            f"{s.get('heading') or ''}\n{s.get('content') or ''}"
+                            for s in _get_doc_sections(did)
+                            if str(s.get("stable_section_id") or s.get("id")) == str(item["section_id"])
+                        ]
+                        key, is_ambig = resolve_relation_clause_key(edge, source_section_texts=src_sec_texts)
+                        match_changes = [{"target_clause_key": key}]
+                        if is_ambig and (key == "diem_d" or key.endswith(".diem_d")):
+                            match_changes.append({"target_clause_key": f"{key}d"})
                         matches = []
                         target_nodes = _nodes_by_section(target_id)
                         for sec in _get_doc_sections(target_id):
@@ -2012,7 +2068,7 @@ class DocumentService:
                                     or not (sec.get("content") or "").strip()):
                                 continue
                             match, _ = classify_section_against_changes(
-                                sec, [{"target_clause_key": key}], structure_nodes_by_section=target_nodes,
+                                sec, match_changes, structure_nodes_by_section=target_nodes,
                             )
                             if match != "UNAFFECTED":
                                 base = _build_verified_from_section(
@@ -2104,17 +2160,23 @@ class DocumentService:
                     # 2. Clause-level active amendments (exact/REPLACED vs sub-clause/PARTIAL)
                     active_changes = st.get("active_clause_changes") or []
                     if active_changes:
+                        vid_nodes = _nodes_by_section(vid)
                         cls_status, hit_changes = classify_section_against_changes(
                             v,
                             active_changes,
-                            structure_nodes_by_section=_nodes_by_section(vid),
+                            structure_nodes_by_section=vid_nodes,
                         )
                         if cls_status in {"REPLACED", "PARTIAL"}:
                             if any(hc.get("withheld_restricted") for hc in hit_changes):
                                 dropped.append({"document_id": vid, "reason": "SUPERSEDED_BY_RESTRICTED_DOC"})
                                 continue
+                            v_sec_nodes = vid_nodes.get(str(v.get("section_id") or "")) or []
+                            for hc in hit_changes:
+                                _resolve_change_against_source(hc, v, v_sec_nodes)
                             am_chunks: list[dict[str, Any]] = []
                             missing_any = False
+                            superseded_keys: list[str] = []
+                            ambiguous_keys: list[str] = []
                             for hc in hit_changes:
                                 ac, aw, am = _materialize_amendment_chain(
                                     hc["by_document_id"],
@@ -2136,6 +2198,22 @@ class DocumentService:
                                         "MISSING_AMENDING_SECTION",
                                         f"Văn bản sửa đổi {hc.get('by_document_code') or ''} chưa có đoạn văn bản gốc đầy đủ để xác nhận.",
                                     )
+                                ck = str(hc.get("target_clause_key") or "").strip().lower()
+                                if ck:
+                                    if hc.get("ambiguous_target_point") and (ck == "diem_d" or ck.endswith(".diem_d")):
+                                        pair = [ck, f"{ck}d"]
+                                        superseded_keys.extend(pair)
+                                        ambiguous_keys.extend(pair)
+                                        for ac_item in ac:
+                                            ac_item["ambiguous_clause_keys"] = sorted(
+                                                set((ac_item.get("ambiguous_clause_keys") or []) + pair)
+                                            )
+                                    else:
+                                        superseded_keys.append(ck)
+                                        for ac_item in ac:
+                                            ac_item["amends_clause_keys"] = sorted(
+                                                set((ac_item.get("amends_clause_keys") or []) + [ck])
+                                            )
                                 am_chunks.extend(ac)
                             else:
                                 materialized_extra.extend(am_chunks)
@@ -2157,9 +2235,9 @@ class DocumentService:
                                     # PARTIAL (e.g. Điều 4 khoản 2 amended, Điều 4 khoản 1 still valid!)
                                     v["evidence_role"] = "HISTORICAL_BASE" if is_history_mode else "PARTIAL_BASE"
                                     v["is_mandatory_effect"] = True
-                                    v["superseded_subclauses"] = [
-                                        hc.get("target_clause_key") for hc in hit_changes if hc.get("target_clause_key")
-                                    ]
+                                    v["superseded_subclauses"] = sorted(set(superseded_keys))
+                                    if ambiguous_keys:
+                                        v["ambiguous_clause_keys"] = sorted(set(ambiguous_keys))
                                     filtered_verified.append(v)
                             continue
                     filtered_verified.append(v)
@@ -2191,6 +2269,16 @@ class DocumentService:
                             existing["superseded_subclauses"] = sorted(
                                 set((existing.get("superseded_subclauses") or []) + extra["superseded_subclauses"])
                             )
+                        if extra.get("amends_clause_keys"):
+                            existing["amends_clause_keys"] = sorted(
+                                set((existing.get("amends_clause_keys") or []) + extra["amends_clause_keys"])
+                            )
+                        if extra.get("ambiguous_clause_keys"):
+                            existing["ambiguous_clause_keys"] = sorted(
+                                set((existing.get("ambiguous_clause_keys") or []) + extra["ambiguous_clause_keys"])
+                            )
+                        if extra.get("structure_nodes") and not existing.get("structure_nodes"):
+                            existing["structure_nodes"] = extra["structure_nodes"]
                         continue
                     by_merge_key[mk] = extra
                     final_verified.append(extra)
@@ -2715,12 +2803,19 @@ class DocumentService:
                     exact_match = True
                 elif nc and nc in doc_code_norm:
                     lex_score += 20.0
+            raw_unicode = unicodedata.normalize("NFC", f"{h.get('heading') or ''}\n{h.get('content') or ''}").lower()
             for ck in payload.clause_keys:
                 if ck and normalize_clause_key(h.get("heading") or "") == ck:
                     lex_score += 30.0
                     exact_match = True
                 elif ck and ck.split(".")[0].replace("dieu_", "dieu ") in content_ascii:
                     lex_score += 10.0
+                if ck and ck.endswith(".diem_dd"):
+                    if re.search(r"(?:^|(?<=[.;:!?\n])\s*)[ \t]*(?:điểm\s+đ[.):]?|\(đ\)|đ[.)])(?=\s|$)", raw_unicode, flags=re.M) or re.search(r"\bđiểm\s+đ(?=\b|[).,:;]|$)", raw_unicode):
+                        lex_score += 8.0
+                elif ck and ck.endswith(".diem_d"):
+                    if re.search(r"(?:^|(?<=[.;:!?\n])\s*)[ \t]*(?:điểm\s+d[.):]?|\(d\)|d[.)])(?=\s|$)", raw_unicode, flags=re.M) or re.search(r"\bđiểm\s+d(?=\b|[).,:;]|$)", raw_unicode):
+                        lex_score += 8.0
             for tok in q_tokens:
                 if tok in title_ascii:
                     lex_score += 3.0

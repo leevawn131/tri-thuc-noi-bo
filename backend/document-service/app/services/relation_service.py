@@ -17,6 +17,71 @@ def strip_accents(text: str) -> str:
     return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
 
 
+def normalize_point_token(label: str | None) -> str:
+    s = unicodedata.normalize("NFC", str(label or "")).strip().lower()
+    if not s:
+        return ""
+    if s in {"đ", "dd"}:
+        return "dd"
+    return strip_accents(s).lower()
+
+
+_POINT_KEY_RE = re.compile(r"\b[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)")
+_POINT_LINE_HEAD_RE = re.compile(
+    r"^\s*(?:điểm\s+([dđ])[.):]?|\(([dđ])\)|([dđ])[.)])(?=\s|$)",
+    flags=re.IGNORECASE,
+)
+
+
+def _has_vn_diacritics(text: str) -> bool:
+    return any(ch != strip_accents(ch) for ch in text)
+
+
+def extract_explicit_vietnamese_point(text: str | None) -> str | None:
+    """Resolve explicit 'd' vs 'đ' from original Vietnamese Unicode text; None if ambiguous ASCII."""
+    if not text:
+        return None
+    nfc = unicodedata.normalize("NFC", str(text))
+    m_head = _POINT_LINE_HEAD_RE.match(nfc)
+    if m_head:
+        lbl = (m_head.group(1) or m_head.group(2) or m_head.group(3)).lower()
+        if lbl == "đ":
+            return "dd"
+        if _has_vn_diacritics(nfc):
+            return "d"
+    low = nfc.lower()
+    hits = [m.group(1) for m in _POINT_KEY_RE.finditer(low) if m.group(1) in {"d", "đ"}]
+    if not hits:
+        return None
+    unique = set(hits)
+    if unique == {"đ"}:
+        return "dd"
+    if unique == {"d"} and (_has_vn_diacritics(nfc) or re.search(r"\b[đĐ]i[ểỂ]m\s+[dD]\b", nfc)):
+        return "d"
+    return None
+
+
+def resolve_legacy_clause_key(stored_key: str | None, *original_texts: str | None) -> tuple[str, bool]:
+    """Return (canonical_clause_key, is_ambiguous_d_dd) compatible with legacy 'diem_d' keys."""
+    sk = (stored_key or "").strip().lower()
+    if not sk:
+        for txt in original_texts:
+            cand = normalize_clause_key(txt)
+            if cand:
+                sk = cand
+                break
+    if sk != "diem_d" and not sk.endswith(".diem_d"):
+        return sk, False
+    prefix = sk[:-6]
+    for txt in original_texts:
+        pt = extract_explicit_vietnamese_point(txt)
+        if pt == "dd":
+            return f"{prefix}diem_dd", False
+        if pt == "d":
+            return f"{prefix}diem_d", False
+    return sk, True
+
+
 def normalize_doc_code_key(code: str | None) -> str:
     if not code:
         return ""
@@ -31,7 +96,8 @@ def normalize_doc_code_key(code: str | None) -> str:
 def normalize_clause_key(text: str | None) -> str:
     if not text:
         return ""
-    raw = strip_accents(str(text)).lower()
+    raw_nfc = unicodedata.normalize("NFC", str(text)).lower()
+    raw = strip_accents(raw_nfc).lower()
     parts: list[str] = []
     m_app = re.search(r"phu\s+luc\s*([ivxlc0-9a-z]+)?", raw)
     if m_app and not re.search(r"dieu\s+\d+", raw):
@@ -42,9 +108,9 @@ def normalize_clause_key(text: str | None) -> str:
     m_cls = re.search(r"khoan\s+(\d+)", raw)
     if m_cls:
         parts.append(f"khoan_{m_cls.group(1)}")
-    m_pt = re.search(r"diem\s+([a-z])(?:\b|\)|\.|,)", raw)
+    m_pt = _POINT_KEY_RE.search(raw_nfc)
     if m_pt:
-        parts.append(f"diem_{m_pt.group(1)}")
+        parts.append(f"diem_{normalize_point_token(m_pt.group(1))}")
     return ".".join(parts)
 
 
