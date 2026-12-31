@@ -202,7 +202,7 @@ def detect_ambiguous_academic_question(question: str, verified_chunks: list[dict
 
 
 def _build_citation_from_chunk(ch: dict[str, Any], *, refined_row: int | None = None, refined_excerpt: str | None = None) -> dict[str, Any]:
-    excerpt = (refined_excerpt or ch.get("content") or "").strip()
+    excerpt = (refined_excerpt or _current_clause_text(ch)).strip()
     preview_slice = excerpt[:110].strip()
     location = ch.get("location") or ""
     sheet_name = ch.get("sheet_name")
@@ -261,6 +261,7 @@ _QUANT_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 _DATE_PATTERN = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b")
+_AMOUNT_PATTERN = re.compile(r"(?<![\d.,])\d{1,3}(?:[.,]\d{3})+(?!\d)|\b\d{5,}\b")
 _DOC_CODE_PATTERN = re.compile(r"\b(\d{1,5}[A-Z]?/[A-ZĐÂĂÊÔƠƯ]{2,}(?:-[A-ZĐÂĂÊÔƠƯ0-9]{2,})*)\b")
 
 
@@ -337,9 +338,8 @@ def _claim_supported_by_source(
 
     # Fees can be quoted without the currency suffix. Do not let a bare
     # thousands-formatted number bypass the exact unit checks above.
-    amounts = r"(?<![\d.,])\d{1,3}(?:[.,]\d{3})+(?!\d)|\b\d{5,}\b"
-    source_numbers = {re.sub(r"[.,]", "", n) for n in re.findall(amounts, source_content)}
-    for number in re.findall(amounts, claim_text):
+    source_numbers = {re.sub(r"[.,]", "", n) for n in _AMOUNT_PATTERN.findall(source_content)}
+    for number in _AMOUNT_PATTERN.findall(claim_text):
         if re.sub(r"[.,]", "", number) not in source_numbers:
             issues.append(f"Số liệu '{number}' không có trong nguồn trích dẫn.")
 
@@ -524,7 +524,7 @@ def build_rag_prompts(
         context_blocks.append(
             f"[S{idx}] Tài liệu: {ch['doc_title']} ({ver_note}){code_note} | Vai trò: {role_label} | Loại nguồn: {ch.get('source_kind', 'EXTRACTED_TEXT')} | Vị trí: {ch['location']}{clause_note}{eff_note}{meta_line}\n"
             f"Tiêu đề mục: {ch['heading']}\n"
-            f"Nội dung:\n{ch['content']}"
+            f"Nội dung:\n{_current_clause_text(ch)}"
         )
     context_text = "\n\n---\n\n".join(context_blocks)
     missing_block = ""
@@ -557,25 +557,46 @@ _VALIDITY_PREDICATE = re.compile(
     r"|(?P<active>CHUA HET (?:HAN|HIEU LUC)|(?:DA |DANG |HIEN |VAN )?(?:CON HIEU LUC|CO HIEU LUC|(?:DUOC )?AP DUNG)))\b"
 )
 _DATE_ROLE = re.compile(
-    r"\b(KY|BAN HANH|(?:CO )?HIEU LUC (?:KE )?TU|AP DUNG (?:KE )?TU|HIEU LUC DEN|HET HAN)"
-    r"(?: VAO)?(?: NGAY)? (\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{2}-\d{2})\b"
+    r"\b(KY|BAN HANH|(?:CO )?HIEU LUC (?:KE )?TU|(?:AP DUNG|THI HANH) (?:KE )?TU"
+    r"|NGAY (?:BAT DAU )?(?:AP DUNG|(?:CO )?HIEU LUC)|HIEU LUC DEN|HET HAN)"
+    r"(?: VAO| LA)?[: ]+(?:NGAY )?(\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{2}-\d{2})\b"
 )
+
+
+def _date_roles(text: str) -> list[tuple[str, str]]:
+    roles = []
+    for label, value in _DATE_ROLE.findall(text):
+        if label in {"KY", "BAN HANH"}:
+            field = "issued_date"
+        elif label in {"HIEU LUC DEN", "HET HAN"}:
+            field = "effective_to"
+        else:
+            field = "effective_from"
+        roles.append((field, value))
+    return roles
+
+
+def _validity_predicates(text: str, *, applicability: bool) -> set[str]:
+    predicates = set()
+    for match in _VALIDITY_PREDICATE.finditer(text):
+        phrase = match.group()
+        if phrase in {"AP DUNG", "DUOC AP DUNG", "CO HIEU LUC"}:
+            if text[match.end():].startswith((" TU ", " KE TU ")) or text[:match.start()].endswith(
+                ("NGAY ", "NGAY BAT DAU ")
+            ):
+                continue
+            if not applicability and phrase in {"AP DUNG", "DUOC AP DUNG"}:
+                continue
+        predicates.add(match.lastgroup)
+    return predicates
 
 
 def _validity_issues(
     claim: str, sources: list[dict], as_of: str | None, *, applicability: bool,
 ) -> list[str]:
     text = " ".join(_strip_accents_upper(claim).split())
-    predicates = set()
-    for match in _VALIDITY_PREDICATE.finditer(text):
-        phrase = match.group()
-        if phrase in {"AP DUNG", "DUOC AP DUNG", "CO HIEU LUC"}:
-            if text[match.end():].startswith((" TU ", " KE TU ")):
-                continue
-            if not applicability and phrase in {"AP DUNG", "DUOC AP DUNG"}:
-                continue
-        predicates.add(match.lastgroup)
-    date_roles = list(_DATE_ROLE.finditer(text))
+    date_roles = _date_roles(text)
+    predicates = _validity_predicates(text, applicability=applicability)
     if not predicates and not date_roles:
         if applicability and re.match(r"^(?:CO|KHONG|CHUA|ROI)(?:[.,! ]|$)", text):
             return ["Kết luận chưa nêu rõ trạng thái hiệu lực."]
@@ -586,11 +607,7 @@ def _validity_issues(
         if codes != {_strip_accents_upper(ch["document_code"]) for ch in sources}:
             return ["Kết luận hiệu lực không khớp mã văn bản được trích."]
     for ch in sources:
-        for match in date_roles:
-            label, value = match.groups()
-            field = "issued_date" if label in {"KY", "BAN HANH"} else (
-                "effective_to" if label in {"HIEU LUC DEN", "HET HAN"} else "effective_from"
-            )
+        for field, value in date_roles:
             if not _normalize_date_variants(value).intersection(_normalize_date_variants(ch.get(field))):
                 return ["Ngày ký hoặc mốc hiệu lực không khớp đúng trường của nguồn."]
         if not predicates:
@@ -627,18 +644,35 @@ def _validity_issues(
     return []
 
 
+# A PDF text layer can flatten numbered paragraphs onto the same line.
+# Require a paragraph/sentence boundary, so prices and cross-references such
+# as "theo khoản 2 Điều 4" do not start a new clause.
+_CLAUSE_START = re.compile(
+    r"(?:^|(?<=[.;:!?])\s+)[ \t]*(?:khoản\s+(\d+)[.):]?|\(?(\d+)[.):])(?=\s|$)",
+    re.I | re.M,
+)
+
+
 def _current_clause_text(chunk: dict) -> str:
     """Exclude replaced numbered paragraphs from the facts of a partial base."""
     content = chunk.get("content") or ""
     if chunk.get("evidence_role") != "PARTIAL_BASE":
         return content
-    for key in chunk.get("superseded_subclauses") or []:
-        clause = re.search(r"\.khoan_(\d+)$", key)
-        if clause:
-            content = re.sub(
-                rf"^\s*{clause[1]}[.)]\s+.*?(?=^\s*\d+[.)]\s+|\Z)", "", content, flags=re.M | re.S,
-            )
-    return content
+    replaced = {
+        match[1] for key in chunk.get("superseded_subclauses") or []
+        if (match := re.search(r"(?:^|\.)khoan_(\d+)$", key))
+    }
+    if not replaced:
+        return content
+    markers = [(m.start(), m[1] or m[2]) for m in _CLAUSE_START.finditer(content)]
+    if not replaced.issubset({number for _, number in markers}):
+        return ""  # Cannot safely separate the superseded text.
+    kept = [content[:markers[0][0]]]
+    for i, (start, number) in enumerate(markers):
+        if number not in replaced:
+            end = markers[i + 1][0] if i + 1 < len(markers) else len(content)
+            kept.append(content[start:end])
+    return "\n".join(part.strip() for part in kept if part.strip())
 
 
 def _cited_statements(line: str) -> list[str]:
@@ -649,9 +683,41 @@ def _cited_statements(line: str) -> list[str]:
     return [line[a:b] for a, b in zip(cuts, cuts[1:])]
 
 
+def _comparison_parts(statement: str, days: list[str]) -> list[tuple[str, set[str]]]:
+    """Bind figures to dates within a statement, including one shared citation group."""
+    if not days:
+        return [(statement, set())]
+    mentions = [
+        (m, day) for m in re.finditer(r"\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{2}-\d{2})\b", statement)
+        for day in days if day in _normalize_date_variants(m[0])
+    ]
+
+    def has_figure(text: str) -> bool:
+        return bool(_QUANT_PATTERN.search(text) or _AMOUNT_PATTERN.search(text))
+
+    if len(mentions) == 2:
+        (first, day1), (second, day2) = mentions
+        before = has_figure(statement[:first.start()])
+        after = has_figure(statement[second.end():])
+        if before != after and has_figure(statement[first.end():second.start()]):
+            # "day A: X, day B: Y" or "X on day A, Y on day B".
+            cut = first.end() if before else second.start()
+            return [(statement[:cut], {day1}), (statement[cut:], {day2})]
+    # A range or an ambiguous grouping needs evidence valid on all its dates.
+    return [(statement, {day for _, day in mentions})]
+
+
+def _applies_on(chunk: dict, day: str) -> bool:
+    return (
+        (chunk.get("effective_from") or "") <= day <= (chunk.get("effective_to") or day)
+        and (not chunk.get("applies_before") or day < chunk["applies_before"])
+    )
+
+
 def _applicability_answer(chunks: list[dict], query: dict) -> str | None:
     """Answer a single, identified document's status from authoritative metadata."""
-    if (query["intent"] != "DOC_APPLICABILITY_CHECK" or len(query["subqueries"]) != 1
+    fields = query["requested_dates"]
+    if (query["intent"] != "DOC_APPLICABILITY_CHECK" or (len(query["subqueries"]) != 1 and len(fields) < 2)
             or len({ch["document_id"] for ch in chunks}) != 1):
         return None
     ch = chunks[0]
@@ -662,8 +728,11 @@ def _applicability_answer(chunks: list[dict], query: dict) -> str | None:
         return None
     if query["codes"] and query["codes"] != [normalize_code_key(code)]:
         return None
-    if ch.get("condition_note") or ch.get("audience_scope"):
+    if ch.get("condition_note") or ch.get("audience_scope") or any(not ch.get(k) for k in fields):
         return None
+    if fields == ["issued_date"] and not query["asks_status"]:
+        return f"TOM_TAT: Văn bản {code} ban hành ngày {ch['issued_date']} [S1]."
+    issued = f" ban hành ngày {ch['issued_date']}," if "issued_date" in fields else ""
     status = ch.get("validity_status")
     if status == "UPCOMING" and ch.get("effective_from"):
         conclusion = f"chưa có hiệu lực, áp dụng từ ngày {ch['effective_from']}"
@@ -671,9 +740,11 @@ def _applicability_answer(chunks: list[dict], query: dict) -> str | None:
         conclusion = f"đã có hiệu lực từ ngày {ch['effective_from']}"
     elif status == "EXPIRED" and ch.get("effective_to"):
         conclusion = f"đã hết hiệu lực, ngày cuối áp dụng là {ch['effective_to']}"
+        if "effective_from" in fields:
+            conclusion = f"áp dụng từ ngày {ch['effective_from']}, {conclusion}"
     else:
         return None
-    return f"TOM_TAT: Tại ngày {query['as_of_iso']}, văn bản {code} {conclusion} [S1]."
+    return f"TOM_TAT: Tại ngày {query['as_of_iso']}, văn bản {code}{issued} {conclusion} [S1]."
 
 
 def parse_llm_answer(
@@ -744,24 +815,37 @@ def parse_llm_answer(
     bullets = bullets[: max(1, max_bullets)]
 
     # Verify per-claim [Sn] citations + factual alignment against exact cited chunk!
-    all_claims = [part for line in (lead, *bullets) for part in _cited_statements(line)]
     query = analyze_query(question, as_of_date)
+    all_claims = [part for line in (lead, *bullets) for part in _cited_statements(line)]
     applicability = query["intent"] == "DOC_APPLICABILITY_CHECK"
     verification_issues: list[str] = []
-    if applicability and not _VALIDITY_PREDICATE.search(_strip_accents_upper(" ".join(all_claims))):
-        verification_issues.append("Chưa xác định được trạng thái áp dụng của văn bản.")
+    if applicability:
+        answer = " ".join(_strip_accents_upper(" ".join(all_claims)).split())
+        if query["asks_status"] and not _validity_predicates(answer, applicability=True):
+            verification_issues.append("Chưa xác định được trạng thái áp dụng của văn bản.")
+        if set(query["requested_dates"]) - {field for field, _ in _date_roles(answer)}:
+            verification_issues.append("Thiếu ngày ban hành hoặc ngày bắt đầu áp dụng được hỏi.")
     cited_indices: list[int] = []
 
-    for claim in all_claims:
-        refs = [int(m) for m in _SOURCE_REF_RE.findall(claim)]
+    checks = [
+        (claim, days, _SOURCE_REF_RE.findall(statement))
+        for statement in all_claims
+        for claim, days in _comparison_parts(statement, query["compare_dates"])
+    ]
+    for claim, days, ref_numbers in checks:
+        refs = [int(m) for m in ref_numbers]
         valid_refs = [r for r in refs if 1 <= r <= len(primary_chunks)]
         if not valid_refs or len(valid_refs) != len(refs):
             verification_issues.append(f"Thiếu mã nguồn hợp lệ [S1..S{len(primary_chunks)}] cho kết luận.")
             continue
+        # Scope *all* checks to the evidence in force on this claim's dates.
+        valid_refs = [r for r in valid_refs if all(_applies_on(primary_chunks[r - 1], day) for day in days)]
+        if not valid_refs:
+            verification_issues.append("Mốc so sánh nằm ngoài thời gian áp dụng của điều khoản.")
+            continue
         for r in valid_refs:
             if r not in cited_indices:
                 cited_indices.append(r)
-        # Check every quantitative/date/code fact in this claim against ONLY its own cited chunk(s)!
         sources = [primary_chunks[r - 1] for r in valid_refs]
         verification_issues.extend(_validity_issues(claim, sources, as_of_date, applicability=applicability))
         if applicability and query["codes"] and any(
@@ -776,26 +860,13 @@ def parse_llm_answer(
             if re.search(r"\b(HIEN NAY|HIEN HANH|DANG AP DUNG)\b", _strip_accents_upper(claim)):
                 verification_issues.append("Không dùng điều khoản lịch sử làm quy định hiện hành.")
         cited_text = "\n".join(_current_clause_text(ch) for ch in sources)
-        cited_codes = {
-            str(primary_chunks[r - 1].get("document_code") or "").strip().upper()
-            for r in valid_refs
-            if primary_chunks[r - 1].get("document_code")
-        }
-        cited_ctx_dates: set[str] = set()
-        for day in query.get("compare_dates") or []:
-            if any(
-                (ch.get("effective_from") or "") <= day <= (ch.get("effective_to") or day)
-                and (not ch.get("applies_before") or day < ch["applies_before"])
-                for ch in sources
-            ):
-                cited_ctx_dates.add(day)
-            elif _normalize_date_variants(day) & _extract_claim_facts(claim)["dates"]:
-                verification_issues.append("Mốc so sánh nằm ngoài thời gian áp dụng của điều khoản.")
-
+        if not cited_text.strip():
+            verification_issues.append("Không còn nội dung nguồn để đối chiếu kết luận.")
+        cited_codes = {str(ch["document_code"]).strip().upper() for ch in sources if ch.get("document_code")}
+        cited_ctx_dates = set(days)
         if as_of_date:
             cited_ctx_dates.add(str(as_of_date))
-        for r in valid_refs:
-            ch_r = primary_chunks[r - 1]
+        for ch_r in sources:
             for dk in ("issued_date", "effective_from", "effective_to"):
                 if ch_r.get(dk):
                     cited_ctx_dates.add(str(ch_r[dk]))
@@ -822,7 +893,7 @@ def parse_llm_answer(
                 c0_dates.add(str(c0[dk]))
         ok_fb, fb_issues = _claim_supported_by_source(
             full_claim_text,
-            c0.get("content") or "",
+            _current_clause_text(c0),
             source_doc_codes=c0_codes,
             allowed_context_dates=c0_dates,
         )
@@ -875,7 +946,7 @@ def parse_llm_answer(
         "hideCitationsUi": hide_ui,
         "verificationMeta": {
             "verifiedCitationsCount": len(citations),
-            "checkedClaims": len(all_claims),
+            "checkedClaims": len(checks),
         },
         "badgeLabel": f"Đã xác minh từ {len(citations)} đoạn gốc" + (f" (mốc {as_of_date})" if as_of_date else ""),
         "lead": lead,
@@ -1223,7 +1294,7 @@ class RagOrchestrator:
             min(8, len(query_info["subqueries"]) * 2),
         )
         selected_chunks = filter_relevant_chunks(
-            verified_chunks,
+            [ch for ch in verified_chunks if _current_clause_text(ch).strip()],
             min_threshold=rag_cfg["score_threshold"],
             relative_ratio=rag_cfg["relative_ratio"],
             max_chunks=token_budget_chunks,

@@ -22,6 +22,18 @@ _EFFECTIVE_AS_OF_RE = re.compile(
     r"(?:tính\s+đến(?:\s+ngày)?|tại\s+ngày|vào\s+ngày|áp\s+dụng\s+ngày|thời\s+điểm\s+ngày|còn\s+ngày)\s+(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{4})",
     flags=re.IGNORECASE,
 )
+_WHEN = r"(?:ngay nao|khi nao|bao gio|thoi diem nao|ngay bao nhieu)"
+_DATE_NOUN = r"(?:^|\b(?:cho biet|tra cuu|va|co) )(?:ngay|thoi diem) "
+_DATE_REQUESTS = {
+    "issued_date": re.compile(
+        rf"\b(?:ban hanh|(?<!dang )(?<!hoc )ky) (?:vao |la )?{_WHEN}\b"
+        rf"|{_DATE_NOUN}(?:ban hanh|ky)\b(?! (?:la )?(?:ngay )?\d)"
+    ),
+    "effective_from": re.compile(
+        rf"\b(?:ap dung|(?:co )?hieu luc|thi hanh) (?:(?:ke )?tu |vao |la )?{_WHEN}\b"
+        rf"|{_DATE_NOUN}(?:bat dau )?(?:ap dung|(?:co )?hieu luc)\b(?! (?:la |tu )?(?:ngay )?\d)"
+    ),
+}
 
 
 def strip_accents(text: str) -> str:
@@ -105,7 +117,7 @@ def analyze_query(
     """
     ref_today = today or business_today()
     q_text = (question or "").strip()
-    q_ascii = strip_accents(q_text).lower()
+    q_ascii = " ".join(strip_accents(q_text).lower().split())
 
     # 1. Explicit UI-chosen as_of
     ui_date: date | None = None
@@ -116,23 +128,26 @@ def analyze_query(
             ui_date = None
 
     # 2. Distinguish document identifier date ("ban hành/ký ngày ...") from query validity date!
+    # Parse identifier and comparison dates on the same normalized string so
+    # that spans also line up for mixed ISO and day-first questions.
+    date_text = re.sub(r"\b(\d{4})-(\d{2})-(\d{2})\b", r"\3/\2/\1", q_text)
     doc_id_dates: list[date] = []
     doc_id_spans: list[tuple[int, int]] = []
-    for m in _DOC_ID_DATE_RE.finditer(q_text):
+    for m in _DOC_ID_DATE_RE.finditer(date_text):
         dt = _safe_date(m.group(1), m.group(2), m.group(3))
         if dt:
             doc_id_dates.append(dt)
             doc_id_spans.append((m.start(), m.end()))
 
     query_as_of_dates: list[date] = []
-    for m in _EFFECTIVE_AS_OF_RE.finditer(q_text):
+    for m in _EFFECTIVE_AS_OF_RE.finditer(date_text):
         dt = _safe_date(m.group(1), m.group(2), m.group(3))
         if dt and not any(s <= m.start(1) < e for s, e in doc_id_spans):
             query_as_of_dates.append(dt)
 
     # Leading standalone "Ngày 15/05/2024 học phí..." or bare date outside doc_id_spans
     all_dates_outside_doc_id: list[date] = []
-    for m in _DMY_DATE_RE.finditer(q_text):
+    for m in _DMY_DATE_RE.finditer(date_text):
         if any(s <= m.start() < e for s, e in doc_id_spans):
             continue
         dt = _safe_date(m.group(1), m.group(2), m.group(3))
@@ -145,7 +160,10 @@ def analyze_query(
     is_change_history = bool(
         re.search(r"\b(?:ban goc|sau do doi|lich su sua doi|da sua doi|thay doi ra sao|sua doi gi)\b", q_ascii)
     )
-    is_doc_applicability = bool(
+    # Asking for a metadata field differs from supplying a known date to
+    # identify a document or select the rules in force on a given day.
+    requested_dates = [field for field, pattern in _DATE_REQUESTS.items() if pattern.search(q_ascii)]
+    asks_status = bool(
         re.search(r"\b(?:(?:duoc )?ap dung (?:hay )?chua|(?:co|con) hieu luc (?:hay )?(?:chua|khong)|"
                   r"het (?:han|hieu luc) chua|hien con hieu luc)\b", q_ascii)
     )
@@ -191,7 +209,7 @@ def analyze_query(
         intent = "COMPARE_TIMELINE"
     elif is_change_history:
         intent = "CHANGE_HISTORY"
-    elif is_doc_applicability:
+    elif asks_status or requested_dates:
         intent = "DOC_APPLICABILITY_CHECK"
     elif is_basis:
         intent = "BASIS_QUERY"
@@ -217,6 +235,8 @@ def analyze_query(
         "explicit_query_date": explicit_q_date.isoformat() if explicit_q_date else None,
         "date_conflict": date_conflict,
         "doc_identifier_dates": [d.isoformat() for d in doc_id_dates],
+        "requested_dates": requested_dates,
+        "asks_status": asks_status,
         "compare_dates": compare_dates,
         "codes": codes,
         "clause_keys": clauses,

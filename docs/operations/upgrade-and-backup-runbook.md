@@ -33,6 +33,8 @@ common=(
 
 Giữ nguyên file JSON ở đường dẫn `json_report` làm `BASELINE`. Kiểm tra `target`, 667 ID phân biệt, đủ item, file MinIO, số point từng ID, không có point mồ côi, không có `unverified_components`, cả hai bộ đếm RabbitMQ bằng 0. `inventory` cho phép xuất báo cáo chẩn đoán thiếu thành phần. Mã 0 của lệnh này chỉ xác nhận xuất được báo cáo. `verify` cần baseline hợp lệ và trả mã 2 nếu không thể đối soát.
 
+Mỗi item trong baseline và plan phải có `document_code_hash` và `effective_from_hash`, kể cả khi trường gốc là `NULL`. Nếu báo cáo cũ thiếu một trong hai, cần lập lại baseline và plan trong lượt được duyệt. Không bổ sung hash thủ công. `verify` và bước kiểm tra trước khi ghi đối chiếu cả hai trường trên toàn bộ tập ID, kể cả tài liệu ngoài lô và tài liệu không tăng phiên bản. Không thể miễn kiểm tra hai trường này qua `--allowed-changes-file`.
+
 ## 2. Sao lưu và diễn tập khôi phục cô lập
 
 Lưu baseline và báo cáo ngoài Git, giới hạn quyền đọc. Trước khi sao lưu, lập danh sách từng object gốc gồm bucket, key, kích thước và SHA-256 bằng cách đọc luồng object qua MinIO trong phiên đã được duyệt. Bảo quản danh sách riêng với quyền hạn chế. CLI kiểm kê chỉ gọi `stat_object`. ETag multipart không phải SHA-256.

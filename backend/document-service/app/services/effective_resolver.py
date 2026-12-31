@@ -433,13 +433,13 @@ def classify_section_against_changes(
         if not tgt_ck or tgt_ck == "*":
             replaced_hits.append(ch)
             continue
-        for sk in sec_keys:
-            if sk == tgt_ck or sk.startswith(f"{tgt_ck}."):
-                replaced_hits.append(ch)
-                break
-            if tgt_ck.startswith(f"{sk}."):
-                partial_hits.append(ch)
-                break
+        # One section can carry both the article and all its child nodes.
+        # An exact child hit must not discard the rest of that article just
+        # because the repository returned the child before its parent.
+        if any(tgt_ck.startswith(f"{sk}.") for sk in sec_keys):
+            partial_hits.append(ch)
+        elif any(sk == tgt_ck or sk.startswith(f"{tgt_ck}.") for sk in sec_keys):
+            replaced_hits.append(ch)
         # Also catch section where heading lacks normalized key but matches article number in content
         if not sec_keys:
             content_ck = normalize_clause_key((section.get("content") or "")[:120])

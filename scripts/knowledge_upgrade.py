@@ -108,6 +108,7 @@ DEFAULT_REPORT_DIR = Path("data/upgrade-reports")
 PILOT_MAX_DOCS = 5
 SUBSEQUENT_BATCH_MAX_DOCS = 20
 CONFIG_VERSION = "knowdesk-upgrade-v3"
+SOURCE_METADATA_FIELDS = ("document_code", "effective_from")
 
 
 def _utc_now_iso() -> str:
@@ -117,6 +118,16 @@ def _utc_now_iso() -> str:
 def _canonical_sha256(obj: Any) -> str:
     encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _source_metadata_hashes(doc: dict[str, Any]) -> dict[str, str]:
+    # Keep values out of the manifest. Even a NULL value has a digest so that
+    # a missing proof in an older plan cannot be mistaken for a NULL field.
+    return {f"{key}_hash": _canonical_sha256(doc.get(key)) for key in SOURCE_METADATA_FIELDS}
+
+
+def _metadata_matches(item: dict[str, Any], doc: dict[str, Any]) -> bool:
+    return all(item.get(key) == digest for key, digest in _source_metadata_hashes(doc).items())
 
 
 def _short_hash(val: str) -> str:
@@ -715,6 +726,7 @@ def collect_inventory(args: argparse.Namespace) -> dict[str, Any]:
                 "active_index_version": int(d.get("active_index_version") or 1),
                 "pending_index_version": d.get("pending_index_version"),
                 "access_scope": d["access_scope"],
+                **_source_metadata_hashes(d),
                 "minio_bucket": d["minio_bucket"],
                 "minio_object_key": d["minio_object_key"],
                 "minio_etag": minio_etag,
@@ -1117,11 +1129,15 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
 
         all_headers = pg_conn.execute(
             """
-            SELECT id::text AS id, title, document_code, issued_date, issuing_body,
+            SELECT id::text AS id, title, document_code, issued_date, issuing_body, effective_from,
                    access_scope, COALESCE(workflow_status, 'PUBLISHED') AS workflow_status
             FROM documents.documents
             """
         ).fetchall()
+        # Relation resolution also uses headers outside the selected batch.
+        for header in all_headers:
+            if not _metadata_matches(plan_by_id.get(header["id"], {}), header):
+                raise SystemExit(f"Từ chối ghi: metadata doc={header['id']} đã thay đổi.")
         resolve_rel_target = _load_resolve_relation_target()
 
         candidates = [plan_by_id[did] for did in sorted(allowed_ids)]
@@ -1163,7 +1179,7 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
                        COALESCE(version_number, 1) AS version_number,
                        COALESCE(active_index_version, 1) AS active_index_version,
                        content_hash, COALESCE(manual_locked_fields, '[]'::jsonb) AS manual_locked_fields
-                FROM documents.documents WHERE id::text = %s
+                FROM documents.documents WHERE id::text = %s FOR SHARE
                 """,
                 (did,),
             ).fetchone()
@@ -1177,6 +1193,7 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
                 or doc["access_scope"] != it["access_scope"]
                 or doc["workflow_status"] != it["workflow_status"]
                 or doc["status"] != it["status"]
+                or not _metadata_matches(it, doc)
             ):
                 raise SystemExit(f"Từ chối ghi: trạng thái doc={did} đã thay đổi.")
 
@@ -1260,6 +1277,15 @@ def apply_plan(args: argparse.Namespace) -> dict[str, Any]:
             spent["docs"] += 1
             after_state: dict[str, Any] = {"sub_actions_executed": []}
             try:
+                # Committing the checkpoint released the first row lock. Take
+                # it again for the database-only batch, never across model calls.
+                if set(sub_actions) <= PILOT_ACTIONS:
+                    current = pg_conn.execute(
+                        "SELECT document_code, effective_from FROM documents.documents WHERE id::text = %s FOR SHARE",
+                        (did,),
+                    ).fetchone()
+                    if not current or not _metadata_matches(it, current):
+                        raise RuntimeError(f"Metadata doc={did} đã thay đổi sau checkpoint.")
                 for sub_act in sub_actions:
                     if sub_act == "PAYLOAD_ONLY":
                         recs = _scroll_all_doc_points(qclient, args.qdrant_collection, did, with_vectors=False)
@@ -1714,6 +1740,8 @@ def _index_report(report: dict[str, Any], label: str, issues: list[str]) -> dict
             error(f"doc={did}: item trùng ID.")
         by_id[did] = item
         missing = [k for k in PROTECTED_FIELDS if k not in item]
+        if report.get("config_version") == CONFIG_VERSION:
+            missing.extend(f"{k}_hash" for k in SOURCE_METADATA_FIELDS if not item.get(f"{k}_hash"))
         if missing:
             error(f"doc={did}: thiếu trường {missing}.")
             continue
@@ -1785,6 +1813,10 @@ def _reconcile(
             k for k in (*PROTECTED_FIELDS, "file_ext", "embedding_fingerprint")
             if k not in allowed.get(did, ()) and base[did].get(k) != live[did].get(k)
         ]
+        # Source identity and validity are never allowed changes, even on resume.
+        changed.extend(
+            k for k in SOURCE_METADATA_FIELDS if base[did].get(f"{k}_hash") != live[did].get(f"{k}_hash")
+        )
         if changed:
             issues.append(f"doc={did}: thay đổi ngoài kế hoạch {changed}.")
     return issues
