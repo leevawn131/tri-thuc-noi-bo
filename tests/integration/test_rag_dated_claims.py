@@ -407,3 +407,153 @@ def test_unaccented_vietnamese_search_preserved():
             structure_nodes=nodes["d100"],
         )
     assert hits and hits[0]["stable_section_id"] == "s100-d2"
+
+
+@pytest.mark.parametrize("repeat_point", [True, False])
+@pytest.mark.parametrize(("point", "wrong_days"), [("d", 7), ("đ", 9)])
+def test_wrong_point_values_strictly_rejected_before_amendment(point, wrong_days, repeat_point):
+    docs, sections, nodes, edges = _build_d_dd_corpus(amend_label="đ")
+    action = {"d": "nộp", "đ": "gửi bản sao"}[point]
+    path = f"điểm {point} khoản 2 Điều 4"
+    start = f"Theo {path}, cần" if repeat_point else "Cần"
+    cap = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+        question=f"Theo {path}, cần {action} trước mấy ngày làm việc?",
+        today=date(2026, 5, 31),
+        vector_hits=[rag._vec_hit("d100", sections["d100"][3])],
+        mock_llm_reply=lambda ctx: f"TOM_TAT: {start} {action} trước {wrong_days} ngày làm việc {rag._source(ctx, 'd100')}.",
+    )
+    ans = rag._answer(cap)
+    assert ans["answerStatus"] == "INSUFFICIENT_EVIDENCE"
+    assert ans["grounded"] is False
+
+
+@pytest.mark.parametrize(("clause", "days", "ok"), [
+    (1, 12, True),
+    (2, 9, True),
+    (1, 9, False),
+    (2, 12, False),
+])
+def test_same_point_label_across_two_clauses_must_not_swap_values(clause, days, ok):
+    docs, sections, nodes, edges = rag._build_full_corpus()
+    body = (
+        "1. Hồ sơ vòng một:\n"
+        "d) Nộp trước 12 ngày làm việc.\n"
+        "2. Hồ sơ vòng hai:\n"
+        "d) Nộp trước 9 ngày làm việc."
+    )
+    sections["d100"][3].update(content=body, content_hash=rag._sha(sections["d100"][3]["heading"] + "\n" + body))
+    with rag._isolated_service_app("processing-service"):
+        from app.services.structure_analyzer import build_logical_structure_nodes
+
+        nodes["d100"] = build_logical_structure_nodes("d100", 1, sections["d100"])
+    cap = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+        question=f"Theo điểm d khoản {clause} Điều 4, cần nộp trước mấy ngày làm việc?",
+        today=date(2026, 5, 31),
+        vector_hits=[rag._vec_hit("d100", sections["d100"][3])],
+        mock_llm_reply=lambda ctx: (
+            f"TOM_TAT: Theo điểm d khoản {clause} Điều 4, cần nộp trước {days} ngày làm việc {rag._source(ctx, 'd100')}."
+        ),
+    )
+    ans = rag._answer(cap)
+    assert (ans["answerStatus"] == "VERIFIED") is ok, ans["lead"]
+    assert ans["grounded"] is ok
+
+
+@pytest.mark.parametrize(("reply_body", "ok"), [
+    ("Theo điểm d khoản 2 Điều 4 nộp trước 9 ngày làm việc và điểm đ khoản 2 Điều 4 gửi bản sao trước 7 ngày làm việc", True),
+    ("Theo điểm d khoản 2 Điều 4 nộp trước 7 ngày làm việc và điểm đ khoản 2 Điều 4 gửi bản sao trước 9 ngày làm việc", False),
+])
+def test_single_sentence_multiple_points_same_source(reply_body, ok):
+    docs, sections, nodes, edges = _build_d_dd_corpus(amend_label="đ")
+    cap = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+        question="Theo điểm d và điểm đ khoản 2 Điều 4, thời hạn là bao nhiêu?",
+        today=date(2026, 5, 31),
+        vector_hits=[rag._vec_hit("d100", sections["d100"][3])],
+        mock_llm_reply=lambda ctx: f"TOM_TAT: {reply_body} {rag._source(ctx, 'd100')}.",
+    )
+    ans = rag._answer(cap)
+    assert (ans["answerStatus"] == "VERIFIED") is ok, ans["lead"]
+    assert ans["grounded"] is ok
+
+
+def test_question_asks_d_but_answer_switches_to_dd_rejected():
+    docs, sections, nodes, edges = _build_d_dd_corpus(amend_label="đ")
+    cap = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+        question="Theo điểm d khoản 2 Điều 4, cần nộp trước mấy ngày làm việc?",
+        today=date(2026, 5, 31),
+        vector_hits=[rag._vec_hit("d100", sections["d100"][3])],
+        mock_llm_reply=lambda ctx: (
+            f"TOM_TAT: Theo điểm đ khoản 2 Điều 4, cần gửi bản sao trước 7 ngày làm việc {rag._source(ctx, 'd100')}."
+        ),
+    )
+    ans = rag._answer(cap)
+    assert ans["answerStatus"] == "INSUFFICIENT_EVIDENCE"
+    assert ans["grounded"] is False
+
+
+def test_missing_structure_nodes_fallback_and_unparseable_refusal():
+    docs, sections, _nodes, edges = _build_d_dd_corpus(amend_label="đ")
+    # Clear labels with inline sentence starting with "Điểm b ..." that must NOT cut point d.
+    body_clear = (
+        "1. Sinh viên được thi lại một lần.\n2. Nộp hồ sơ:\n"
+        "d) Điểm b không áp dụng cho trường hợp này. Nộp trước 9 ngày làm việc.\n"
+        "đ) Gửi bản sao trước 7 ngày làm việc."
+    )
+    sections["d100"][3].update(content=body_clear, content_hash=rag._sha(sections["d100"][3]["heading"] + "\n" + body_clear))
+
+    for days, ok in ((9, True), (7, False)):
+        cap = rag._run_rag_with_captured_prompt(
+            repo=rag.InMemoryDocumentRepo(docs, sections, {}, edges),
+            question="Theo điểm d khoản 2 Điều 4, cần nộp trước mấy ngày làm việc?",
+            today=date(2026, 5, 31),
+            vector_hits=[rag._vec_hit("d100", sections["d100"][3])],
+            mock_llm_reply=lambda ctx, d=days: f"TOM_TAT: Cần nộp trước {d} ngày làm việc {rag._source(ctx, 'd100')}.",
+        )
+        ans = rag._answer(cap)
+        assert (ans["answerStatus"] == "VERIFIED") is ok, ans["lead"]
+        assert ans["grounded"] is ok
+
+    # Unparseable prose without explicit point markers must NOT verify a number.
+    body_flat = "1. Quy định chung.\n2. Nộp hồ sơ trước 9 ngày làm việc hoặc gửi bản sao trước 7 ngày làm việc."
+    sections["d100"][3].update(content=body_flat, content_hash=rag._sha(sections["d100"][3]["heading"] + "\n" + body_flat))
+    cap_flat = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, {}, edges),
+        question="Theo điểm d khoản 2 Điều 4, cần nộp trước mấy ngày làm việc?",
+        today=date(2026, 5, 31),
+        vector_hits=[rag._vec_hit("d100", sections["d100"][3])],
+        mock_llm_reply=lambda ctx: f"TOM_TAT: Cần nộp trước 9 ngày làm việc {rag._source(ctx, 'd100')}.",
+    )
+    ans_flat = rag._answer(cap_flat)
+    assert ans_flat["answerStatus"] == "INSUFFICIENT_EVIDENCE"
+    assert ans_flat["grounded"] is False
+
+
+@pytest.mark.parametrize("repeat_point", [True, False])
+@pytest.mark.parametrize(("point", "days", "source", "ok"), [
+    ("d", 9, "d100", True),
+    ("đ", 5, "d310", True),
+    ("đ", 7, "d100", False),
+    ("d", 5, "d310", False),
+    ("đ", 9, "d100", False),
+])
+def test_point_dd_amendment_active_2026_06_01_short_and_explicit(point, days, source, ok, repeat_point):
+    docs, sections, nodes, edges = _build_d_dd_corpus(amend_label="đ")
+    path = f"điểm {point} khoản 2 Điều 4"
+    start = f"Theo {path}, cần" if repeat_point else "Cần"
+    cap = rag._run_rag_with_captured_prompt(
+        repo=rag.InMemoryDocumentRepo(docs, sections, nodes, edges),
+        question=f"Theo {path}, cần nộp trước mấy ngày làm việc?",
+        today=date(2026, 6, 1),
+        vector_hits=[rag._vec_hit("d310", sections["d310"][0])],
+        mock_llm_reply=lambda ctx: (
+            f"TOM_TAT: {start} nộp trước {days} ngày làm việc {rag._source(ctx, source) or '[S1]'}."
+        ),
+    )
+    ans = rag._answer(cap)
+    assert (ans["answerStatus"] == "VERIFIED") is ok, ans["lead"]
+    assert ans["grounded"] is ok
+    assert "7 ngày làm việc" not in cap["context"]

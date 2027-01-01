@@ -737,50 +737,132 @@ def _validity_issues(
 # A PDF text layer can flatten numbered paragraphs onto the same line.
 # Require a paragraph/sentence boundary, so prices and cross-references such
 # as "theo khoản 2 Điều 4" do not start a new clause.
+_ARTICLE_START = re.compile(r"^[ \t]*Điều\s+(\d+[a-z]?)\b", re.I | re.M)
 _CLAUSE_START = re.compile(
     r"(?:^|(?<=[.;:!?])\s+)[ \t]*(?:khoản\s+(\d+)[.):]?|\(?(\d+)[.):])(?=\s|$)",
     re.I | re.M,
 )
 _POINT_START = re.compile(
-    r"(?:^|(?<=[.;:!?\n])\s*)[ \t]*(?:điểm\s+([a-zđ])[.):]?|\(([a-zđ])\)|([a-zđ])[.)])(?=\s|$)",
+    r"(?:^|(?<=[.;:!?\n])\s*)[ \t]*(?:điểm\s+([a-zđ])[.):]|\(([a-zđ])\)|([a-zđ])[.)])(?=\s|$)",
     re.I | re.M,
 )
 
 
+_FULL_PT_BOTTOM_UP_RE = re.compile(
+    r"\b[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)\s*,?\s*kho[aảàáãạ]n\s+(\d+)\b\s*,?\s*[dđ]i[eêèéẻẽẹểềếễệ]u\s+(\d+[a-z]?)\b",
+    flags=re.IGNORECASE,
+)
+_FULL_PT_TOP_DOWN_RE = re.compile(
+    r"\b[dđ]i[eêèéẻẽẹểềếễệ]u\s+(\d+[a-z]?)\b\s*[·.,/-]?\s*kho[aảàáãạ]n\s+(\d+)\b\s*[·.,/-]?\s*[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)",
+    flags=re.IGNORECASE,
+)
+_ART_PT_BOTTOM_UP_RE = re.compile(
+    r"\b[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)\s*,?\s*[dđ]i[eêèéẻẽẹểềếễệ]u\s+(\d+[a-z]?)\b",
+    flags=re.IGNORECASE,
+)
+_ART_PT_TOP_DOWN_RE = re.compile(
+    r"\b[dđ]i[eêèéẻẽẹểềếễệ]u\s+(\d+[a-z]?)\b\s*[·.,/-]?\s*[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)",
+    flags=re.IGNORECASE,
+)
 _REL_POINT_CLAUSE_RE = re.compile(
-    r"(?:[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)\s*,?\s*kho[aảàáãạ]n\s+(\d+)\b"
-    r"|kho[aảàáãạ]n\s+(\d+)\b\s*[·.,/-]?\s*[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$))",
+    r"(?:\b[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)\s*,?\s*kho[aảàáãạ]n\s+(\d+)\b"
+    r"|\bkho[aảàáãạ]n\s+(\d+)\b\s*[·.,/-]?\s*[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$))",
     flags=re.IGNORECASE,
 )
 _BARE_POINT_REF_RE = re.compile(
     r"\b[dđ]i[eêèéẻẽẹểềếễệ]m\s+(dd|[a-zđ])(?=\b|[).,:;]|$)",
     flags=re.IGNORECASE,
 )
+_LIST_JOIN_RE = re.compile(r"^\s*(?:,|và|hoặc|cùng|với)\s*$", flags=re.IGNORECASE)
+_CROSS_REF_LEAD_RE = re.compile(r"\b(?:theo|như|trừ|áp\s+dụng|xem|tại|dẫn\s+chiếu)\b", flags=re.IGNORECASE)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.;!\n])\s*")
 
 
 def _norm_point_token(label: str | None) -> str:
     return normalize_point_token(label)
 
 
-def _extract_claim_point_refs(text: str, *, allow_bare_point: bool) -> list[str]:
+def _extract_ordered_point_mentions(
+    text: str,
+    *,
+    allow_bare_point: bool,
+    default_art: str | None = None,
+    default_art_cls: str | None = None,
+) -> list[tuple[int, int, str]]:
     nfc = unicodedata.normalize("NFC", text or "")
-    refs: list[str] = [k for k in extract_query_clause_keys(nfc) if ".diem_" in k]
-    for m in _REL_POINT_CLAUSE_RE.finditer(nfc):
-        pt_raw = m.group(1) or m.group(4)
-        cls_n = m.group(2) or m.group(3)
-        rel_key = f"khoan_{cls_n}.diem_{_norm_point_token(pt_raw)}"
-        if not any(r == rel_key or r.endswith(f".{rel_key}") for r in refs):
-            refs.append(rel_key)
+    raw_hits: list[tuple[int, int, str]] = []
+
+    def _overlaps(span: tuple[int, int]) -> bool:
+        return any(span[0] < e and s < span[1] for s, e, _ in raw_hits)
+
+    for pat, fmt in (
+        (_FULL_PT_BOTTOM_UP_RE, lambda m: f"dieu_{m.group(3).lower()}.khoan_{m.group(2)}.diem_{_norm_point_token(m.group(1))}"),
+        (_FULL_PT_TOP_DOWN_RE, lambda m: f"dieu_{m.group(1).lower()}.khoan_{m.group(2)}.diem_{_norm_point_token(m.group(3))}"),
+        (_ART_PT_BOTTOM_UP_RE, lambda m: f"dieu_{m.group(2).lower()}.diem_{_norm_point_token(m.group(1))}"),
+        (_ART_PT_TOP_DOWN_RE, lambda m: f"dieu_{m.group(1).lower()}.diem_{_norm_point_token(m.group(2))}"),
+        (
+            _REL_POINT_CLAUSE_RE,
+            lambda m: f"khoan_{m.group(2) or m.group(3)}.diem_{_norm_point_token(m.group(1) or m.group(4))}",
+        ),
+    ):
+        for m in pat.finditer(nfc):
+            sp = (m.start(), m.end())
+            if not _overlaps(sp):
+                raw_hits.append((sp[0], sp[1], fmt(m)))
+
     for m in _BARE_POINT_REF_RE.finditer(nfc):
+        sp = (m.start(), m.end())
+        if _overlaps(sp):
+            continue
         pt_tok = _norm_point_token(m.group(1))
         if pt_tok == "dd" or allow_bare_point:
-            bare_key = f"diem_{pt_tok}"
-            if not any(r == bare_key or r.endswith(f".{bare_key}") for r in refs):
-                refs.append(bare_key)
+            raw_hits.append((sp[0], sp[1], f"diem_{pt_tok}"))
+
+    raw_hits.sort(key=lambda item: (item[0], item[1]))
+    if not raw_hits:
+        return []
+
+    # Propagate shared clause/article suffixes backwards across short Vietnamese list joins.
+    keys = [k for _, _, k in raw_hits]
+    for i in range(len(keys) - 2, -1, -1):
+        gap = nfc[raw_hits[i][1]:raw_hits[i + 1][0]]
+        if not _LIST_JOIN_RE.match(gap):
+            continue
+        cur_k, nxt_k = keys[i], keys[i + 1]
+        if cur_k.startswith("diem_") and ".diem_" in nxt_k:
+            keys[i] = f"{nxt_k.rsplit('.diem_', 1)[0]}.{cur_k}"
+        elif cur_k.startswith("khoan_") and nxt_k.startswith("dieu_"):
+            art_prefix = nxt_k.split(".", 1)[0]
+            keys[i] = f"{art_prefix}.{cur_k}"
+
+    resolved: list[tuple[int, int, str]] = []
+    for (s, e, _), key in zip(raw_hits, keys):
+        if key.startswith("khoan_") and default_art:
+            key = f"{default_art}.{key}"
+        elif key.startswith("diem_"):
+            if default_art_cls:
+                key = f"{default_art_cls}.{key}"
+            elif default_art:
+                key = f"{default_art}.*.{key}"
+        resolved.append((s, e, key))
+    return resolved
+
+
+def _extract_claim_point_refs(text: str, *, allow_bare_point: bool) -> list[str]:
+    refs: list[str] = []
+    for _, _, key in _extract_ordered_point_mentions(text, allow_bare_point=allow_bare_point):
+        if key not in refs:
+            refs.append(key)
     return refs
 
 
 def _point_key_matches(full_key: str, ref_key: str) -> bool:
+    if ".*." in ref_key:
+        art_part, pt_part = ref_key.split(".*.", 1)
+        return full_key.startswith(f"{art_part}.") and full_key.endswith(f".{pt_part}")
+    if ".*." in full_key:
+        art_part, pt_part = full_key.split(".*.", 1)
+        return ref_key.startswith(f"{art_part}.") and ref_key.endswith(f".{pt_part}")
     return full_key == ref_key or full_key.endswith(f".{ref_key}")
 
 
@@ -792,6 +874,22 @@ def _point_key_is_superseded(point_key: str, superseded_keys: list[str]) -> bool
         if _point_key_matches(point_key, sk) or _point_key_matches(sk, point_key) or point_key.startswith(f"{sk}."):
             return True
     return False
+
+
+def _parse_point_ref_parts(ref_key: str) -> tuple[str | None, str | None, str | None]:
+    rk = (ref_key or "").strip().lower()
+    if ".*." in rk:
+        art_part, rest = rk.split(".*.", 1)
+        m_pt = re.fullmatch(r"diem_([a-z0-9]+)", rest)
+        return (art_part if art_part.startswith("dieu_") else None), None, (m_pt.group(1) if m_pt else None)
+    m_art = re.search(r"(?:^|\.)(dieu_\d+[a-z]?)(?:\.|$)", rk)
+    m_cls = re.search(r"(?:^|\.)khoan_(\d+)(?:\.|$)", rk)
+    m_pt = re.search(r"(?:^|\.)diem_([a-z0-9]+)$", rk)
+    return (
+        m_art.group(1) if m_art else None,
+        m_cls.group(1) if m_cls else None,
+        m_pt.group(1) if m_pt else None,
+    )
 
 
 def _extract_inline_point_keys(text: str, *, heading_context: str = "") -> set[str]:
@@ -813,13 +911,156 @@ def _extract_inline_point_keys(text: str, *, heading_context: str = "") -> set[s
     return keys
 
 
-def _chunk_supports_point_ref(ch: dict, ref_key: str) -> bool:
-    ref = ref_key.strip().lower()
+def _validated_structure_subnodes(raw_content: str, structure_nodes: list[dict]) -> list[dict] | None:
+    if not structure_nodes:
+        return None
+    # Verify any top-level section/article span matches the original content length.
+    for n in structure_nodes:
+        if n.get("node_type") not in {"CLAUSE", "POINT"} and n.get("char_start") == 0:
+            if n.get("char_end") != len(raw_content):
+                return None
+
+    sub_nodes = [n for n in structure_nodes if n.get("node_type") in {"CLAUSE", "POINT"}]
+    if not sub_nodes:
+        return None
+    for n in sub_nodes:
+        cs = n.get("char_start")
+        ce = n.get("char_end")
+        raw_h = (n.get("raw_heading") or "").strip()
+        if (
+            type(cs) is not int
+            or type(ce) is not int
+            or not (0 <= cs < ce <= len(raw_content))
+            or not raw_h
+            or not raw_content[cs:ce].lstrip().startswith(raw_h)
+        ):
+            return None
+
+    # Validate sibling contiguity for CLAUSE nodes and POINT nodes sharing a clause prefix.
+    clause_nodes = sorted(
+        (n for n in sub_nodes if n.get("node_type") == "CLAUSE"),
+        key=lambda n: (n["char_start"], n["char_end"]),
+    )
+    if clause_nodes:
+        for prev_n, cur_n in zip(clause_nodes, clause_nodes[1:]):
+            if prev_n["char_end"] > cur_n["char_start"] or raw_content[prev_n["char_end"]:cur_n["char_start"]].strip():
+                return None
+        if raw_content[clause_nodes[-1]["char_end"]:].strip():
+            return None
+
+    points_by_parent: dict[str, list[dict]] = {}
+    for n in sub_nodes:
+        if n.get("node_type") == "POINT":
+            nk = str(n.get("norm_clause_key") or "").strip().lower()
+            parent_key = nk.rsplit(".diem_", 1)[0] if ".diem_" in nk else ""
+            points_by_parent.setdefault(parent_key, []).append(n)
+    clause_end_by_key = {
+        str(n.get("norm_clause_key") or "").strip().lower(): n["char_end"]
+        for n in clause_nodes
+    }
+    for parent_key, pts in points_by_parent.items():
+        pts_sorted = sorted(pts, key=lambda n: (n["char_start"], n["char_end"]))
+        seen_pkeys: set[str] = set()
+        for pn in pts_sorted:
+            pk = str(pn.get("norm_clause_key") or "").strip().lower()
+            if pn.get("ambiguous_point") or pk in seen_pkeys:
+                return None
+            seen_pkeys.add(pk)
+        for prev_n, cur_n in zip(pts_sorted, pts_sorted[1:]):
+            if prev_n["char_end"] > cur_n["char_start"] or raw_content[prev_n["char_end"]:cur_n["char_start"]].strip():
+                return None
+        limit_end = clause_end_by_key.get(parent_key, len(raw_content))
+        if pts_sorted[-1]["char_end"] > limit_end or raw_content[pts_sorted[-1]["char_end"]:limit_end].strip():
+            return None
+
+    return sub_nodes
+
+
+def _extract_point_block_from_text(
+    text: str,
+    ref_key: str,
+    *,
+    heading_context: str = "",
+) -> str | None:
+    if not text or not text.strip():
+        return None
+    req_art, req_cls, req_pt = _parse_point_ref_parts(ref_key)
+    if not req_pt:
+        return None
+
+    # Step 1: confirm article scope reliably.
+    art_markers = [(m.start(), f"dieu_{m.group(1).lower()}") for m in _ARTICLE_START.finditer(text)]
+    if len(art_markers) >= 2:
+        if not req_art:
+            return None
+        art_hits = [
+            (i, start, art_k) for i, (start, art_k) in enumerate(art_markers) if art_k == req_art
+        ]
+        if len(art_hits) != 1:
+            return None
+        idx_a, start_a, _ = art_hits[0]
+        end_a = art_markers[idx_a + 1][0] if idx_a + 1 < len(art_markers) else len(text)
+        art_body = text[start_a:end_a]
+    else:
+        heading_arts = {k.split(".")[0] for k in extract_query_clause_keys(heading_context) if k.startswith("dieu_")}
+        if art_markers:
+            heading_arts.add(art_markers[0][1])
+        if req_art:
+            if heading_arts != {req_art}:
+                return None
+        art_body = text
+
+    # Step 2: confirm clause scope reliably.
+    clause_markers = [(m.start(), m[1] or m[2]) for m in _CLAUSE_START.finditer(art_body)]
+    if clause_markers:
+        if req_cls:
+            cls_hits = [(i, start, num) for i, (start, num) in enumerate(clause_markers) if num == req_cls]
+            if len(cls_hits) != 1:
+                return None
+            idx_c, start_c, _ = cls_hits[0]
+            end_c = clause_markers[idx_c + 1][0] if idx_c + 1 < len(clause_markers) else len(art_body)
+            target_block = art_body[start_c:end_c]
+        else:
+            if len(clause_markers) != 1:
+                return None
+            target_block = art_body[clause_markers[0][0]:]
+    else:
+        heading_cls = {
+            m.group(1) for m in re.finditer(r"(?:^|\.)khoan_(\d+)(?:\.|$)", " ".join(extract_query_clause_keys(heading_context)))
+        }
+        if not heading_cls:
+            m_hc = re.search(r"\bkho[aảàáãạ]n\s+(\d+)\b", heading_context or "", flags=re.I)
+            if m_hc:
+                heading_cls.add(m_hc.group(1))
+        if req_cls and heading_cls and heading_cls != {req_cls}:
+            return None
+        if req_cls and not heading_cls:
+            return None
+        target_block = art_body
+
+    # Step 3: isolate the single matching point inside target_block.
+    pt_markers = [
+        (m.start(), _norm_point_token(m[1] or m[2] or m[3]))
+        for m in _POINT_START.finditer(target_block)
+    ]
+    pt_hits = [(i, start, lbl) for i, (start, lbl) in enumerate(pt_markers) if lbl == req_pt]
+    if len(pt_hits) != 1:
+        return None
+    idx_p, start_p, _ = pt_hits[0]
+    end_p = pt_markers[idx_p + 1][0] if idx_p + 1 < len(pt_markers) else len(target_block)
+    return target_block[start_p:end_p].strip() or None
+
+
+def _extract_point_evidence_from_chunk(ch: dict, ref_key: str) -> str | None:
+    """Return the exact verbatim evidence span belonging to ref_key in a single chunk, or None."""
+    ref = (ref_key or "").strip().lower()
     if not ref:
-        return False
+        return None
+
+    # Step A: block ambiguous or superseded points.
     ambig_keys = [str(k).strip().lower() for k in (ch.get("ambiguous_clause_keys") or []) if str(k).strip()]
     if any(_point_key_matches(ak, ref) or _point_key_matches(ref, ak) for ak in ambig_keys):
-        return False
+        return None
     for n in ch.get("structure_nodes") or []:
         if n.get("ambiguous_point"):
             nk = str(n.get("norm_clause_key") or "").strip().lower()
@@ -829,41 +1070,240 @@ def _chunk_supports_point_ref(ch: dict, ref_key: str) -> bool:
                 or (
                     ref.endswith("diem_dd")
                     and nk.endswith("diem_d")
-                    and (
-                        _point_key_matches(f"{nk}d", ref)
-                        or _point_key_matches(ref, f"{nk}d")
-                    )
+                    and (_point_key_matches(f"{nk}d", ref) or _point_key_matches(ref, f"{nk}d"))
                 )
             ):
-                return False
+                return None
 
-    superseded = [str(k).strip().lower() for k in (ch.get("superseded_subclauses") or []) if str(k).strip()]
+    superseded = (
+        [str(k).strip().lower() for k in (ch.get("superseded_subclauses") or []) if str(k).strip()]
+        if ch.get("evidence_role") == "PARTIAL_BASE"
+        else []
+    )
     if _point_key_is_superseded(ref, superseded):
-        return False
+        return None
 
-    effective_body = _current_clause_text(ch)
+    heading_ctx = f"{ch.get('heading') or ''} {ch.get('display_heading') or ''} {ch.get('clause_path') or ''}"
+
+    # Step B: amending document branch (may state target in prose without "đ)" marker).
     amends = [str(k).strip().lower() for k in (ch.get("amends_clause_keys") or []) if str(k).strip()]
-    valid_keys: set[str] = set()
     if amends:
-        valid_keys.update(k for k in amends if ".diem_" in k)
-        heading_ctx = f"{ch.get('heading') or ''} {ch.get('clause_path') or ''}"
-        valid_keys.update(_extract_claim_point_refs(f"{heading_ctx}\n{effective_body}", allow_bare_point=True))
-        valid_keys.update(_extract_inline_point_keys(effective_body, heading_context=heading_ctx))
-    else:
-        for n in ch.get("structure_nodes") or []:
-            if n.get("node_type") == "POINT" and not n.get("ambiguous_point"):
-                nk = str(n.get("norm_clause_key") or "").strip().lower()
-                if nk and not _point_key_is_superseded(nk, superseded):
-                    valid_keys.add(nk)
-        heading_ctx = f"{ch.get('heading') or ''} {ch.get('clause_path') or ''}"
-        for ik in _extract_inline_point_keys(effective_body, heading_context=heading_ctx):
-            if not _point_key_is_superseded(ik, superseded):
-                valid_keys.add(ik)
-        for ck in _extract_claim_point_refs(effective_body, allow_bare_point=True):
-            if not _point_key_is_superseded(ck, superseded):
-                valid_keys.add(ck)
+        effective_body = _current_clause_text(ch)
+        if not effective_body.strip():
+            return None
+        inline_span = _extract_point_block_from_text(effective_body, ref, heading_context=heading_ctx)
+        if inline_span:
+            return inline_span
 
-    return any(_point_key_matches(pk, ref) or _point_key_matches(ref, pk) for pk in valid_keys)
+        target_keys = {k for k in amends if ".diem_" in k}
+        ctx_mentions = _extract_claim_point_refs(f"{heading_ctx}\n{effective_body}", allow_bare_point=True)
+        target_keys.update(ctx_mentions)
+        if not any(_point_key_matches(tk, ref) or _point_key_matches(ref, tk) for tk in target_keys):
+            return None
+
+        # Check whether the amending body names multiple distinct points across sentences.
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(effective_body) if s.strip()]
+        if len(sentences) >= 2:
+            distinct_pts = set(ctx_mentions) | {k for k in amends if ".diem_" in k}
+            if len(distinct_pts) >= 2:
+                matching_sents = []
+                for sent in sentences:
+                    sent_pts = _extract_claim_point_refs(sent, allow_bare_point=True)
+                    if not sent_pts:
+                        continue
+                    has_ref = any(_point_key_matches(sp, ref) or _point_key_matches(ref, sp) for sp in sent_pts)
+                    has_other = any(not (_point_key_matches(sp, ref) or _point_key_matches(ref, sp)) for sp in sent_pts)
+                    if has_ref and has_other:
+                        return None
+                    if has_ref:
+                        matching_sents.append(sent)
+                if matching_sents:
+                    return "\n".join(matching_sents)
+                return None
+        return effective_body.strip()
+
+    # Step C: Priority 1 — cut from validated POINT node on the ORIGINAL raw content.
+    raw_content = ch.get("content") or ""
+    sub_nodes = _validated_structure_subnodes(raw_content, ch.get("structure_nodes") or [])
+    if sub_nodes is not None:
+        matched_pts = [
+            n for n in sub_nodes
+            if n.get("node_type") == "POINT"
+            and _point_key_matches(str(n.get("norm_clause_key") or "").strip().lower(), ref)
+        ]
+        if len(matched_pts) > 1:
+            return None
+        if len(matched_pts) == 1:
+            nk = str(matched_pts[0].get("norm_clause_key") or "").strip().lower()
+            if _point_key_is_superseded(nk, superseded):
+                return None
+            return raw_content[matched_pts[0]["char_start"]:matched_pts[0]["char_end"]].strip() or None
+
+        # If the queried clause already has parsed POINT nodes and lacks ref, do not fall back.
+        req_art, req_cls, _ = _parse_point_ref_parts(ref)
+        if req_cls:
+            clause_prefix = f"{req_art}.khoan_{req_cls}." if req_art else f"khoan_{req_cls}."
+            has_clause_points = any(
+                n.get("node_type") == "POINT"
+                and (
+                    (nk := str(n.get("norm_clause_key") or "").strip().lower()).startswith(clause_prefix)
+                    or (not req_art and f".{clause_prefix}" in nk)
+                )
+                for n in sub_nodes
+            )
+            if has_clause_points:
+                return None
+        elif any(n.get("node_type") == "POINT" for n in sub_nodes):
+            # If the whole article has parsed points across clauses and none matched ref, refuse fallback.
+            if not req_art or any(
+                n.get("node_type") == "POINT" and str(n.get("norm_clause_key") or "").strip().lower().startswith(f"{req_art}.")
+                for n in sub_nodes
+            ):
+                return None
+
+    # Step D: Priority 2 — legacy documents without usable structure nodes.
+    effective_body = _current_clause_text(ch)
+    return _extract_point_block_from_text(effective_body, ref, heading_context=heading_ctx)
+
+
+def _chunk_supports_point_ref(ch: dict, ref_key: str) -> bool:
+    return bool(_extract_point_evidence_from_chunk(ch, ref_key))
+
+
+def _bind_claim_to_points(
+    claim: str,
+    *,
+    point_context: bool,
+    q_point_keys: list[str],
+    single_queried_point: str | None,
+    default_art: str | None,
+    default_art_cls: str | None,
+    sources: list[dict] | None = None,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Pair each sub-claim with the exact point key it asserts, or return binding issues."""
+    mentions = _extract_ordered_point_mentions(
+        claim,
+        allow_bare_point=point_context,
+        default_art=default_art,
+        default_art_cls=default_art_cls,
+    )
+    figs = _extract_ordered_figure_spans(claim)
+
+    if not mentions:
+        if single_queried_point:
+            return [(claim, single_queried_point)], []
+        if len(q_point_keys) >= 2 and _has_substantive_figures(claim):
+            ll_span = _find_accent_insensitive(r"\bLAN\s+LUOT\b", claim)
+            if ll_span is not None and all(fs >= ll_span[0] for fs, _ in figs):
+                if len(figs) == len(q_point_keys):
+                    bounds = [ll_span[0]]
+                    for prev_fig, next_fig in zip(figs, figs[1:]):
+                        gap = claim[prev_fig[1]:next_fig[0]]
+                        m_sep = re.search(r"(?:,|;|\bvà\b|\bcòn\b|->|→)", gap, flags=re.I)
+                        bounds.append(prev_fig[1] + m_sep.end() if m_sep else next_fig[0])
+                    bounds.append(len(claim))
+                    return [
+                        (claim[bounds[i]:bounds[i + 1]], q_point_keys[i])
+                        for i in range(len(q_point_keys))
+                    ], []
+            return [], ["Câu trả lời nêu số liệu nhưng không chỉ rõ thuộc điểm nào trong các điểm được hỏi."]
+        return [], []
+
+    if single_queried_point and not any(
+        _point_key_matches(single_queried_point, mk) or _point_key_matches(mk, single_queried_point)
+        for _, _, mk in mentions
+    ):
+        return [], ["Câu trả lời tự đổi sang điểm khác với điểm được hỏi."]
+
+    if len(mentions) == 1:
+        return [(claim, mentions[0][2])], []
+
+    # Multiple point mentions in one claim.
+    if not figs:
+        cuts = [0, *(m[0] for m in mentions[1:]), len(claim)]
+        return [
+            (claim[cuts[i]:cuts[i + 1]], mentions[i][2])
+            for i in range(len(mentions))
+        ], []
+
+    # Form C: "điểm d và điểm đ ... lần lượt là X và Y"
+    ll_span = _find_accent_insensitive(r"\bLAN\s+LUOT\b", claim)
+    if ll_span is not None:
+        ll_start, _ = ll_span
+        if all(e <= ll_start for _, e, _ in mentions) and all(fs >= ll_start for fs, _ in figs):
+            if len(figs) != len(mentions):
+                return [], ["Số lượng giá trị nêu 'lần lượt' không khớp với số điểm được nêu."]
+            bounds = [ll_start]
+            for prev_fig, next_fig in zip(figs, figs[1:]):
+                gap = claim[prev_fig[1]:next_fig[0]]
+                m_sep = re.search(r"(?:,|;|\bvà\b|\bcòn\b|->|→)", gap, flags=re.I)
+                bounds.append(prev_fig[1] + m_sep.end() if m_sep else next_fig[0])
+            bounds.append(len(claim))
+            return [
+                (claim[bounds[i]:bounds[i + 1]], mentions[i][2])
+                for i in range(len(mentions))
+            ], []
+
+    # Form A: point label precedes its figure(s).
+    no_fig_before_first = all(fs >= mentions[0][1] for fs, _ in figs)
+    fig_between_all = all(
+        any(mentions[i][1] <= fs and fe <= mentions[i + 1][0] for fs, fe in figs)
+        for i in range(len(mentions) - 1)
+    )
+    fig_after_last = any(fs >= mentions[-1][1] for fs, _ in figs)
+    if no_fig_before_first and fig_between_all and fig_after_last:
+        cuts = [0, *(m[0] for m in mentions[1:]), len(claim)]
+        return [
+            (claim[cuts[i]:cuts[i + 1]], mentions[i][2])
+            for i in range(len(mentions))
+        ], []
+
+    # Form B: figure precedes its point label ("9 ngày theo điểm d và 7 ngày theo điểm đ").
+    if (
+        len(figs) == len(mentions)
+        and all(
+            fe <= mentions[i][0] and (i == 0 or fs >= mentions[i - 1][1])
+            for i, (fs, fe) in enumerate(figs)
+        )
+        and not fig_after_last
+    ):
+        cuts = [0, *(m[1] for m in mentions[:-1]), len(claim)]
+        return [
+            (claim[cuts[i]:cuts[i + 1]], mentions[i][2])
+            for i in range(len(mentions))
+        ], []
+
+    # Form D: single shared figure applies to all listed points ("điểm d và điểm đ đều là X").
+    if (
+        len(figs) == 1
+        and all(e <= figs[0][0] for _, e, _ in mentions)
+        and all(
+            _LIST_JOIN_RE.match(claim[mentions[i][1]:mentions[i + 1][0]])
+            for i in range(len(mentions) - 1)
+        )
+    ):
+        return [(claim, mk) for _, _, mk in mentions], []
+
+    # Form E: primary point cites another point inside its own verbatim text.
+    if (
+        sources
+        and not any(mentions[0][1] <= fs and fe <= mentions[1][0] for fs, fe in figs)
+        and _CROSS_REF_LEAD_RE.search(claim[mentions[0][1]:mentions[1][0]])
+    ):
+        primary_key = mentions[0][2]
+        secondary_keys = [mk for _, _, mk in mentions[1:]]
+        for ch in sources:
+            pt_text = _extract_point_evidence_from_chunk(ch, primary_key)
+            if not pt_text:
+                continue
+            pt_refs = _extract_claim_point_refs(pt_text, allow_bare_point=True)
+            if all(
+                any(_point_key_matches(pr, sk) or _point_key_matches(sk, pr) for pr in pt_refs)
+                for sk in secondary_keys
+            ):
+                return [(claim, primary_key)], []
+
+    return [], ["Không thể ghép chắc chắn từng số liệu với từng điểm trong câu trả lời."]
 
 
 def _filter_points_in_block(block: str, target_points: set[str]) -> str | None:
@@ -886,66 +1326,9 @@ def _slice_by_structure_nodes(
     structure_nodes: list[dict],
     raw_keys: list[str],
 ) -> str | None:
-    if not structure_nodes:
+    sub_nodes = _validated_structure_subnodes(content, structure_nodes)
+    if sub_nodes is None:
         return None
-    # Verify any top-level section/article span matches the current content length.
-    for n in structure_nodes:
-        if n.get("node_type") not in {"CLAUSE", "POINT"} and n.get("char_start") == 0:
-            if n.get("char_end") != len(content):
-                return None
-
-    sub_nodes = [n for n in structure_nodes if n.get("node_type") in {"CLAUSE", "POINT"}]
-    if not sub_nodes:
-        return None
-    for n in sub_nodes:
-        cs = n.get("char_start")
-        ce = n.get("char_end")
-        raw_h = (n.get("raw_heading") or "").strip()
-        if (
-            type(cs) is not int
-            or type(ce) is not int
-            or not (0 <= cs < ce <= len(content))
-            or not raw_h
-            or not content[cs:ce].lstrip().startswith(raw_h)
-        ):
-            return None
-
-    # Validate sibling contiguity for CLAUSE nodes and POINT nodes sharing a clause prefix.
-    clause_nodes = sorted(
-        (n for n in sub_nodes if n.get("node_type") == "CLAUSE"),
-        key=lambda n: (n["char_start"], n["char_end"]),
-    )
-    if clause_nodes:
-        for prev_n, cur_n in zip(clause_nodes, clause_nodes[1:]):
-            if prev_n["char_end"] > cur_n["char_start"] or content[prev_n["char_end"]:cur_n["char_start"]].strip():
-                return None
-        if content[clause_nodes[-1]["char_end"]:].strip():
-            return None
-
-    points_by_parent: dict[str, list[dict]] = {}
-    for n in sub_nodes:
-        if n.get("node_type") == "POINT":
-            nk = str(n.get("norm_clause_key") or "").strip().lower()
-            parent_key = nk.rsplit(".diem_", 1)[0] if ".diem_" in nk else ""
-            points_by_parent.setdefault(parent_key, []).append(n)
-    clause_end_by_key = {
-        str(n.get("norm_clause_key") or "").strip().lower(): n["char_end"]
-        for n in clause_nodes
-    }
-    for parent_key, pts in points_by_parent.items():
-        pts_sorted = sorted(pts, key=lambda n: (n["char_start"], n["char_end"]))
-        seen_pkeys: set[str] = set()
-        for pn in pts_sorted:
-            pk = str(pn.get("norm_clause_key") or "").strip().lower()
-            if pn.get("ambiguous_point") or pk in seen_pkeys:
-                return None
-            seen_pkeys.add(pk)
-        for prev_n, cur_n in zip(pts_sorted, pts_sorted[1:]):
-            if prev_n["char_end"] > cur_n["char_start"] or content[prev_n["char_end"]:cur_n["char_start"]].strip():
-                return None
-        limit_end = clause_end_by_key.get(parent_key, len(content))
-        if pts_sorted[-1]["char_end"] > limit_end or content[pts_sorted[-1]["char_end"]:limit_end].strip():
-            return None
 
     remove_spans: list[tuple[int, int]] = []
     for rk in raw_keys:
@@ -1229,6 +1612,41 @@ def parse_llm_answer(
 
     # Verify per-claim [Sn] citations + factual alignment against exact cited chunk!
     query = analyze_query(question, as_of_date)
+    q_point_mentions = _extract_ordered_point_mentions(question, allow_bare_point=False)
+    q_point_keys: list[str] = []
+    for _, _, mk in q_point_mentions:
+        if mk not in q_point_keys:
+            q_point_keys.append(mk)
+    for ck in query["clause_keys"]:
+        if ".diem_" in ck and ck not in q_point_keys:
+            q_point_keys.append(ck)
+    q_articles = {
+        m.group(1)
+        for k in (*q_point_keys, *query["clause_keys"])
+        if (m := re.search(r"(?:^|\.)(dieu_\d+[a-z]?)(?:\.|$)", k))
+    }
+    default_q_art = next(iter(q_articles)) if len(q_articles) == 1 else None
+    q_art_clauses: set[str] = set()
+    for k in (*q_point_keys, *query["clause_keys"]):
+        if ".*." in k:
+            continue
+        m_ac = re.search(r"(?:^|\.)((?:dieu_\d+[a-z]?\.)?khoan_\d+)(?:\.|$)", k)
+        if m_ac:
+            q_art_clauses.add(m_ac.group(1))
+    default_q_art_cls = next(iter(q_art_clauses)) if len(q_art_clauses) == 1 else None
+    single_queried_point = (
+        q_point_keys[0]
+        if (
+            len(q_point_keys) == 1
+            and len(query["subqueries"]) == 1
+            and all(
+                _point_key_matches(q_point_keys[0], ck) or q_point_keys[0].startswith(f"{ck}.")
+                for ck in query["clause_keys"]
+            )
+        )
+        else None
+    )
+
     all_claims = [part for line in (lead, *bullets) for part in _cited_statements(line)]
     applicability = query["intent"] == "DOC_APPLICABILITY_CHECK"
     verification_issues: list[str] = []
@@ -1351,22 +1769,55 @@ def parse_llm_answer(
         if not ok:
             verification_issues.extend(issues)
 
-        point_context = any(".diem_" in ck for ck in query["clause_keys"]) or any(
+        point_context = bool(q_point_keys) or any(
             any("diem_" in k for k in (ch.get("superseded_subclauses") or []) + (ch.get("amends_clause_keys") or []) + (ch.get("ambiguous_clause_keys") or []))
             for ch in sources
         )
-        claim_pt_refs = _extract_claim_point_refs(claim, allow_bare_point=point_context)
-        if claim_pt_refs:
-            for pt_ref in claim_pt_refs:
-                if not any(_chunk_supports_point_ref(ch, pt_ref) for ch in sources):
-                    verification_issues.append("Điểm/khoản nêu trong câu trả lời không khớp với nguồn trích dẫn.")
-        elif (
-            len(query["clause_keys"]) == 1
-            and ".diem_" in query["clause_keys"][0]
-            and len(query["subqueries"]) == 1
-            and not any(_chunk_supports_point_ref(ch, query["clause_keys"][0]) for ch in sources)
-        ):
-            verification_issues.append("Nguồn trích dẫn không xác minh được điểm được hỏi.")
+        candidate_point_sources = (
+            active_sources
+            if (not days and active_sources and query["intent"] not in {"CHANGE_HISTORY", "COMPARE_TIMELINE"})
+            else sources
+        )
+        point_checks, binding_issues = _bind_claim_to_points(
+            claim,
+            point_context=point_context,
+            q_point_keys=q_point_keys,
+            single_queried_point=single_queried_point,
+            default_art=default_q_art,
+            default_art_cls=default_q_art_cls,
+            sources=candidate_point_sources,
+        )
+        verification_issues.extend(binding_issues)
+        for sub_claim, pt_key in point_checks:
+            matched_atomic = False
+            for ch_p in candidate_point_sources:
+                pt_text = _extract_point_evidence_from_chunk(ch_p, pt_key)
+                if not pt_text or not pt_text.strip():
+                    continue
+                ch_codes = {
+                    str(code_val).strip().upper()
+                    for code_val in (ch_p.get("document_code"), ch_p.get("base_document_code"))
+                    if code_val
+                }
+                ch_dates = set(days)
+                if as_of_date:
+                    ch_dates.add(str(as_of_date))
+                for dk in ("issued_date", "effective_from", "effective_to"):
+                    if ch_p.get(dk):
+                        ch_dates.add(str(ch_p[dk]))
+                ok_pt, _ = _claim_supported_by_source(
+                    sub_claim,
+                    pt_text,
+                    source_doc_codes=ch_codes,
+                    allowed_context_dates=ch_dates,
+                )
+                if ok_pt:
+                    matched_atomic = True
+                    break
+            if not matched_atomic:
+                verification_issues.append(
+                    "Số liệu hoặc nội dung nêu cho điểm không khớp với đúng phần văn bản của điểm đó trong nguồn trích dẫn."
+                )
 
     # Compound applicability + substantive rule query with zero active cited sources
     # may only pass if it states both inactive status and lack of current-rule evidence.
@@ -1405,6 +1856,32 @@ def parse_llm_answer(
         )
         if not ok_fb:
             verification_issues.extend(fb_issues)
+        fb_point_context = bool(q_point_keys) or any(
+            any("diem_" in k for k in (c0.get("superseded_subclauses") or []) + (c0.get("amends_clause_keys") or []) + (c0.get("ambiguous_clause_keys") or []))
+            for _ in (0,)
+        )
+        if fb_point_context or _extract_claim_point_refs(full_claim_text, allow_bare_point=False):
+            fb_checks, fb_binding = _bind_claim_to_points(
+                full_claim_text,
+                point_context=fb_point_context,
+                q_point_keys=q_point_keys,
+                single_queried_point=single_queried_point,
+                default_art=default_q_art,
+                default_art_cls=default_q_art_cls,
+                sources=[c0],
+            )
+            verification_issues.extend(fb_binding)
+            for sub_claim, pt_key in fb_checks:
+                pt_text = _extract_point_evidence_from_chunk(c0, pt_key)
+                if not pt_text or not _claim_supported_by_source(
+                    sub_claim,
+                    pt_text,
+                    source_doc_codes=c0_codes,
+                    allowed_context_dates=c0_dates,
+                )[0]:
+                    verification_issues.append(
+                        "Số liệu hoặc nội dung nêu cho điểm không khớp với đúng phần văn bản của điểm đó trong nguồn trích dẫn."
+                    )
 
     if verification_issues:
         # Safe degradation: return verbatim excerpts without claiming VERIFIED / "Khớp trực tiếp"!
